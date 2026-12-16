@@ -78,3 +78,22 @@ test('candles arriving after an empty backfill reopen browsing on both sides', a
   assert.deepEqual(history.getState().bars, [candle(9), candle(10), candle(11)]);
   assert.equal(calls.length, 3);
 });
+
+test('incremental archive updates fill gaps on screen and make older pages available', async () => {
+  const calls = [];
+  const history = createMt4CandleHistory({ onChange() {}, load: async query => {
+    calls.push(query.before);
+    if (calls.length === 1) return page(query, [candle(1), candle(4)]);
+    if (calls.length === 2) return page(query, [candle(1), candle(2), candle(3), candle(4)]);
+    return page(query, [candle(0.5)]);
+  } });
+  history.setContext(context, [candle(5)]); await settle();
+  await history.archiveUpdated(candle(5).timestamp, candle(2).timestamp);
+  assert.deepEqual(history.getState().bars, [candle(1), candle(2), candle(3), candle(4), candle(5)]);
+  assert.equal(history.getState().hasBefore, false);
+  await history.archiveUpdated(candle(1).timestamp, candle(0.5).timestamp);
+  assert.equal(calls.length, 2);
+  assert.equal(history.getState().hasBefore, true);
+  await history.extend('before');
+  assert.deepEqual(history.getState().bars, [candle(0.5), candle(1), candle(2), candle(3), candle(4), candle(5)]);
+});

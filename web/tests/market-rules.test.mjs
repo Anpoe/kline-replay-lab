@@ -106,6 +106,14 @@ test("locks a newly bought A-share position until the next trading date", () => 
   assert.equal(nextDay.ok, true);
 });
 
+test("rejects a replay close request before the position opened", () => {
+  const rules = resolveMarketRules("FX", "EURUSD.FX");
+  const position = { side: "long", qty: 0.1, entryTimestamp: Date.parse("2025-03-24T11:45:00Z") };
+  const beforeEntry = validateCloseOrder(rules, position, position.entryTimestamp - 60_000, "Asia/Shanghai");
+  assert.equal(beforeEntry.code, "position_not_open_at_bar");
+  assert.equal(validateCloseOrder(rules, position, position.entryTimestamp, "Asia/Shanghai").ok, true);
+});
+
 test("finds the first bar of the next trading session for a deferred close", () => {
   const bars = [
     { timestamp: Date.parse("2026-07-23T01:35:00Z") },

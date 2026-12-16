@@ -1,20 +1,26 @@
 "use client";
+import { useState } from "react";
 import { Plus, X } from "lucide-react";
-import { defaultMovingAverageSettings, normalizeMovingAveragePeriods, MIN_MOVING_AVERAGE_PERIOD, MAX_MOVING_AVERAGE_PERIOD, MAX_MOVING_AVERAGE_LINES, type MovingAverageKind, type MovingAverageSettings, type MacdSettings } from "../lib/chartIndicators";
+import { defaultMovingAverageSettings, normalizeAtrSettings, normalizeMovingAveragePeriods, MIN_MOVING_AVERAGE_PERIOD, MAX_MOVING_AVERAGE_PERIOD, MAX_MOVING_AVERAGE_LINES, type MovingAverageKind, type MovingAverageSettings, type MacdSettings, type AtrSettings } from "../lib/chartIndicators";
 
 export function ChartIndicatorEditor({
   settings,
   onChange,
   macdSettings,
   onMacdChange,
+  atrSettings,
+  onAtrChange,
   compact = false,
 }: {
   settings: MovingAverageSettings;
   onChange: (settings: MovingAverageSettings) => void;
   macdSettings: MacdSettings;
   onMacdChange: (settings: MacdSettings) => void;
+  atrSettings: AtrSettings;
+  onAtrChange: (settings: AtrSettings) => void;
   compact?: boolean;
 }) {
+  const [atrPeriodDraft, setAtrPeriodDraft] = useState<string | null>(null);
   const updateGroup = (kind: MovingAverageKind, next: MovingAverageSettings[MovingAverageKind]) => {
     onChange({ ...settings, [kind]: next });
   };
@@ -120,7 +126,42 @@ export function ChartIndicatorEditor({
           ))}
         </div>
       </section>
-
+      <section className={atrSettings.enabled ? "enabled" : ""}>
+        <div className="moving-average-row-head">
+          <button
+            type="button"
+            className="indicator-switch"
+            role="switch"
+            aria-checked={atrSettings.enabled}
+            aria-label="ATR 指标"
+            title="在主图左上角显示当前周期最近收盘的平均真实波幅，单位与报价相同"
+            onClick={() => onAtrChange({ ...atrSettings, enabled: !atrSettings.enabled })}
+          ><span />ATR</button>
+        </div>
+        <div className="indicator-period-list">
+          <label>
+            <span>周期</span>
+            <input
+              type="number"
+              min={MIN_MOVING_AVERAGE_PERIOD}
+              max={MAX_MOVING_AVERAGE_PERIOD}
+              value={atrPeriodDraft ?? atrSettings.period}
+              aria-label="ATR 周期"
+              title="按当前周期的 K 线根数计算，取值 1–500"
+              onChange={(event) => {
+                const value = event.target.value;
+                setAtrPeriodDraft(value);
+                if (value) {
+                  const next = normalizeAtrSettings({ ...atrSettings, period: value });
+                  if (next.period !== atrSettings.period) onAtrChange(next);
+                }
+              }}
+              onBlur={() => setAtrPeriodDraft(null)}
+              onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+            />
+          </label>
+        </div>
+      </section>
     </div>
   );
 }

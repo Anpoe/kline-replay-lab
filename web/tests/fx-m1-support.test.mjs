@@ -58,8 +58,8 @@ test("外汇和黄金增量共用 Dukascopy 完整 UTC 日并由本地聚合", a
   assert.doesNotMatch(source, /Math\.max\(\s*taskStartTimestamp,\s*lastTimestamp - DUKASCOPY_INCREMENTAL_OVERLAP_MINUTES/);
   assert.match(source, /persistCandles\(db, task, "1m", FX_SOURCE_DUKASCOPY, writeCandles\)/);
   assert.match(source, /persistCandles\(db, task, "5m", FX_SOURCE_DUKASCOPY, fiveMinuteCandles\)/);
-  assert.match(source, /const incrementalStart = requestedStartTimestamp/);
-  assert.match(source, /const refreshStart = bucketStartTimestamp\(writeCandles\[0\]\.timestamp, timeframe\)/);
+  assert.match(source, /bucketStartTimestamp\(requestedStartTimestamp - 1, "5m"\)/);
+  assert.match(source, /end >= requestedStartTimestamp && end <= completeThroughExclusive/);
   assert.match(source, /formatCandleRange\(writeCandles\)/);
 });
 

@@ -1,5 +1,7 @@
 ﻿#property strict
-#property version "1.15"
+#define KLINE_EA_VERSION "1.19"
+#define KLINE_EA_EDITION "panel"
+#property version KLINE_EA_VERSION
 #property description "Batch market, limit and stop orders with per-row SL/TP settings."
 
 #include "BatchOrderMath.mqh"
@@ -1852,7 +1854,7 @@ bool RestartBridgeTimer(bool restoreLastEvent)
             ", polling Common Files every ", interval, " ms");
      }
 
-   if(InpKLineConnection) interval = MathMin(interval, 100);
+   if(InpKLineConnection && StringLen(InpPairToken) > 0) interval = MathMin(interval, KLC_COMMAND_WAKE_TIMER_MS);
    if(!EventSetMillisecondTimer(interval))
      {
       Print("Timer could not start; requested ", interval, " ms");

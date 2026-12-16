@@ -42,7 +42,7 @@ test('unfinished, non-finite and overflowing measurements never draw invalid pri
   for (const [a, b] of [[NaN, 10], [10, undefined], [10, Infinity], [-Number.MAX_VALUE, Number.MAX_VALUE]]) assert.deepEqual(figures(a, b), []);
 });
 
-test('new and restored drawings retain their native edit handles; text keeps its explicit selection override', () => {
+test('new and restored drawings keep resize handles where they are needed', () => {
   const source = readFileSync(new URL('../app/components/KLineReplayChart.tsx', import.meta.url), 'utf8');
   const parsed = ts.createSourceFile('chart.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let restore, create;
@@ -55,8 +55,10 @@ test('new and restored drawings retain their native edit handles; text keeps its
   const compile = expression => ts.transpileModule(`return ${expression};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   let options;
   const chart = { createOverlay: value => { options = value; return 'drawing'; }, getOverlays: () => [], getDataList: () => [] };
-  const createDrawing = new Function('chart', 'drawingRequest', 'const USER_DRAWING_GROUP = "drawings", rememberDrawingContext = () => {};\n' + compile(create));
-  const restoreDrawing = new Function('useCallback', 'USER_DRAWING_GROUP', 'dataIndexOffsetRef', 'selectedTrainingTextId', 'enableTextBoxFreeMovement', 'rememberDrawingContext', 'rectangleControlPoints', compile(restore))(fn => fn, 'drawings', { current: 0 }, '', () => {}, () => {}, rectangleControlPoints);
+  const callbacks = 'const startUserDrawingDrag = () => {}, finishUserDrawingDrag = () => {}, moveDrawing = () => {}, clickAnnotation = () => {}, doubleClickDrawing = () => {};\n';
+  const annotationHelpers = 'const usesFreeAnnotationPosition = name => ["trainingTextBox", "trainingText", "trainingCallout"].includes(name), annotationNeedsShapeHandles = name => name === "trainingCallout" || name === "trainingTextBox";\n';
+  const createDrawing = new Function('chart', 'drawingRequest', callbacks + annotationHelpers + 'const USER_DRAWING_GROUP = "drawings", rememberDrawingContext = () => {};\n' + compile(create));
+  const restoreDrawing = new Function('useCallback', 'USER_DRAWING_GROUP', 'dataIndexOffsetRef', 'primaryDrawingRef', 'enableFreeAnnotationMovement', 'rememberDrawingContext', 'rectangleControlPoints', callbacks + annotationHelpers + compile(restore))(fn => fn, 'drawings', { current: 0 }, { current: '' }, () => {}, () => {}, rectangleControlPoints);
   for (const name of ['trainingMeasuredMove', 'fibonacciLine', 'trainingRectangle']) {
     createDrawing(chart, { name });
     assert.equal(Object.hasOwn(options, 'needDefaultPointFigure'), false, 'creating must inherit the template default');
@@ -65,4 +67,8 @@ test('new and restored drawings retain their native edit handles; text keeps its
   }
   createDrawing(chart, { name: 'trainingTextBox' });assert.equal(options.needDefaultPointFigure, false);
   restoreDrawing(chart, { name: 'trainingTextBox', id: 'drawing', points: [] });assert.equal(options.needDefaultPointFigure, false);
+  createDrawing(chart, { name: 'trainingText' });assert.equal(options.needDefaultPointFigure, false);
+  restoreDrawing(chart, { name: 'trainingText', id: 'drawing', points: [{}] });assert.equal(options.needDefaultPointFigure, false);
+  createDrawing(chart, { name: 'trainingCallout' });assert.equal(Object.hasOwn(options, 'needDefaultPointFigure'), false);
+  restoreDrawing(chart, { name: 'trainingCallout', id: 'drawing', points: [{}, {}] });assert.equal(Object.hasOwn(options, 'needDefaultPointFigure'), false);
 });

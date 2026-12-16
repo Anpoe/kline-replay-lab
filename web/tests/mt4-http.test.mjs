@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import http from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Mt4Bridge } from "../local-data/mt4-bridge.mjs";
@@ -9,16 +10,131 @@ import { handleMt4Request, startMt4TerminalServer } from "../local-data/mt4-http
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 
-async function serverFixture(t) {
+const configuredFixture = (ea, token) => Buffer.from(`${ea} ${createHash("sha256").update(token).digest("hex")}`);
+
+async function serverFixture(t, { native = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "kline-mt4-http-"));
-  const bridge = await new Mt4Bridge({ root }).init();
+  const bridge = await new Mt4Bridge({ root, buildEa: native ? undefined : async ({ ea }, token) => configuredFixture(ea, token) }).init();
   const server = http.createServer(async (request, response) => {
     if (!await handleMt4Request(bridge, request, response)) { response.writeHead(404); response.end(); }
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { await new Promise(resolve => server.close(resolve)); await rm(root, { recursive: true, force: true }); });
-  return { bridge, origin: `http://127.0.0.1:${server.address().port}`, headers: { "x-kline-mt4-session": bridge.uiSession } };
+  return { root, bridge, origin: `http://127.0.0.1:${server.address().port}`, headers: { "x-kline-mt4-session": bridge.uiSession } };
 }
+
+async function mt4Folder(root, { portable = false } = {}) {
+  const directory = path.join(root, "测试 MT4 数据");
+  const experts = path.join(directory, "MQL4", "Experts");
+  const presets = path.join(directory, "MQL4", "Presets");
+  await Promise.all([mkdir(experts, { recursive: true }), mkdir(path.join(directory, "config"), { recursive: true })]);
+  await writeFile(path.join(directory, portable ? "terminal.exe" : "origin.txt"), "isolated fixture");
+  return { directory, experts, presets };
+}
+
+const installRequest = (fixture, directory, edition = "panel", headers = fixture.headers) => fetch(`${fixture.origin}/mt4/ui`, {
+  method: "POST", headers, body: JSON.stringify({ action: "install", directory, edition }),
+});
+
+test("first-use installation verifies the folder, pairs once and writes the configured EA and safe preset", async t => {
+  const f = await serverFixture(t);
+  const { directory, experts, presets } = await mt4Folder(f.root);
+  assert.equal((await installRequest(f, directory, "panel", {})).status, 401);
+  assert.equal((await installRequest(f, directory, "panel", { ...f.headers, origin: "https://example.org" })).status, 403);
+  assert.equal((await installRequest(f, experts)).status, 400);
+  assert.equal((await installRequest(f, directory, "../other")).status, 400);
+  assert.equal(f.bridge.status().paired, false);
+  assert.deepEqual(await readdir(experts), []);
+  const response = await installRequest(f, `"${directory}"`);
+  assert.equal(response.status, 200);
+  const status = await response.json();
+  assert.equal(status.paired, true);
+  assert.equal(status.enabled, false);
+  assert.equal(status.token, undefined);
+  assert.equal(status.installerVersion, 2);
+  assert.equal(status.installation.edition, "panel");
+  assert.equal(status.installation.changed, true);
+  assert.equal(status.installation.backupDirectory, "");
+  assert.deepEqual(await readFile(path.join(experts, "BatchOrderPanelEA.ex4")), configuredFixture("BatchOrderPanelEA.ex4", f.bridge.state.token));
+  const preset = await readFile(path.join(presets, "KLineTrainingCamp.set"), "utf8");
+  assert.match(preset, /InpAllowReal=false/);
+  const restarted = await new Mt4Bridge({ root: f.root }).init();
+  assert.ok(preset.includes(`InpPairToken=${restarted.state.token}\r\n`));
+  assert.equal(preset, await (await fetch(`${f.origin}/mt4/config`, { headers: f.headers })).text());
+});
+
+test("updates back up changed files, keep other EAs and repeat without rewriting", async t => {
+  const f = await serverFixture(t);
+  const { directory, experts, presets } = await mt4Folder(f.root, { portable: true });
+  await mkdir(presets);
+  await writeFile(path.join(experts, "KLineTradeBridge.ex4"), "previous EA");
+  await writeFile(path.join(experts, "OtherEA.ex4"), "other EA");
+  await writeFile(path.join(presets, "KLineTrainingCamp.set"), "previous preset");
+  const [first, second] = await Promise.all([installRequest(f, directory, "bridge"), installRequest(f, directory, "bridge")]);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const receipts = await Promise.all([first.json(), second.json()]);
+  const updated = receipts.find(result => result.installation.changed).installation;
+  assert.equal(receipts.filter(result => result.installation.changed).length, 1);
+  assert.equal(await readFile(path.join(updated.backupDirectory, "KLineTradeBridge.ex4"), "utf8"), "previous EA");
+  assert.equal(await readFile(path.join(updated.backupDirectory, "KLineTrainingCamp.set"), "utf8"), "previous preset");
+  assert.deepEqual(await readFile(path.join(experts, "KLineTradeBridge.ex4")), configuredFixture("KLineTradeBridge.ex4", f.bridge.state.token));
+  assert.equal(await readFile(path.join(experts, "OtherEA.ex4"), "utf8"), "other EA");
+  assert.deepEqual(await readdir(path.join(directory, "KLineBackups")), [path.basename(updated.backupDirectory)]);
+});
+
+test("authenticated download returns the configured EA as a private attachment and follows new pairing", async t => {
+  const f = await serverFixture(t);
+  const { directory, experts } = await mt4Folder(f.root);
+  const download = (headers = f.headers) => fetch(`${f.origin}/mt4/ui`, {
+    method: "POST", headers, body: JSON.stringify({ action: "download-ea", directory, edition: "bridge" }),
+  });
+  assert.equal((await download({})).status, 401);
+  assert.equal((await download({ ...f.headers, origin: "https://example.org" })).status, 403);
+  const first = await download();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get("cache-control"), "no-store");
+  assert.equal(first.headers.get("content-type"), "application/octet-stream");
+  assert.equal(first.headers.get("content-disposition"), 'attachment; filename="KLineTradeBridge.ex4"');
+  const executable = Buffer.from(await first.arrayBuffer());
+  assert.deepEqual(executable, configuredFixture("KLineTradeBridge.ex4", f.bridge.state.token));
+  assert.deepEqual(await readdir(experts), []);
+  await installRequest(f, directory, "bridge");
+  assert.deepEqual(await readFile(path.join(experts, "KLineTradeBridge.ex4")), executable);
+  await f.bridge.ui({ action: "reset-pairing" });
+  assert.notDeepEqual(Buffer.from(await (await download()).arrayBuffer()), executable);
+});
+
+test("missing MT4 compiler leaves existing EA files intact and reports recovery", async t => {
+  const f = await serverFixture(t, { native: true });
+  const { directory, experts } = await mt4Folder(f.root);
+  await writeFile(path.join(experts, "BatchOrderPanelEA.ex4"), "existing EA");
+  const response = await installRequest(f, directory);
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /MetaEditor|Windows/);
+  assert.equal(await readFile(path.join(experts, "BatchOrderPanelEA.ex4"), "utf8"), "existing EA");
+});
+
+test("installation is blocked during trading and refuses redirected MT4 subfolders", async t => {
+  const f = await serverFixture(t);
+  const { directory, experts, presets } = await mt4Folder(f.root);
+  f.bridge.enabled = true;
+  const active = await installRequest(f, directory);
+  assert.equal(active.status, 409);
+  assert.match((await active.json()).error, /暂停/);
+  assert.equal(f.bridge.status().paired, false);
+  f.bridge.enabled = false;
+  f.bridge.state.commands.push({ id: "uncertain", status: "unknown" });
+  const unresolved = await installRequest(f, directory);
+  assert.equal(unresolved.status, 409);
+  assert.match((await unresolved.json()).error, /核对/);
+  f.bridge.state.commands.pop();
+  const outside = await mkdtemp(path.join(f.root, "outside-"));
+  await symlink(outside, presets, process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await installRequest(f, directory)).status, 400);
+  assert.deepEqual(await readdir(outside), []);
+  assert.deepEqual(await readdir(experts), []);
+});
 test("local service isolates MT4 from browser origins and invalid hosts", async t => {
   const { origin, headers: authorized } = await serverFixture(t);
   assert.equal((await fetch(`${origin}/mt4/status`, { headers: authorized })).status, 200);
@@ -35,6 +151,16 @@ test("local service isolates MT4 from browser origins and invalid hosts", async 
   const session = await fetch(`${origin}/mt4/browser-session`, { headers: { origin: "http://127.0.0.1:3101" } });
   assert.equal(session.headers.get("access-control-allow-origin"), "http://127.0.0.1:3101");
   assert.deepEqual(await session.json(), { token: authorized["x-kline-mt4-session"] });
+});
+
+test("receipt wait uses the existing authenticated status endpoint", async t => {
+  const { origin, headers } = await serverFixture(t);
+  const knownId = "11111111-1111-4111-8111-111111111111";
+  assert.equal((await fetch(`${origin}/mt4/status?waitFor=${knownId}`)).status, 401);
+  assert.equal((await fetch(`${origin}/mt4/status?waitFor=invalid`, { headers })).status, 400);
+  const response = await fetch(`${origin}/mt4/status?waitFor=${knownId}`, { headers });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).commands, []);
 });
 test("first-use config uses standard HTTP for MT4 and keeps real trading off", async t => {
   const { origin, headers } = await serverFixture(t);
@@ -90,6 +216,9 @@ function routeFixture() {
   const calls = []; const route = {};
   new Function("require", "exports", routeSource)(() => ({ fetchLocalData: async (path, init) => {
     calls.push({ path, init });
+    if (init?.body && JSON.parse(init.body).action === "download-ea") return new Response(Buffer.from("fixture EA"), {
+      headers: { "content-disposition": 'attachment; filename="BatchOrderPanelEA.ex4"' },
+    });
     return path === "/mt4/config" ? new Response("InpAllowReal=false") : Response.json({ protocolVersion: 1, token: "secret", paired: true });
   } }), route);
   return { route, calls };
@@ -101,6 +230,20 @@ test("Web gateway rejects cross-origin and remote requests before proxying", asy
     assert.equal((await (request.method === "POST" ? route.POST(request) : route.GET(request))).status, 403);
   }
   assert.equal(calls.length, 0);
+});
+test("Web gateway preserves the configured EA attachment and private response headers", async () => {
+  const { route, calls } = routeFixture();
+  const url = "http://127.0.0.1:3101/api/mt4";
+  const body = JSON.stringify({ action: "download-ea", directory: "C:\\MT4", edition: "panel" });
+  const headers = { origin: "http://127.0.0.1:3101", "content-type": "application/json", "x-kline-mt4-session": "a".repeat(48) };
+  assert.equal((await route.POST(new Request(url, { method: "POST", headers: { ...headers, origin: "https://example.org" }, body }))).status, 403);
+  const result = await route.POST(new Request(url, { method: "POST", headers, body }));
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get("content-type"), "application/octet-stream");
+  assert.equal(result.headers.get("content-disposition"), 'attachment; filename="BatchOrderPanelEA.ex4"');
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  assert.equal(await result.text(), "fixture EA");
+  assert.deepEqual(calls.map(call => call.path), ["/mt4/ui"]);
 });
 test("Web gateway removes pairing token and downloads config without caching", async () => {
   const { route, calls } = routeFixture();

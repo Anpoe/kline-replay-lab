@@ -1,12 +1,24 @@
 import { mt4PeriodEnd } from '../app/lib/mt4History.mjs';
-import { randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, timingSafeEqual, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { riskSizedMt4Lots, checkMt4OpeningGap } from "../app/lib/mt4OrderRules.mjs";
 import { Mt4Archive, archiveAccountKey } from "./mt4-archive.mjs";
+import { Mt4MarketGaps } from "./mt4-market-gaps.mjs";
+import { loadMt4CachedBars } from "./mt4-history-cache.mjs";
+import { hasMt4EaUpdate, installMt4Files, mt4EaIdentity, mt4EaVersions, resolveMt4InstallTarget } from "./mt4-install.mjs";
+import { parseMt4EmaTracking } from "../app/features/mt4/mt4EmaTracking.ts";
+import { emaOrderPrice, emaReentryReady, emaReentryWaitStatus, validEmaReentry } from "../app/lib/emaOrders.ts";
+import { emaBackgroundTarget, emaRenewalCommand, emaSampleBarLimit, emaSampleBatchSize, emaTrackedOrder, reconcileEmaTracking, validEmaStart } from "./mt4-ema-tracking.mjs";
+import { createMt4EaBuilder } from "./mt4-ea-builder.mjs";
+import { checkOrderRiskReward, resolveOrderTakeProfit } from "../app/lib/orderPriceValidation.ts";
 
 export const MT4_PROTOCOL_VERSION = 1;
 const ACTIVE = new Set(["queued", "sent", "unknown"]);
+const HEARTBEAT_TIMEOUT_MS = 15000;
+const DEMO_RECONNECT_WINDOW_MS = 60000;
+const BACKGROUND_ARCHIVE_TIMEOUT_MS = 15000;
+const HISTORY_PAGE_RETRY_MS = 60000;
 const ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const SYMBOL = /^[\x20-\x21\x23-\x5b\x5d-\x7b\x7d-\x7e]{1,80}$/;
 export class Mt4Error extends Error {
@@ -74,7 +86,10 @@ export function normalizeMt4Snapshot(value) {
   });
   const sessionId = text(value.sessionId, "终端标识", 80);
   requireValue(/^[A-Za-z0-9-]+$/.test(sessionId), "终端标识无效");
-  return { ...(value.marketPollVersion === 1 ? { marketPollVersion: 1 } : {}), ...(value.commandPollVersion === 1 ? { commandPollVersion: 1 } : {}), protocolVersion: 1, executionVersion: number(value.executionVersion ?? 1, "交易功能版本", 1, 3), sessionId, capturedAt: number(value.capturedAt, "终端时间", 1), account, symbols,
+  const commandWake = value.commandPollVersion === 1 && value.commandWakeVersion === 1;
+  const ea = mt4EaIdentity(value.ea);
+  return { ...(value.emaTrackingVersion === 1 ? { emaTrackingVersion: 1 } : {}), ...(commandWake ? { commandWakeVersion: 1 } : {}), ...(value.marketPollVersion === 1 ? { marketPollVersion: 1 } : {}), ...(value.commandPollVersion === 1 ? { commandPollVersion: 1 } : {}), protocolVersion: 1, executionVersion: number(value.executionVersion ?? 1, "交易功能版本", 1, 3), sessionId, capturedAt: number(value.capturedAt, "终端时间", 1), account, symbols,
+    ...(ea ? { ea } : {}),
     ...(value.serverUtcOffset == null ? {} : { serverUtcOffset: number(value.serverUtcOffset, "终端时差", -64800, 64800) }),
     orderCount: number(value.orderCount ?? value.orders?.length, "订单总数", 0, 1000000),
     orders: list(value.orders, 500, "活动订单").map(normalizeOrder), history: list(value.history, 50, "成交历史").map(normalizeOrder),
@@ -113,22 +128,39 @@ function receiptError(receipt) {
   return reasons[receipt.error] ?? "MT4 未能执行指令，请检查终端订单、报价与交易权限后重试";
 }
 export class Mt4Bridge {
-  constructor({ root, now = Date.now }) {
+  constructor({ root, now = Date.now, commandWakeDirectory = null, buildEa, readMarketCache = loadMt4CachedBars }) {
     this.directory = path.join(root, "mt4"); this.file = path.join(this.directory, "connection.json"); this.now = now;
-    this.state = { version: 1, token: "", commands: [], selection: { symbol: "", timeframe: 5 } };
-    this.snapshot = null; this.lastSeen = 0; this.enabled = false; this.chain = Promise.resolve();
+    this.state = { version: 1, token: "", commands: [], emaTracks: [], selection: { symbol: "", timeframe: 5 } };
+    this.buildEa = buildEa ?? createMt4EaBuilder(path.join(this.directory, "ea-cache"));
+    this.snapshot = null; this.lastSeen = 0; this.lastConnectedAt = 0; this.enabled = false; this.chain = Promise.resolve();
     this.uiSession = randomBytes(24).toString("hex");
     this.savedState = "";
+    this.commandWaiters = new Set();
     this.dispatchTimes = new Map();
+    const wakeNamespace = createHash("sha256").update(path.resolve(this.directory)).digest("hex").slice(0, 24);
+    this.commandWakePath = commandWakeDirectory && path.join(commandWakeDirectory, `KLineTradeBridge-${wakeNamespace}.wake`);
+    this.commandWakePending = false;
     this.transportError = "";
     this.archive = new Mt4Archive({ directory: this.directory, now });
     this.archiveError = ""; this.archiveScan = null; this.archiveJob = null; this.chartJob = null;
+    this.archiveHistoryRetryAt = 0;
+    this.marketBackfill = null;
+    this.marketGaps = new Mt4MarketGaps();
+    this.marketGapScan = null;
+    this.readMarketCache = readMarketCache;
+    this.marketCacheWork = null;
+    this.marketCacheSync = null;
+    this.marketUpdate = null;
+    this.emaCursor = 0;
   }
   async init() {
     await mkdir(this.directory, { recursive: true });
+    if (this.commandWakePath) await unlink(this.commandWakePath).catch(() => {});
     try {
       this.state = JSON.parse(await readFile(this.file, "utf8"));
       requireValue(this.state.version === 1 && Array.isArray(this.state.commands), "MT4 连接记录损坏，请从备份恢复", 503);
+      this.state.emaTracks ??= [];
+      requireValue(Array.isArray(this.state.emaTracks), "EMA 跟踪记录损坏，请从备份恢复", 503);
       for (const c of this.state.commands) {
         if (c.status === "queued") { c.status = "cancelled"; c.error = "连接已重启，未发送的订单已结束"; }
         if (c.status === "sent") { c.status = "unknown"; c.error = "连接已重启，请先在 MT4 核对执行结果"; }
@@ -147,21 +179,46 @@ export class Mt4Bridge {
   run(operation) {
     const next = this.chain.then(async () => {
       const before = structuredClone(this.state); const enabled = this.enabled;
-      const previousSnapshot = this.snapshot; const previousSeen = this.lastSeen;
-      try { const result = await operation(); if (JSON.stringify(this.state) !== this.savedState) await this.save(); return result; }
-      catch (error) { this.state = before; this.enabled = enabled; this.snapshot = previousSnapshot; this.lastSeen = previousSeen; throw error; }
+      const previousSnapshot = this.snapshot; const previousSeen = this.lastSeen; const previousConnectedAt = this.lastConnectedAt;
+      try {
+        const result = await operation();
+        const changed = JSON.stringify(this.state) !== this.savedState;
+        if (changed) await this.save();
+        await this.syncCommandWake();
+        if (changed) for (const check of this.commandWaiters) check();
+        return result;
+      }
+      catch (error) {
+        this.state = before; this.enabled = enabled; this.snapshot = previousSnapshot; this.lastSeen = previousSeen;
+        this.lastConnectedAt = previousConnectedAt;
+        throw error;
+      }
     });
     this.chain = next.catch(() => {}); return next;
   }
-  stop(reason) {
-    this.enabled = false;
+  async syncCommandWake() {
+    if (!this.commandWakePath) return;
+    const pending = this.snapshot?.commandWakeVersion === 1 && this.state.commands.some(c => c.status === "queued");
+    if (pending === this.commandWakePending) return;
+    this.commandWakePending = pending;
+    // The marker carries no command. If Common Files is unavailable, normal HTTP polling still takes over.
+    const update = pending ? writeFile(this.commandWakePath, "") : unlink(this.commandWakePath);
+    await update.catch(() => {});
+  }
+  stop(reason, { reconnect = false } = {}) {
+    if (!reconnect || this.snapshot?.account.mode !== "demo" || this.now() - this.lastConnectedAt >= DEMO_RECONNECT_WINDOW_MS) this.enabled = false;
     for (const c of this.state.commands) {
       if (c.status === "queued") { c.status = "cancelled"; c.error = reason; }
-      else if (c.status === "sent") { c.status = "unknown"; c.error = `${reason}，请先在 MT4 核对执行结果`; }
+      else if (c.status === "sent") {
+        c.status = "unknown"; c.error = `${reason}，请先在 MT4 核对执行结果`;
+        this.enabled = false;
+      }
     }
   }
   expire() {
-    if (this.lastSeen && this.now() - this.lastSeen > 15000) this.stop("终端连接中断");
+    if (this.snapshot && (!this.snapshot.account.connected || this.now() - this.lastSeen > HEARTBEAT_TIMEOUT_MS)) {
+      this.stop("终端连接中断", { reconnect: true });
+    }
     for (const c of this.state.commands) {
       if (c.status === "queued" && this.now() > c.expiresAt) { c.status = "cancelled"; c.error = "指令已过期，请重新检查报价"; }
       if (c.status === "sent" && this.now() > c.expiresAt + 15000) { c.status = "unknown"; c.error = "执行回报未到达，请先在 MT4 核对结果"; this.enabled = false; }
@@ -169,13 +226,44 @@ export class Mt4Bridge {
   }
   status() {
     this.expire();
-    return { protocolVersion: 1, paired: Boolean(this.state.token), enabled: this.enabled, transportError: this.transportError,
-      connection: !this.state.token ? "unpaired" : !this.snapshot ? "waiting" :
-        this.now() - this.lastSeen > 15000 || !this.snapshot.account.connected ? "offline" : "connected",
+    const connection = !this.state.token ? "unpaired" : !this.snapshot ? "waiting" :
+      this.now() - this.lastSeen > HEARTBEAT_TIMEOUT_MS || !this.snapshot.account.connected ? "offline" : "connected";
+    return { protocolVersion: 1, receiptWaitVersion: 1, installerVersion: 2, eaVersions: mt4EaVersions, eaUpdateAvailable: hasMt4EaUpdate(this.snapshot), paired: Boolean(this.state.token),
+      enabled: this.enabled && connection === "connected", reconnecting: this.enabled && connection === "offline", connection, transportError: this.transportError,
       lastSeen: this.lastSeen, accountKey: this.snapshot ? accountKey(this.snapshot) : "", snapshot: this.snapshot,
       selection: this.state.selection, commands: this.state.commands.slice(-50).reverse(),
+      emaContinuousVersion: 1,
+      emaReentryVersion: 1,
+      emaPauseVersion: 1,
+      emaTracks: this.snapshot ? this.state.emaTracks.filter(run => run.accountKey === accountKey(this.snapshot))
+        .map(run => {
+          const summary = { ...run };
+          delete summary.entry;
+          return { ...summary, canPause: Boolean(run.entry) };
+        }) : [],
       unresolved: this.state.commands.filter(c => ACTIVE.has(c.status)).length,
-      archive: { version: 1, terminalVersion: this.snapshot?.archiveVersion ?? 0, error: this.archiveError, scan: this.archiveScan, chartJob: this.chartJob ? { id: this.chartJob.id, status: this.chartJob.status, error: this.chartJob.error } : null } };
+      archive: { version: 1, terminalVersion: this.snapshot?.archiveVersion ?? 0, error: this.archiveError, scan: this.archiveScan, marketUpdate: this.marketUpdate, chartJob: this.chartJob ? { id: this.chartJob.id, status: this.chartJob.status, error: this.chartJob.error } : null } };
+  }
+  async waitForCommand(id, signal) {
+    requireValue(ID.test(id), "命令标识无效");
+    await this.chain;
+    const pending = () => this.state.commands.some(command => command.id === id && (command.status === "queued" || command.status === "sent"));
+    if (pending() && !signal.aborted && this.commandWaiters.size < 32) {
+      await new Promise(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          this.commandWaiters.delete(check);
+          signal.removeEventListener("abort", finish);
+          resolve();
+        };
+        const check = () => { if (!pending()) finish(); };
+        const timer = setTimeout(finish, 200);
+        this.commandWaiters.add(check);
+        signal.addEventListener("abort", finish, { once: true });
+      });
+    }
+    if (!signal.aborted) await this.chain;
+    return this.status();
   }
   async ui(payload) {
     return this.run(() => {
@@ -186,11 +274,15 @@ export class Mt4Bridge {
           return { ...this.status(), token: this.state.token };
         case "reset-pairing":
           requireValue(!this.state.commands.some(c => ACTIVE.has(c.status)), "请先处理未完成的命令，再重新配对", 409);
-          this.state.token = randomBytes(24).toString("hex"); this.snapshot = null; this.lastSeen = 0; this.enabled = false;
+          this.state.token = randomBytes(24).toString("hex"); this.snapshot = null; this.lastSeen = 0; this.lastConnectedAt = 0; this.enabled = false;
           return { ...this.status(), token: this.state.token };
         case "select":
           requireValue(this.snapshot?.symbols.some(s => s.symbol === payload.symbol), "请从已连接终端选择品种");
           requireValue([1, 5, 15, 30, 60, 240, 1440, 10080, 43200].includes(payload.timeframe), "周期无效");
+          if (payload.symbol !== this.state.selection.symbol || payload.timeframe !== this.state.selection.timeframe) {
+            this.marketBackfill = null; this.marketUpdate = null;
+            if (this.archiveJob?.backfill) this.archiveJob = null;
+          }
           this.state.selection = { symbol: payload.symbol, timeframe: payload.timeframe }; break;
         case "enable": {
           requireValue(this.status().connection === "connected", "请先连接 MT4", 409);
@@ -203,6 +295,10 @@ export class Mt4Bridge {
         }
         case "pause": this.stop("交易已暂停"); break;
         case "command": this.submit(payload.command); break;
+        case "ema-start": this.startEmaTracking(payload); break;
+        case "ema-adopt": this.adoptEmaTracking(payload); break;
+        case "ema-stop": this.stopEmaTracking(payload); break;
+        case "ema-pause": this.setEmaTrackingPaused(payload); break;
         case "resolve": {
           const c = this.state.commands.find(c => c.id === payload.id);
           requireValue(c?.status === "unknown" && payload.confirmation === c.login, "请先核对该命令对应的 MT4 账号和交易记录", 409);
@@ -213,7 +309,239 @@ export class Mt4Bridge {
       return this.status();
     });
   }
-  submit(input) {
+  async prepareEa(payload, guard = () => {}) {
+    const target = await resolveMt4InstallTarget(payload.directory, payload.edition);
+    guard();
+    // Keep the generated credential bound to durable pairing before compiling or writing files.
+    const { token } = await this.ui({ action: "pair" });
+    const executable = await this.buildEa(target, token);
+    requireValue(token === this.state.token, "配对配置已更换，请重新生成 EA。", 409);
+    return { target, token, executable };
+  }
+  async install(payload) {
+    const checkPaused = () => {
+      const { unresolved } = this.status();
+      requireValue(!this.enabled, "请先暂停训练营的 MT4 交易，再安装或更新 EA。", 409);
+      requireValue(!unresolved, "请先核对未完成的 MT4 指令，再安装或更新 EA。", 409);
+    };
+    const { target, token, executable } = await this.prepareEa(payload, checkPaused);
+    return this.run(async () => {
+      checkPaused();
+      requireValue(token === this.state.token, "配对配置已更换，请重新生成 EA。", 409);
+      const installation = await installMt4Files(target, token, executable);
+      if (this.state.mt4DataDirectory !== target.root) {
+        this.state.mt4DataDirectory = target.root;
+        await this.save();
+      }
+      return { ...this.status(), installation };
+    });
+  }
+  startEmaTracking({ command, tracking }) {
+    const snapshot = this.snapshot;
+    requireValue(snapshot?.emaTrackingVersion === 1 && snapshot.executionVersion >= 3, "请更新 MT4 连接组件以使用后台跟踪", 409);
+    const serverTimestamp = (snapshot.capturedAt + (snapshot.serverUtcOffset ?? 0)) * 1000;
+    const symbol = snapshot.symbols.find(item => item.symbol === command?.symbol);
+    requireValue(validEmaStart(tracking, command, this.state.selection, symbol, serverTimestamp), "EMA 跟踪配置无效，请核对品种和周期");
+    const sameScope = run => run.accountKey === command.accountKey && run.symbol === command.symbol;
+    const existing = this.state.emaTracks.find(sameScope);
+    if (existing?.id === command.id) { this.submit(command); return; }
+    requireValue(!existing || existing.finished, "此品种已有 EMA 跟踪，请先管理原挂单", 409);
+    requireValue(!this.state.commands.some(item => item.id === command.id), "此下单指令已使用，请重新操作", 409);
+    const { period, side, priceOffset, mode = "single", reentry } = tracking.settings;
+    requireValue(mode === "single" || mode === "continuous", "EMA 下单模式无效");
+    requireValue(validEmaReentry(reentry) && (mode === "continuous" || reentry === undefined), "EMA 补单频率无效");
+    this.submit(command);
+    const run = { id: command.id, accountKey: command.accountKey, symbol: command.symbol,
+      timeframe: tracking.timeframe, settings: { period, side, priceOffset, mode, ...(reentry && { reentry }) }, lastCandle: tracking.lastCandle,
+      price: command.price, ema: tracking.ema, orderType: command.orderType, command: { id: command.id, type: "open", submittedAt: this.now() } };
+    const { lots, stopLoss, takeProfit, slippage, sizingMode, riskPercent } = this.state.commands.at(-1);
+    run.entry = { lots, stopLoss, takeProfit, slippage, sizingMode, riskPercent, discipline: tracking.discipline };
+    if (run.entry.discipline) {
+      // Check the saved plan before making it available to future background orders.
+      try {
+        const result = emaRenewalCommand(run, command.price, symbol, command.id, takeProfit);
+        requireValue(!result?.error, result?.error ?? "持续下单未通过交易纪律检查");
+      }
+      catch (error) { if (error instanceof Mt4Error) throw error; throw new Mt4Error("持续下单的事前计划无效"); }
+    }
+    this.state.emaTracks = [...this.state.emaTracks.filter(run => !sameScope(run)), run];
+  }
+  adoptEmaTracking({ accountKey: key, symbol, tracking }) {
+    requireValue(this.snapshot?.emaTrackingVersion === 1 && this.snapshot.executionVersion >= 3 && this.status().connection === "connected", "请连接已更新的 MT4 连接组件", 409);
+    requireValue(key === accountKey(this.snapshot) && symbol === this.state.selection.symbol, "账户或品种已变化，请重新读取", 409);
+    const existing = this.state.emaTracks.find(run => run.accountKey === key && run.symbol === symbol);
+    const source = parseMt4EmaTracking(JSON.stringify(tracking ?? null));
+    const order = source && emaTrackedOrder({ ...source, symbol }, this.snapshot.orders);
+    const serverTimestamp = (this.snapshot.capturedAt + (this.snapshot.serverUtcOffset ?? 0)) * 1000;
+    requireValue(source?.ticket && !source.command && !source.stopRequested && source.lastCandle < serverTimestamp && order?.comment?.startsWith("KLC:"), "原挂单已变化，请在 MT4 核对", 409);
+    if (existing?.ticket === source.ticket && existing.identity === source.identity) return;
+    requireValue(!existing || existing.finished, "此品种已有后台 EMA 跟踪", 409);
+    const { timeframe, settings, lastCandle, orderType, ticket, identity } = source;
+    const { period, side, priceOffset } = settings;
+    this.state.emaTracks = [...this.state.emaTracks.filter(run => run !== existing), {
+      id: randomUUID(), accountKey: key, symbol, timeframe, settings: { period, side, priceOffset }, lastCandle,
+      orderType, ticket, identity, price: order.openPrice,
+    }];
+  }
+  stopEmaTracking({ id, accountKey: key }) {
+    requireValue(this.snapshot && key === accountKey(this.snapshot), "账户已变化，请重新读取", 409);
+    const run = this.state.emaTracks.find(run => run.id === id && run.accountKey === key);
+    requireValue(run, "找不到原 EMA 跟踪，请重新读取订单", 409);
+    if (run.finished) return;
+    run.stopRequested = true;
+    if (!run.ticket && !run.command) {
+      run.finished = true;
+      run.status = run.settings.mode === "continuous" ? "已停止持续下单。" : "已停止 EMA 下单。";
+      return;
+    }
+    this.requestEmaCancellation(run);
+  }
+  setEmaTrackingPaused({ id, accountKey: key, paused }) {
+    requireValue(typeof paused === "boolean", "EMA 暂停设置无效");
+    requireValue(this.snapshot && key === accountKey(this.snapshot), "账户已变化，请重新读取", 409);
+    const run = this.state.emaTracks.find(run => run.id === id && run.accountKey === key);
+    requireValue(run?.entry && !run.finished && !run.stopRequested, "请先核对当前 EMA 下单状态", 409);
+    requireValue(this.enabled && this.status().connection === "connected" && this.snapshot.emaTrackingVersion === 1
+      && this.snapshot.executionVersion >= 3, "请连接 MT4 并开启交易后重试", 409);
+    if (paused) {
+      run.pauseRequested = true;
+      run.resumePending = false;
+      const order = emaTrackedOrder(run, this.snapshot.orders);
+      if (order) Object.assign(run.entry, { stopLoss: order.stopLoss, takeProfit: order.takeProfit });
+      if (run.ticket || run.command) this.requestEmaCancellation(run);
+      else run.status = "已暂停补单。";
+    } else {
+      if (!run.pauseRequested) return;
+      requireValue(!run.ticket && !run.command, "请等待原挂单撤销确认", 409);
+      run.pauseRequested = false;
+      run.resumePending = run.waitingSince == null;
+      run.lastRenewalCandle = undefined;
+      run.status = run.resumePending ? "正在按 EMA 恢复挂单。" : emaReentryWaitStatus(run.settings.reentry);
+      this.updateEmaTracking(this.snapshot, []);
+    }
+  }
+  requestEmaCancellation(run) {
+    const opening = run.command?.type === "open" && this.state.commands.find(command => command.id === run.command.id);
+    if (opening && opening.status === "queued") {
+      opening.status = "cancelled";
+      opening.error = "原 EMA 挂单已撤销。";
+    }
+    if (run.command?.type !== "cancel") run.cancelRequested = true;
+    run.status = "正在等待撤销原挂单。";
+    this.updateEmaTracking(this.snapshot, []);
+  }
+  updateEmaTracking(snapshot, samples) {
+    const key = accountKey(snapshot);
+    if (!snapshot.account.connected || this.now() - this.lastSeen > HEARTBEAT_TIMEOUT_MS) return;
+    const tracks = this.state.emaTracks.filter(run => run.accountKey === key && !run.finished);
+    for (const run of tracks) {
+      const receipt = run.command && this.state.commands.find(command => command.id === run.command.id);
+      reconcileEmaTracking(run, snapshot, receipt, this.now());
+    }
+    if (!this.enabled || snapshot.executionVersion < 3 || snapshot.emaTrackingVersion !== 1
+      || this.state.commands.some(command => ACTIVE.has(command.status))) return;
+    for (const run of tracks) {
+      if (run.finished || run.command || !run.cancelRequested) continue;
+      const order = emaTrackedOrder(run, snapshot.orders);
+      if (!order) continue;
+      if (this.queueEmaCommand(run, order, "cancel")) return;
+    }
+    const utcTimestamp = snapshot.capturedAt * 1000;
+    const serverTimestamp = utcTimestamp + (snapshot.serverUtcOffset ?? 0) * 1000;
+    const freshSymbol = name => snapshot.symbols.find(symbol => symbol.symbol === name && symbol.tradeAllowed
+      && this.now() / 1000 - symbol.quoteTime <= 30);
+    for (const sample of samples) {
+      const run = tracks.find(run => run.id === sample.id);
+      if (!run || run.finished || run.command || run.stopRequested || run.pauseRequested || sample.timestamp <= run.lastCandle
+        || sample.timestamp >= serverTimestamp) continue;
+      const order = emaTrackedOrder(run, snapshot.orders);
+      const symbol = freshSymbol(run.symbol);
+      const renewal = !run.ticket && (run.waitingSince != null || run.resumePending) && run.entry;
+      if ((!order && !renewal) || !symbol) continue;
+      const target = emaBackgroundTarget(run, sample, symbol);
+      if (!target) continue;
+      run.lastCandle = sample.timestamp;
+      run.ema = target.ema;
+      if (!order) continue;
+      if (target.price === order.openPrice) { run.status = undefined; continue; }
+      const rule = run.entry?.discipline?.riskRewardDiscipline;
+      const prices = {
+        side: run.settings.side, entryPrice: target.price, stopLoss: order.stopLoss, takeProfit: order.takeProfit,
+        tick: symbol.tickSize || symbol.point,
+      };
+      const takeProfit = resolveOrderTakeProfit(rule, prices);
+      const ratioError = checkOrderRiskReward(rule, { ...prices, takeProfit });
+      if (ratioError) { run.status = ratioError.message; continue; }
+      if (this.queueEmaCommand(run, order, "protect", target.price, takeProfit)) return;
+    }
+    // A timed renewal can use the most recent closed EMA between candle updates.
+    // After an attempted submission, wait for a fresh close before trying again.
+    for (const run of tracks) {
+      if (run.finished || run.command || run.stopRequested || run.pauseRequested || run.ticket
+        || (run.waitingSince == null && !run.resumePending) || !run.entry
+        || run.lastRenewalCandle === run.lastCandle) continue;
+      const candleEnd = mt4PeriodEnd(run.lastCandle, run.timeframe);
+      if (!run.resumePending) {
+        const nextCandle = candleEnd > run.waitingSince;
+        const reentry = run.settings.reentry;
+        if (!reentry && !nextCandle) continue;
+        if (!emaReentryReady(reentry, utcTimestamp - (run.waitingSinceUtc ?? utcTimestamp), nextCandle)) continue;
+      }
+      if ((run.resumePending || run.settings.reentry?.kind === "interval")
+        && (candleEnd > serverTimestamp || serverTimestamp >= mt4PeriodEnd(candleEnd, run.timeframe))) continue;
+      const symbol = freshSymbol(run.symbol);
+      if (!symbol) continue;
+      const price = emaOrderPrice(run.ema, run.settings.priceOffset, symbol.tickSize || symbol.point, symbol.digits);
+      run.lastRenewalCandle = run.lastCandle;
+      const next = price == null ? null : emaRenewalCommand(run, price, symbol, randomUUID());
+      if (!next?.command) {
+        run.status = next?.error ?? "等待有效挂单价，下一根收盘后再检查。";
+        continue;
+      }
+      try {
+        this.submit(next.command);
+        run.command = { id: next.command.id, type: "open", submittedAt: this.now() };
+        run.orderType = next.command.orderType;
+        run.price = price;
+        run.status = undefined;
+        return;
+      } catch (error) {
+        if (!(error instanceof Mt4Error)) throw error;
+        run.status = error.message;
+      }
+    }
+  }
+  queueEmaCommand(run, order, type, price, takeProfit = order.takeProfit) {
+    const id = randomUUID();
+    try {
+      this.submit({ id, accountKey: run.accountKey, symbol: run.symbol, type, ticket: order.ticket,
+        ...(price == null ? {} : { price, stopLoss: order.stopLoss, takeProfit }) }, order);
+      run.command = { id, type, submittedAt: this.now() };
+      run.status = undefined;
+      return true;
+    } catch (error) {
+      if (!(error instanceof Mt4Error)) throw error;
+      if (type === "cancel") run.cancelRequested = false;
+      run.status = error.message;
+      return false;
+    }
+  }
+  emaTrackingWire(snapshot) {
+    if (!this.enabled || !snapshot.account.connected || snapshot.emaTrackingVersion !== 1) return "";
+    const key = accountKey(snapshot);
+    const candidates = this.state.emaTracks.filter(run => run.accountKey === key && !run.finished && !run.command && !run.stopRequested
+      && !run.pauseRequested && (run.ticket || run.waitingSince != null || run.resumePending));
+    const wire = [];
+    if (candidates.length) {
+      for (let count = 0; count < Math.min(candidates.length, emaSampleBatchSize); count += 1) {
+        const run = candidates[this.emaCursor % candidates.length];
+        this.emaCursor = (this.emaCursor + 1) % candidates.length;
+        wire.push([run.id, Buffer.from(run.symbol).toString("hex"), run.timeframe, run.lastCandle, Number.isFinite(run.ema) ? 1 : 0].join("|"));
+      }
+    }
+    return wire.join(";");
+  }
+  submit(input, expectedOrder) {
     requireValue(input && ID.test(input.id), "命令标识无效");
     const c = { id: input.id, accountKey: text(input.accountKey, "账户标识", 64), type: input.type,
       symbol: input.symbol, side: input.side ?? "buy", orderType: input.orderType ?? "market",
@@ -275,7 +603,7 @@ export class Mt4Bridge {
       requireValue(Math.abs(price / s.point - Math.round(price / s.point)) < 1e-5, "价格精度不符合该品种报价");
       if (s.tickSize > 0) requireValue(Math.abs(price / s.tickSize - Math.round(price / s.tickSize)) < 1e-5, "价格不符合该品种的最小跳动单位");
     }
-    this.state.commands.push({ ...c, serialized, login: a.login, server: a.server, mode: a.mode, sessionId: this.snapshot.sessionId,
+    this.state.commands.push({ ...c, serialized, ...(expectedOrder ? { emaExpected: [expectedOrder.openTime, expectedOrder.type, expectedOrder.openPrice] } : {}), login: a.login, server: a.server, mode: a.mode, sessionId: this.snapshot.sessionId,
       status: "queued", createdAt: this.now(), expiresAt: this.now() + 15000, ticket: c.ticket, error: "" });
   }
   validateProtection(c, side, reference, distance) {
@@ -287,6 +615,14 @@ export class Mt4Bridge {
     requireValue(expected.length > 0 && supplied.length === expected.length && timingSafeEqual(supplied, expected), "MT4 配对凭证无效", 401);
     let next = normalizeMt4Snapshot(payload);
     next.archiveVersion = payload.archiveVersion === 1 ? 1 : 0;
+    next.archiveRangeVersion = next.archiveVersion && payload.archiveRangeVersion === 1 ? 1 : 0;
+    const emaSamples = !fast && next.emaTrackingVersion === 1 && payload.emaBars != null
+      ? list(payload.emaBars, emaSampleBatchSize, "EMA 收盘行情").map(sample => {
+          requireValue(sample && ID.test(sample.id), "EMA 行情标识无效");
+          return { id: sample.id, timestamp: number(sample.timestamp, "EMA 收盘 K 线时间", 1),
+            baseTimestamp: number(sample.baseTimestamp ?? 0, "EMA 行情起点", 0),
+            closes: list(sample.closes, emaSampleBarLimit, "EMA 收盘价").map(close => number(close, "EMA 收盘价", 1e-10)) };
+        }) : [];
     requireValue(Math.abs(this.now() / 1000 - next.capturedAt) <= 60, "电脑与终端时间不一致，请检查系统时间", 409);
     return this.run(() => {
       requireValue(token === this.state.token, "MT4 配对凭证已变化", 401);
@@ -307,14 +643,20 @@ export class Mt4Bridge {
             chart = { ...chart, bars: [...byTime.values()].sort((a,b) => a.timestamp - b.timestamp).slice(-300) };
           }
         }
-        next = { ...next, symbols: [...next.symbols, ...this.snapshot.symbols.filter(symbol => !hot.has(symbol.symbol))].slice(0, 300), chart, archiveVersion: this.snapshot.archiveVersion };
+        next = { ...next, symbols: [...next.symbols, ...this.snapshot.symbols.filter(symbol => !hot.has(symbol.symbol))].slice(0, 300), chart, archiveVersion: this.snapshot.archiveVersion, archiveRangeVersion: this.snapshot.archiveRangeVersion };
       }
       this.expire();
-      const fresh = this.snapshot && this.now() - this.lastSeen <= 15000;
+      const fresh = this.snapshot && this.now() - this.lastSeen <= HEARTBEAT_TIMEOUT_MS;
       requireValue(!fresh || next.sessionId === this.snapshot.sessionId, "另一个 MT4 连接正在使用该配对，请只挂载一次 EA", 409);
-      if (this.snapshot && (accountKey(next) !== accountKey(this.snapshot) || next.sessionId !== this.snapshot.sessionId)) this.stop("账户或终端已切换");
-      if (!next.account.connected || !next.account.tradeAllowed || (next.account.mode === "real" && !next.account.allowReal)) this.stop("MT4 交易权限或连接已关闭");
+      const changedTerminal = this.snapshot && (accountKey(next) !== accountKey(this.snapshot) || next.sessionId !== this.snapshot.sessionId);
+      if (changedTerminal) this.stop("账户或终端已切换");
+      if (changedTerminal || !fresh) {
+        this.marketBackfill = null; this.marketUpdate = null;
+        if (this.archiveJob?.backfill) this.archiveJob = null;
+      }
+      if (next.account.connected && (!next.account.tradeAllowed || (next.account.mode === "real" && !next.account.allowReal))) this.stop("MT4 交易权限或连接已关闭");
       this.snapshot = next; this.lastSeen = this.now();
+      if (next.account.connected) this.lastConnectedAt = this.lastSeen;
       if (!fast || next.receipts.length) this.collectArchive(next, fast ? { ...payload, archiveResponse: null } : payload);
       else if (marketBars.length) {
         // Persist the displayed fast tail without rebuilding order history/evidence.
@@ -332,8 +674,10 @@ export class Mt4Bridge {
         c.status = receipt.status; c.ticket = receipt.ticket; c.rawError = receipt.error; c.error = receiptError(receipt); c.updatedAt = this.now(); ack.push(c.id);
         if (receipt.status === "unknown") this.enabled = false;
       }
-      const c = this.enabled ? this.state.commands.find(c => c.status === "queued" || (c.status === "sent" && this.now() <= c.expiresAt)) : null;
-      if (c && c.type === "protect" && c.price > 0 && next.executionVersion < 3) {
+      if (!next.account.connected) this.stop("终端连接中断", { reconnect: true });
+      this.updateEmaTracking(next, emaSamples);
+      const c = this.enabled && next.account.connected ? this.state.commands.find(c => c.status === "queued" || (c.status === "sent" && this.now() <= c.expiresAt)) : null;
+      if (c && (c.emaExpected && next.emaTrackingVersion !== 1 || c.type === "protect" && c.price > 0 && next.executionVersion < 3)) {
         const delivered = c.status === "sent";
         c.status = delivered ? "unknown" : "failed";
         c.error = delivered ? "连接组件已变化，请核对挂单价格后确认结果" : "连接组件已变化，挂单价格未修改；请更新后重试";
@@ -346,17 +690,24 @@ export class Mt4Bridge {
         c.status = "sent"; c.sentAt ??= this.now(); this.dispatchTimes.set(c.id, this.now());
         wire = [c.id, c.login, Buffer.from(c.server).toString("hex"), c.mode, c.sessionId, Math.floor(c.expiresAt / 1000),
           c.type, c.symbol, c.side, c.orderType, c.lots, c.price, c.stopLoss, c.takeProfit, c.slippage, c.ticket].join("|");
-        if (c.sizingMode || c.gapMode) wire += "|" + [c.sizingMode ?? "fixed", c.riskPercent ?? 0, c.gapMode ?? "off", c.gapUnit ?? "percent", c.gapThreshold ?? 0, c.gapTimeframe ?? 0, Math.floor((c.gapBarTime ?? 0) / 1000)].join("|");
+        if (c.emaExpected) wire += "|" + c.emaExpected.join("|");
+        else if (c.sizingMode || c.gapMode) wire += "|" + [c.sizingMode ?? "fixed", c.riskPercent ?? 0, c.gapMode ?? "off", c.gapUnit ?? "percent", c.gapThreshold ?? 0, c.gapTimeframe ?? 0, Math.floor((c.gapBarTime ?? 0) / 1000)].join("|");
       }
       if (!next.symbols.some(s => s.symbol === this.state.selection.symbol)) this.state.selection.symbol = next.symbols.some(s => s.symbol === next.chart.symbol) ? next.chart.symbol : next.symbols[0]?.symbol ?? "";
-      return { protocolVersion: 1, wire, symbol: this.state.selection.symbol, timeframe: this.state.selection.timeframe, ack: ack.join(","), fastPollMs: next.commandPollVersion === 1 ? 200 : 0, archiveWire: fast ? "" : this.archiveWire(next) };
+      const commandWakeFile = this.commandWakePath && next.commandWakeVersion === 1 ? path.basename(this.commandWakePath) : "";
+      const archiveWire = fast ? "" : this.archiveWire(next);
+      if (!fast) this.repairMarketCache(next, accountKey(next));
+      return { protocolVersion: 1, wire, symbol: this.state.selection.symbol, timeframe: this.state.selection.timeframe, ack: ack.join(","), fastPollMs: next.commandPollVersion === 1 ? 200 : 0, commandWakeFile, archiveWire,
+        ...(next.emaTrackingVersion === 1 && !fast ? { emaWire: this.emaTrackingWire(next) } : {}) };
     });
   }
   collectArchive(next, payload) {
     try {
       const key = accountKey(next), total = payload.archiveVersion === 1 ? number(payload.historyTotal, "历史数量", 0, 10000000) : 0;
       if (next.archiveVersion && (!this.archiveScan || this.archiveScan.accountKey !== key || this.archiveScan.sessionId !== next.sessionId || this.archiveScan.total !== total)) {
-        this.archiveScan = { accountKey: key, sessionId: next.sessionId, total, offset: 0, complete: total === 0, updatedAt: this.now() }; this.archiveJob = null;
+        this.archiveScan = { accountKey: key, sessionId: next.sessionId, total, offset: 0, complete: total === 0, updatedAt: this.now() };
+        this.archiveHistoryRetryAt = 0;
+        if (this.archiveJob?.kind === 'h') this.archiveJob = null;
       }
       let page = null;
       const reply = payload.archiveResponse, job = this.archiveJob;
@@ -370,11 +721,29 @@ export class Mt4Bridge {
           const scan = { ...this.archiveScan, offset: reply.next, complete: reply.next >= total, updatedAt: this.now() };
           this.archive.ingest(next, { historyPage: page, scan }); this.archiveScan = scan;
         } else {
-          requireValue(reply.kind === 'b', "历史行情回报无效");
+          requireValue(reply.kind === job.kind, "历史行情回报无效");
           const normalized = normalizeMt4Snapshot({ ...next, chart: { symbol: job.symbol, timeframe: job.timeframe, bars: reply.bars } });
-          this.archive.saveBars(key, job.symbol, job.timeframe, normalized.chart.bars);
-          const covered = reply.ok && normalized.chart.bars.some(bar => bar.timestamp <= job.anchor * 1000 && job.anchor * 1000 < mt4PeriodEnd(bar.timestamp, job.timeframe));
-          this.archive.finishMarketRequest(key, job.symbol, job.timeframe, job.anchor, covered ? 'complete' : 'missing');
+          const bars = normalized.chart.bars, before = job.anchor * 1000, from = job.from * 1000;
+          const ranged = job.kind === 'r';
+          if (ranged) requireValue(bars.length <= 400 && bars.every(bar => bar.timestamp >= from && bar.timestamp < before), "历史行情回报范围无效");
+          const covered = reply.ok === true && (ranged || bars.some(bar => bar.timestamp <= before && before < mt4PeriodEnd(bar.timestamp, job.timeframe)));
+          if (job.gap) {
+            const older = covered ? bars.filter(bar => bar.timestamp > job.gap.left && bar.timestamp < before) : [];
+            const inserted = this.archive.saveMissingBars(key, job.symbol, job.timeframe, older);
+            if (inserted.length) this.marketUpdate = { id: job.id, symbol: job.symbol, timeframe: job.timeframe, before, oldest: inserted[0].timestamp };
+            if (ranged) this.marketGaps.advanceRange(job.gap, job.from, this.now(), covered);
+            else this.marketGaps.advance(job.gap, covered ? bars[0]?.timestamp : undefined, this.now());
+          } else if (job.backfill) {
+            const older = covered ? bars.filter(bar => bar.timestamp < before) : [];
+            if (older.length) {
+              this.archive.saveBars(key, job.symbol, job.timeframe, older);
+              this.marketUpdate = { id: job.id, symbol: job.symbol, timeframe: job.timeframe, before, oldest: older[0].timestamp };
+            }
+            this.advanceMarketBackfill(job, older[0]?.timestamp);
+          } else {
+            this.archive.saveBars(key, job.symbol, job.timeframe, normalized.chart.bars);
+            this.archive.finishMarketRequest(key, job.symbol, job.timeframe, job.anchor, covered ? 'complete' : 'missing');
+          }
           if (this.chartJob?.id === job.id) this.chartJob = { ...job, status: covered ? 'complete' : 'missing', error: covered ? '' : '终端暂未提供该时段行情，请稍后补取' };
         }
         this.archiveJob = null;
@@ -383,25 +752,136 @@ export class Mt4Bridge {
       this.archiveError = "";
     } catch (error) { this.archiveError = error instanceof Mt4Error ? error.message : "历史档案未保存，请检查本机存储后重试同步"; }
   }
+  readArchiveBars(query) {
+    return this.archive.bars(query, (key, symbol, timeframe, timestamps) => {
+      // Chart history is shared. Prefer the attached terminal when it reports this exact symbol.
+      const next = this.snapshot;
+      const source = next?.symbols.some(instrument => instrument.symbol === symbol) ? accountKey(next) : key;
+      this.marketGaps.observe(source, symbol, timeframe, timestamps, this.now());
+    });
+  }
+  observeMarketGaps(next, key) {
+    if (!next.account.connected) return;
+    const now = this.now(), { symbol, timeframe, bars } = next.chart;
+    if (bars.length && symbol === this.state.selection.symbol && timeframe === this.state.selection.timeframe) {
+      const scan = this.marketGapScan;
+      const scope = JSON.stringify([key, next.sessionId, symbol, timeframe, bars.at(-1).timestamp]);
+      if (scan?.scope !== scope || now - scan.at >= 60000) {
+        this.readArchiveBars({ accountKey: key, symbol, timeframe, limit: 350 });
+        this.marketGapScan = { scope, at: now };
+      }
+    }
+  }
+  nextMarketGap(next, key) {
+    if (!next.account.connected) return null;
+    const now = this.now(), ranged = next.archiveRangeVersion === 1;
+    const gap = this.marketGaps.next(key, next.symbols, now, ranged ? 'rangeCursor' : 'cursor');
+    if (!gap) return null;
+    const job = { id: randomUUID(), accountKey: key, sessionId: next.sessionId, symbol: gap.symbol, timeframe: gap.timeframe, gap, createdAt: now };
+    if (!ranged) return { ...job, kind: 'b', anchor: Math.floor(gap.cursor / 1000) };
+    const { from, before } = this.marketGaps.range(gap);
+    return { ...job, kind: 'r', from, anchor: before };
+  }
+  nextMarketCacheSync(next, key, now) {
+    const { symbol, timeframe, bars } = next.chart;
+    const latest = bars.at(-1)?.timestamp;
+    if (!latest || symbol !== this.state.selection.symbol || timeframe !== this.state.selection.timeframe) return null;
+    const scope = JSON.stringify([key, next.sessionId, symbol, timeframe]);
+    if (this.marketCacheSync?.scope !== scope) {
+      this.marketCacheSync = { scope, symbol, timeframe, left: 0, cursor: latest, ceiling: latest, found: false, retryAt: 0 };
+    }
+    const scan = this.marketCacheSync;
+    if (scan.retryAt > now) return null;
+    if (!scan.cursor && (latest > scan.ceiling || !scan.found)) {
+      scan.left = scan.found ? scan.ceiling - 1 : 0;
+      scan.cursor = scan.ceiling = latest;
+    }
+    return scan.cursor ? scan : null;
+  }
+  repairMarketCache(next, key) {
+    if (this.marketCacheWork || !next.account.connected) return;
+    const now = this.now();
+    const gap = this.marketGaps.next(key, next.symbols, now, 'cacheCursor');
+    const scan = gap ? null : this.nextMarketCacheSync(next, key, now);
+    const scope = gap ?? scan;
+    if (!scope) return;
+    const { symbol, timeframe, left } = scope, right = gap ? gap.cacheCursor : scan.cursor;
+    // Cache reads have their own cursor and do not wait for an EA archive reply.
+    this.marketCacheWork = Promise.resolve().then(async () => {
+      const sources = this.archive.cachedMarketSources(key, symbol, timeframe);
+      const records = await this.readMarketCache(this.state.mt4DataDirectory, next.account.server, sources, { symbol, timeframe, left, right });
+      return { sources, records };
+    })
+      .then(({ sources, records }) => this.run(() => {
+        if (!this.snapshot || accountKey(this.snapshot) !== key || this.snapshot.sessionId !== next.sessionId) return;
+        const byAccount = new Map(sources.map(source => [source.accountKey, []]));
+        for (const { accountKey, bar } of records) byAccount.get(accountKey).push(bar);
+        let oldest = right;
+        for (const [source, bars] of byAccount) {
+          const inserted = this.archive.saveMissingBars(source, symbol, timeframe, bars);
+          if (inserted.length) oldest = Math.min(oldest, inserted[0].timestamp);
+        }
+        if (oldest < right) this.marketUpdate = { id: randomUUID(), symbol, timeframe, before: right, oldest };
+        const first = records[0]?.bar.timestamp;
+        if (gap) this.marketGaps.advanceCache(gap, first, this.now());
+        else {
+          scan.found ||= first != null;
+          scan.cursor = first ?? 0;
+          if (!scan.found) scan.retryAt = this.now() + 60000;
+        }
+      }))
+      .catch(() => {
+        if (gap) this.marketGaps.advanceCache(gap, undefined, this.now());
+        else scan.retryAt = this.now() + 60000;
+      })
+      .finally(() => { this.marketCacheWork = null; });
+  }
+  advanceMarketBackfill(job, oldest) {
+    const cursor = this.marketBackfill;
+    if (cursor?.key !== job.backfill) return;
+    if (!oldest) { cursor.retryAt = this.now() + 60000; return; }
+    cursor.timestamp = oldest;
+  }
+  nextMarketBackfill(next, accountKey) {
+    const { symbol, timeframe, bars } = next.chart;
+    if (next.marketPollVersion !== 1 || !next.account.connected || !bars.length || symbol !== this.state.selection.symbol || timeframe !== this.state.selection.timeframe) return null;
+    const key = JSON.stringify([symbol, timeframe]);
+    if (this.marketBackfill?.key !== key) {
+      // Start at the edge of the MT4 snapshot so gaps inside an older archive cannot short-circuit the scan.
+      this.marketBackfill = { key, timestamp: bars[0].timestamp, retryAt: 0 };
+    }
+    const cursor = this.marketBackfill;
+    if (cursor.retryAt > this.now()) return null;
+    return { id: randomUUID(), kind: 'b', accountKey, sessionId: next.sessionId, symbol, timeframe, anchor: Math.floor(cursor.timestamp / 1000), backfill: key, createdAt: this.now() };
+  }
   archiveWire(next) {
     try {
     if (!next.archiveVersion || this.archiveError) return '';
     const key = accountKey(next);
+    const now = this.now();
+    this.observeMarketGaps(next, key);
     if (this.archiveJob && (this.archiveJob.accountKey !== key || this.archiveJob.sessionId !== next.sessionId)) this.archiveJob = null;
-    if (this.archiveJob && this.now() - this.archiveJob.createdAt > 60000) {
+    if (this.archiveJob && now - this.archiveJob.createdAt > (this.archiveJob.kind === 'b' ? 60000 : BACKGROUND_ARCHIVE_TIMEOUT_MS)) {
       if (this.archiveJob.kind === 'b' && this.chartJob?.id === this.archiveJob.id) this.chartJob = { ...this.archiveJob, status: 'missing', error: '历史行情读取超时，请重新补取' };
-      if (this.archiveJob.kind === 'b') this.archive.finishMarketRequest(key, this.archiveJob.symbol, this.archiveJob.timeframe, this.archiveJob.anchor, 'missing');
+      if (this.archiveJob.kind === 'h') this.archiveHistoryRetryAt = now + HISTORY_PAGE_RETRY_MS;
+      else if (this.archiveJob.kind === 'r') this.marketGaps.advanceRange(this.archiveJob.gap, this.archiveJob.from, now, false);
+      else if (this.archiveJob.gap) this.marketGaps.advance(this.archiveJob.gap, undefined, now);
+      else if (this.archiveJob.backfill) this.advanceMarketBackfill(this.archiveJob);
+      else if (this.archiveJob.kind === 'b') this.archive.finishMarketRequest(key, this.archiveJob.symbol, this.archiveJob.timeframe, this.archiveJob.anchor, 'missing');
       this.archiveJob = null;
     }
-    if (!this.archiveJob && this.chartJob?.status === 'queued' && this.chartJob.accountKey === key) this.archiveJob = { ...this.chartJob, sessionId: next.sessionId, createdAt: this.now() };
-    if (!this.archiveJob && this.archiveScan?.accountKey === key && !this.archiveScan.complete) this.archiveJob = { id: randomUUID(), kind: 'h', accountKey: key, sessionId: next.sessionId, offset: this.archiveScan.offset, total: this.archiveScan.total, createdAt: this.now() };
+    if (!this.archiveJob && this.chartJob?.status === 'queued' && this.chartJob.accountKey === key) this.archiveJob = { ...this.chartJob, sessionId: next.sessionId, createdAt: now };
+    if (!this.archiveJob && this.archiveScan?.accountKey === key && !this.archiveScan.complete && now >= this.archiveHistoryRetryAt) {
+      this.archiveJob = { id: randomUUID(), kind: 'h', accountKey: key, sessionId: next.sessionId, offset: this.archiveScan.offset, total: this.archiveScan.total, createdAt: now };
+    }
     if (!this.archiveJob) {
       const pending = this.archive.nextMarketRequest(key);
-      if (pending) this.archiveJob = { ...pending, id: randomUUID(), kind: 'b', accountKey: key, sessionId: next.sessionId, createdAt: this.now() };
+      if (pending) this.archiveJob = { ...pending, id: randomUUID(), kind: 'b', accountKey: key, sessionId: next.sessionId, createdAt: now };
     }
+    if (!this.archiveJob) this.archiveJob = this.nextMarketGap(next, key) ?? this.nextMarketBackfill(next, key);
     const job = this.archiveJob; if (!job) return '';
     return [job.id, job.kind, next.account.login, Buffer.from(next.account.server).toString('hex'), next.account.mode, next.sessionId,
-      ...(job.kind === 'h' ? [job.offset, job.total] : [Buffer.from(job.symbol).toString('hex'), job.timeframe, job.anchor])].join('|');
+      ...(job.kind === 'h' ? [job.offset, job.total] : [Buffer.from(job.symbol).toString('hex'), job.timeframe, ...(job.kind === 'r' ? [job.from] : []), job.anchor])].join('|');
     } catch { this.archiveError = '历史行情任务未能读取，请检查本机存储后重试同步'; return ''; }
   }
   archiveRequest(payload) {

@@ -97,6 +97,10 @@ export type EnginePosition = {
   instrumentEconomics?: InstrumentEconomics;
 };
 
+export function hasPositionOpenedAt(position: Pick<EnginePosition, "entryTimestamp">, timestamp: number) {
+  return position.entryTimestamp <= timestamp;
+}
+
 export type EngineFill = {
   id: string;
   orderId: string;
@@ -549,6 +553,7 @@ export function executeBarStep<
 >(input: ExecutionStepInput<TOrder, TPosition>): ExecutionStepResult<TOrder, TPosition> {
   const profile = normalizeExecutionCostProfile(input.profile);
   const positions = input.positions.map((position) => ({ ...position })) as TPosition[];
+  const isOpenAtBar = (position: TPosition) => position.status === "open" && hasPositionOpenedAt(position, input.bar.timestamp);
   const fills: EngineFill[] = [];
   const rejections: EngineRejection[] = [];
   const consumedOrderIds: string[] = [];
@@ -615,6 +620,14 @@ export function executeBarStep<
       remainingOrders.push(order);
       continue;
     }
+    const positionIndex = order.action === "close"
+      ? positions.findIndex((position) => position.id === order.positionId && position.status === "open")
+      : -1;
+    // A rewind moves the replay cursor while keeping already booked positions.
+    if (positionIndex >= 0 && !hasPositionOpenedAt(positions[positionIndex], input.bar.timestamp)) {
+      remainingOrders.push(order);
+      continue;
+    }
     const orderEconomics = order.instrumentEconomics ?? input.instrumentEconomics;
     const resolvedPrice = resolveOrderExecutionPrice(order, input.bar, profile, orderEconomics);
     if (resolvedPrice == null) {
@@ -653,7 +666,7 @@ export function executeBarStep<
         const snapshot = marginAccountSnapshot({
           externalMargin: input.externalMargin,
           balance: cashBalance,
-          positions,
+          positions: positions.filter(isOpenAtBar),
           sourcePrice: resolvedPrice.sourcePrice,
           spreadBps: profile.spreadBps,
           economics: orderEconomics!,
@@ -754,7 +767,6 @@ export function executeBarStep<
       continue;
     }
 
-    const positionIndex = positions.findIndex((position) => position.id === order.positionId && position.status === "open");
     if (positionIndex < 0) {
       consumedOrderIds.push(order.id);
       rejections.push({
@@ -803,18 +815,17 @@ export function executeBarStep<
   }
 
   let liquidation: ExecutionStepResult<TOrder, TPosition>["liquidation"];
-  const marginEconomics = positions.find((position) => (
-    position.status === "open" && isMarginEconomics(position.instrumentEconomics)
-  ))?.instrumentEconomics ?? input.instrumentEconomics;
+  const open = positions.filter(isOpenAtBar);
+  const marginEconomics = open.find((position) => isMarginEconomics(position.instrumentEconomics))
+    ?.instrumentEconomics ?? input.instrumentEconomics;
   if (input.capitalMode && isMarginEconomics(marginEconomics)) {
-    const open = positions.filter((position) => position.status === "open");
     const onlyLong = open.length > 0 && open.every((position) => position.side === "long");
     const onlyShort = open.length > 0 && open.every((position) => position.side === "short");
     const checkPrice = onlyLong ? input.bar.low : onlyShort ? input.bar.high : input.bar.close;
     const marginBefore = marginAccountSnapshot({
       externalMargin: input.externalMargin,
       balance: cashBalance,
-      positions,
+      positions: open,
       sourcePrice: checkPrice,
       spreadBps: profile.spreadBps,
       economics: marginEconomics!,
@@ -825,7 +836,7 @@ export function executeBarStep<
       remainingOrders = [];
       for (let index = 0; index < positions.length; index += 1) {
         const position = positions[index];
-        if (position.status !== "open") continue;
+        if (!isOpenAtBar(position)) continue;
         const side = position.side === "long" ? "sell" : "buy";
         const economics = position.instrumentEconomics ?? marginEconomics;
         const quotePrice = sourceQuotePrice(side, checkPrice, profile.spreadBps, economics);
@@ -846,7 +857,7 @@ export function executeBarStep<
       const marginAfter = marginAccountSnapshot({
         externalMargin: input.externalMargin,
         balance: cashBalance,
-        positions,
+        positions: [],
         sourcePrice: input.bar.close,
         spreadBps: profile.spreadBps,
         economics: marginEconomics!,
@@ -859,7 +870,7 @@ export function executeBarStep<
     ? marginAccountSnapshot({
       externalMargin: input.externalMargin,
       balance: cashBalance,
-      positions,
+      positions: liquidation ? [] : open,
       sourcePrice: input.bar.close,
       spreadBps: profile.spreadBps,
       reservedMargin: remainingOrders.reduce((sum, order) => sum + Math.max(0, Number(order.reservedMargin ?? 0)), 0),

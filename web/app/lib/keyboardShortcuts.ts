@@ -7,7 +7,7 @@ export const shortcutActions = [
   { id: "timeframePrevious", group: "看盘", label: "上一个时间周期", key: "BracketLeft", repeat: false, help: "在当前可用周期内切换。" },
   { id: "timeframeNext", group: "看盘", label: "下一个时间周期", key: "BracketRight", repeat: false, help: "在当前可用周期内切换。" },
   { id: "indicators", group: "看盘", label: "图表指标设置", key: "KeyI", repeat: false, help: "打开或收起图表指标设置。" },
-  { id: "replayPrevious", group: "回放", label: "上一根 K 线", key: "ArrowLeft", repeat: true, help: "暂停播放后回退一根；沿用现有回退范围，不撤销已发生的交易。随机训练不可回退。" },
+  { id: "replayPrevious", group: "回放", label: "上一根 K 线", key: "ArrowLeft", repeat: true, help: "暂停播放并回退一根，已发生的交易保留。随机训练和严格模式下的所有训练均禁止回退。" },
   { id: "replayNext", group: "回放", label: "下一根 K 线", key: "ArrowRight", repeat: true, help: "暂停播放后推进一根；已有委托按现有训练规则执行。" },
   { id: "replayForwardFive", group: "回放", label: "前进五根 K 线", key: "Shift+ArrowRight", repeat: true, help: "每次推进五根，仍遵循交易时段、委托及训练结束边界。" },
   { id: "replayPlay", group: "回放", label: "播放 / 暂停", key: "Space", repeat: false, help: "切换训练自动播放状态；长按只切换一次。" },

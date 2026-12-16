@@ -7,7 +7,7 @@ export async function fetchLocalData(path: string, init?: RequestInit, timeoutMs
   try {
     return await fetch(`${localDataOrigin}${path}`, {
       ...init,
-      signal: controller.signal,
+      signal: init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
       cache: "no-store",
     });
   } finally {

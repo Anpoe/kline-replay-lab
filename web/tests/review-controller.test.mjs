@@ -4,11 +4,13 @@ import { applyCorporateActionsBeforeBar } from "../app/lib/corporateActionExecut
 
 import {
   buildReviewSessionSummariesInBatches,
+  compareReviewSessions,
   createReviewRestoreRequest,
   filterReviewSessions,
   hasMeaningfulTrainingActivity,
   nextReviewSessionVisibleCount,
   normalizeReviewError,
+  reviewSessionTimestamp,
   visibleReviewSessionItems,
 } from "../app/features/review/reviewController.ts";
 
@@ -37,8 +39,8 @@ test("empty completed A-share replay remains removable after automatic corporate
 });
 
 const sessions = [
-  { id: "completed-plan", instrumentId: "600519.SH", timeframe: "1d", modeLabel: "随机训练", completed: true, hasPlan: true, patternNames: ["突破"] },
-  { id: "active-no-plan", instrumentId: "AAPL", timeframe: "1h", modeLabel: "自由训练", completed: false, hasPlan: false, patternNames: [] },
+  { id: "completed", instrumentId: "600519.SH", timeframe: "1d", modeLabel: "随机训练", completed: true, patternNames: ["突破"] },
+  { id: "active", instrumentId: "AAPL", timeframe: "1h", modeLabel: "自由训练", completed: false, patternNames: [] },
 ];
 
 test("复盘筛选只依赖标准化会话摘要", () => {
@@ -47,15 +49,31 @@ test("复盘筛选只依赖标准化会话摘要", () => {
     timeframe: "all",
     modeLabel: "all",
     status: "all",
-    planStatus: "all",
-  }).map((session) => session.id), ["completed-plan"]);
+  }).map((session) => session.id), ["completed"]);
   assert.deepEqual(filterReviewSessions(sessions, {
     query: "",
     timeframe: "1h",
     modeLabel: "all",
     status: "active",
-    planStatus: "unwritten",
-  }).map((session) => session.id), ["active-no-plan"]);
+  }).map((session) => session.id), ["active"]);
+});
+
+test("复盘按创建时间或最后一次保存时间排序，兼容没有更新时间的记录", () => {
+  const datedSessions = [
+    { id: "recently-operated", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-30T00:00:00Z" },
+    { id: "newly-created", createdAt: "2026-11-25T00:00:00Z", updatedAt: "2026-11-26T00:00:00Z" },
+    { id: "old-record", createdAt: "2026-11-15T00:00:00Z" },
+    { id: "unknown-date", createdAt: "invalid", updatedAt: "" },
+    { id: "equal-time", createdAt: "2026-11-15T00:00:00Z", updatedAt: "invalid" },
+  ];
+  const order = (sort) => datedSessions.toSorted((left, right) => compareReviewSessions(left, right, sort)).map(({ id }) => id);
+  assert.deepEqual(order(), ["recently-operated", "newly-created", "old-record", "equal-time", "unknown-date"]);
+  assert.deepEqual(order("created-desc"), ["newly-created", "old-record", "equal-time", "recently-operated", "unknown-date"]);
+  assert.deepEqual(order("created-asc"), ["recently-operated", "old-record", "equal-time", "newly-created", "unknown-date"]);
+  assert.deepEqual(order("updated-desc"), ["recently-operated", "newly-created", "old-record", "equal-time", "unknown-date"]);
+  assert.deepEqual(order("updated-asc"), ["old-record", "equal-time", "newly-created", "recently-operated", "unknown-date"]);
+  assert.equal(reviewSessionTimestamp(datedSessions[2], "updatedAt"), Date.parse(datedSessions[2].createdAt));
+  assert.equal(reviewSessionTimestamp(datedSessions[3], "updatedAt"), null);
 });
 
 test("恢复请求明确区分预览和正式恢复", () => {

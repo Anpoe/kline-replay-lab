@@ -1,7 +1,10 @@
-import type {
-  ReviewRestoreRequest,
-  ReviewSessionFilterRecord,
-  ReviewSessionFilters,
+import {
+  defaultReviewSessionSort,
+  reviewSessionSortOptions,
+  type ReviewRestoreRequest,
+  type ReviewSessionFilterRecord,
+  type ReviewSessionFilters,
+  type ReviewSessionSort,
 } from "./reviewContracts.ts";
 
 export const REVIEW_SESSION_PAGE_SIZE = 50;
@@ -52,6 +55,26 @@ export function hasMeaningfulTrainingActivity(state: ReviewSessionActivityState)
       }
       return true;
     });
+}
+
+export function compactReviewSessionState(state: Record<string, unknown>) {
+  if (!Number.isFinite(state.cursor) || !Array.isArray(state.positions) || !Array.isArray(state.pendingOrders)) return null;
+  const array = (value: unknown) => Array.isArray(value) ? value : [];
+  const { cursor, positions, decision, decisionSubmissions, trainingTask, tradingMode, pnlSnapshot, marketRules, randomSeed, dataSnapshotId } = state;
+  return {
+    stateJson: JSON.stringify({
+      cursor, positions, pendingOrders: [], decision, decisionSubmissions, trainingTask, tradingMode, pnlSnapshot, marketRules, randomSeed, dataSnapshotId,
+    }),
+    hasRecordedActivity: hasMeaningfulTrainingActivity({
+      positions,
+      pendingOrders: state.pendingOrders,
+      executions: array(state.executions),
+      orderRejections: array(state.orderRejections),
+      drawings: array(state.drawings),
+      events: array(state.events),
+      hasDecisionContent: false,
+    }),
+  };
 }
 
 type ReviewSessionSummaryBatchOptions = {
@@ -126,8 +149,32 @@ export function filterReviewSessions<T extends ReviewSessionFilterRecord>(
     && (filters.timeframe === "all" || session.timeframe === filters.timeframe)
     && (filters.modeLabel === "all" || session.modeLabel === filters.modeLabel)
     && (filters.status === "all" || (filters.status === "completed" ? session.completed : !session.completed))
-    && (filters.planStatus === "all" || (filters.planStatus === "written" ? session.hasPlan : !session.hasPlan))
   ));
+}
+
+type ReviewSessionDates = { id: string; createdAt: string; updatedAt?: string };
+
+export function reviewSessionTimestamp(session: ReviewSessionDates, field: "createdAt" | "updatedAt") {
+  if (field === "updatedAt") {
+    const updatedAt = Date.parse(session.updatedAt ?? "");
+    if (Number.isFinite(updatedAt)) return updatedAt;
+  }
+  const createdAt = Date.parse(session.createdAt);
+  return Number.isFinite(createdAt) ? createdAt : null;
+}
+
+export function compareReviewSessions(
+  left: ReviewSessionDates,
+  right: ReviewSessionDates,
+  sort: ReviewSessionSort = defaultReviewSessionSort,
+) {
+  const { field, descending } = reviewSessionSortOptions[sort];
+  const leftTime = reviewSessionTimestamp(left, field);
+  const rightTime = reviewSessionTimestamp(right, field);
+  if (leftTime === rightTime) return right.id.localeCompare(left.id);
+  if (leftTime === null) return 1;
+  if (rightTime === null) return -1;
+  return descending ? rightTime - leftTime : leftTime - rightTime;
 }
 
 export function createReviewRestoreRequest(

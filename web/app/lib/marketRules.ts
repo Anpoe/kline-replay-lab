@@ -1,3 +1,4 @@
+import { hasPositionOpenedAt } from "./executionEngine.ts";
 import {
   createGoldInstrumentEconomics,
   createFxInstrumentEconomics,
@@ -315,6 +316,9 @@ export function validateCloseOrder(
 ): RuleValidation {
   if (!rules.tradingEnabled) {
     return { ok: false, code: "market_rule_not_implemented", message: `${rules.name}暂未开放模拟交易` };
+  }
+  if (!hasPositionOpenedAt(position, submittedAt)) {
+    return { ok: false, code: "position_not_open_at_bar", message: "请回放至这笔持仓的开仓时间后再平仓" };
   }
   if (
     rules.tPlusOne

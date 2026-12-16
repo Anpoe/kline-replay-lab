@@ -113,6 +113,16 @@ test("saves and restores MACD settings independently of moving averages", () => 
   assert.equal(storage.getItem(settingsStorageKeys.movingAverageSettings), null);
 });
 
+test("restores ATR settings after reopening and recovers a damaged ATR preference", () => {
+  const storage = createMemoryStorage();
+  createSettingsStorageGateway(storage).saveAtrSettings({ enabled: true, period: 21 });
+  const reopened = createSettingsStorageGateway(storage);
+  assert.deepEqual(reopened.loadAtrSettings(), { enabled: true, period: 21 });
+  storage.setItem(settingsStorageKeys.atrSettings, "{");
+  assert.deepEqual(reopened.loadAtrSettings(), { enabled: false, period: 14 });
+  assert.equal(storage.getItem(settingsStorageKeys.atrSettings), null);
+});
+
 test("keeps a local hidden-pattern shadow across legacy and synced preference reads", () => {
   const hiddenId = defaultPatternPresets[0].id;
   const storage = createMemoryStorage({
@@ -255,8 +265,10 @@ test("preferences gateway exposes a stable error for non-OK responses", async ()
 test("restores chosen trading hours after saving and recreating the settings gateway", () => {
   const storage = createMemoryStorage();
   const session = { enabled: true, startTime: "07:00", endTime: "18:00", skipWeekends: true };
-  createSettingsStorageGateway(storage).saveAppSettings({ ...defaultAppSettings, replayTradingSession: session });
-  assert.deepEqual(createSettingsStorageGateway(storage).loadAppSettings().settings.replayTradingSession, session);
+  for (const preference of [{ ...session, remindOutsideHours: true }, session]) {
+    createSettingsStorageGateway(storage).saveAppSettings({ ...defaultAppSettings, replayTradingSession: preference });
+    assert.deepEqual(createSettingsStorageGateway(storage).loadAppSettings().settings.replayTradingSession, preference);
+  }
 });
 
 test("serializes preference saves so a slower old write cannot overwrite the latest settings", async () => {

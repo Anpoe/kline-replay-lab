@@ -14,7 +14,7 @@ export function createCandleHistory({ load, onChange, keyOf, validate = () => {}
   let state = { bars: [], loading: false, error: '', hasBefore: true, hasAfter: false };
   let context = null, identity = '', controller = null, generation = 0, failed = null, tail = [];
   const publish = changes => { state = { ...state, ...changes }; onChange(state); };
-  const read = async query => {
+  const read = async (query, incremental = false) => {
     if (!context || state.loading) return;
     const version = generation, requestContext = context;
     controller = new AbortController();
@@ -27,12 +27,13 @@ export function createCandleHistory({ load, onChange, keyOf, validate = () => {}
       let bars = mergeCandles(state.bars, page.bars);
       // Never overwrite the displayed (possibly frozen) live tail with a DB quote.
       if (context.live) bars = mergeCandles(bars, tail);
+      const hasBefore = incremental && bars[0]?.timestamp === state.bars[0]?.timestamp ? state.hasBefore : page.hasBefore === true;
       publish({ bars, digits: page.digits, loading: false,
-        hasBefore: query.after ? state.hasBefore : page.hasBefore === true,
+        hasBefore: query.after ? state.hasBefore : hasBefore,
         hasAfter: context.live ? false : query.before ? state.hasAfter : page.hasAfter === true });
     } catch (error) {
       if (signal.aborted || version !== generation) return;
-      failed = query;
+      failed = { query, incremental };
       publish({ loading: false, error: error instanceof Error ? error.message : '历史行情读取失败，请重试。' });
     }
   };
@@ -57,7 +58,12 @@ export function createCandleHistory({ load, onChange, keyOf, validate = () => {}
       if (state.error || !state.bars.length || (direction === 'before' ? !state.hasBefore : !state.hasAfter)) return;
       return read(direction === 'before' ? { before: state.bars[0].timestamp } : { after: state.bars.at(-1).timestamp });
     },
-    retry() { if (failed) return read(failed); },
+    archiveUpdated(before, oldest) {
+      if (!state.bars.length || state.loading || state.error) return;
+      if (before > state.bars[0].timestamp && oldest <= state.bars.at(-1).timestamp) return read({ before }, true);
+      if (oldest < state.bars[0].timestamp && !state.hasBefore) publish({ hasBefore: true });
+    },
+    retry() { if (failed) return read(failed.query, failed.incremental); },
     dispose() { generation++; controller?.abort(); context = null; identity = ''; },
   };
 }

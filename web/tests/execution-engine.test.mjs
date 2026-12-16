@@ -88,6 +88,26 @@ test("new positions cannot hit attached exits on their entry bar", () => {
   assert.equal(closed.positions[0].intrabarAmbiguous, true);
 });
 
+test("a rewound bar cannot fill manual or settlement orders before their position opened", () => {
+  const position = {
+    id: "position-1", side: "long", qty: 10, entryPrice: 100, entryTimestamp: 3,
+    entryOrderId: "entry", status: "open",
+  };
+  for (const reason of ["order", "session_end", "training_end"]) {
+    const close = order({ action: "close", side: "sell", reason });
+    const input = { orders: [close], positions: [position], bar, profile: {}, cashBalance: 1_000, capitalMode: true };
+    const rewound = executeBarStep(input);
+    assert.deepEqual(rewound.fills, [], reason);
+    assert.deepEqual(rewound.positions, [position], reason);
+    assert.equal(rewound.cashBalance, input.cashBalance, reason);
+    assert.deepEqual(rewound.remainingOrders, [close], reason);
+
+    const onEntryBar = executeBarStep({ ...input, bar: { ...bar, timestamp: position.entryTimestamp } });
+    assert.equal(onEntryBar.fills[0]?.reason, reason);
+    assert.equal(onEntryBar.positions[0].exitTimestamp, position.entryTimestamp);
+  }
+});
+
 test("positions record whether a conditional order filled inside the entry bar", () => {
   const intrabar = executeBarStep({
     orders: [order({ orderType: "limit", triggerPrice: 95 })],
@@ -335,4 +355,26 @@ test("FX margin rejection and deterministic stop-out are enforced", () => {
   assert.equal(stoppedOut.positions[0].exitReason, "liquidation");
   assert.equal(stoppedOut.remainingOrders.length, 0);
   assert.deepEqual(stoppedOut.liquidation.cancelledOrderIds, ["waiting"]);
+});
+
+test("a future FX position neither triggers nor joins a stop-out on a rewound bar", () => {
+  const economics = createFxInstrumentEconomics("EURUSD.FX", { leverage: 100, stopOutLevelPct: 60 });
+  const held = {
+    id: "held", side: "long", qty: 1, entryPrice: 1.1, entryTimestamp: 1,
+    entryOrderId: "entry-held", status: "open", marginUsed: 1_100, instrumentEconomics: economics,
+  };
+  const future = { ...held, id: "future", entryOrderId: "entry-future", entryTimestamp: 3 };
+  const input = {
+    orders: [],
+    bar: { timestamp: 2, open: 1.096, high: 1.097, low: 1.094, close: 1.095 },
+    profile: {}, instrumentEconomics: economics, cashBalance: 1_200, capitalMode: true,
+  };
+  const futureOnly = executeBarStep({ ...input, positions: [future] });
+  assert.equal(futureOnly.liquidation, undefined);
+  assert.deepEqual(futureOnly.positions, [future]);
+
+  const both = executeBarStep({ ...input, positions: [held, future] });
+  assert.deepEqual(both.fills.map(fill => fill.positionId), [held.id]);
+  assert.deepEqual(both.positions[1], future);
+  assert.equal(both.liquidation.marginBefore.usedMargin, held.marginUsed);
 });

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { EconomicSettings } from "./EconomicSettings";
 import { ChevronRight, Search, Save, Trash2, X } from "lucide-react";
 import { marketSelectionLabel } from "../../../lib/dataMarkets";
 import type { ExecutionCostProfile, OrderType } from "../../../lib/executionEngine";
@@ -190,16 +191,16 @@ export function SettingsPanel({
 
               </section>}
               {visibleIds.has("session") && <section className="settings-rule settings-group" aria-labelledby="settings-group-session" data-settings-group="session">
-                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("session")}</span>}<h4 id="settings-group-session">{groupTitle("session")}</h4></div><SettingsHelp label={`${groupTitle("session")}说明`}><span>按该市场所选的图表显示时区判断，包含开始、不含结束；结束早于开始时表示跨午夜，例如 22:00–07:00。</span><span>保存后从下一次推进生效。</span><span>开启“只在指定时段训练”后，还会跳过所选时间外的历史 K 线；已有平仓挂单及止损止盈照常执行，开仓挂单顺延到下一个交易时段。</span><span>仅适用于非随机训练的分钟线、小时线；随机训练、日线及更大周期、实时模拟不受影响。</span></SettingsHelp></header>
+                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("session")}</span>}<h4 id="settings-group-session">{groupTitle("session")}</h4></div><SettingsHelp label={`${groupTitle("session")}说明`}><span>按该市场所选的图表显示时区判断，包含开始、不含结束。结束早于开始表示跨午夜，例如 22:00–07:00。</span><span>仅提醒：时段外可照常回放和交易，顶部持续显示提醒，可手动跳到下一训练时段。</span><span>自动跳过：从下一次推进起跳过时段外的 K 线。跳过 K 线时会撤销待成交委托，已有持仓按第一根跳过的 K 线开盘价尝试平仓。</span><span>适用于非随机训练的分钟线和小时线。周末跳过由下方设置控制。</span></SettingsHelp></header>
 
                 <div className="settings-row-action">
                   <div>
 
-                    <strong>只在指定时段训练</strong>
+                    <strong>启用训练时段</strong>
                   </div>
                   <SettingsSwitch
                     checked={draft.replayTradingSession.enabled}
-                    label="只在指定时段训练"
+                    label="启用训练时段"
                     onChange={() => onDraftChange((next) => ({
                       ...next,
                       replayTradingSession: { ...next.replayTradingSession, enabled: !next.replayTradingSession.enabled },
@@ -208,6 +209,18 @@ export function SettingsPanel({
                 </div>
                 {draft.replayTradingSession.enabled && (
                   <div className="execution-settings-grid">
+                    <label className="settings-session-action">时段外处理
+                      <select value={draft.replayTradingSession.remindOutsideHours ? "remind" : "skip"} onChange={(event) => {
+                        const remindOutsideHours = event.target.value === "remind";
+                        onDraftChange((next) => ({
+                          ...next,
+                          replayTradingSession: { ...next.replayTradingSession, remindOutsideHours },
+                        }));
+                      }}>
+                        <option value="skip">自动跳过</option>
+                        <option value="remind">仅提醒</option>
+                      </select>
+                    </label>
                     <label>开始时间
                       <input type="time" step="60" value={draft.replayTradingSession.startTime} onChange={(event) => onDraftChange((next) => ({
                         ...next,
@@ -222,14 +235,9 @@ export function SettingsPanel({
                     </label>
                   </div>
                 )}
-
-
-
-
-                <p className="settings-consequence">下一次推进生效；已有止损、止盈与平仓委托照常执行。</p>
               </section>}
               {visibleIds.has("weekends") && <section className="settings-rule settings-group" aria-labelledby="settings-group-weekends" data-settings-group="weekends">
-                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("weekends")}</span>}<h4 id="settings-group-weekends">{groupTitle("weekends")}</h4></div><SettingsHelp label={`${groupTitle("weekends")}说明`}><span>开启后，单步、快进和自动播放会按市场交易时间跳过周六、周日的历史 K 线；周末不执行委托，已有持仓会保留。</span><span>仅适用于非随机训练的分钟线、小时线；随机训练、日线及更大周期、实时模拟不受影响。</span></SettingsHelp></header>
+                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("weekends")}</span>}<h4 id="settings-group-weekends">{groupTitle("weekends")}</h4></div><SettingsHelp label={`${groupTitle("weekends")}说明`}><span>开启后，单步、快进和自动播放会按市场交易时间跳过周末 K 线，并撤销所有待成交委托。仅开启周末跳过时，已有持仓会保留。</span><span>仅适用于非随机训练的分钟线、小时线；随机训练、日线及更大周期、实时模拟不受影响。</span></SettingsHelp></header>
 
                 <div className="settings-row-action">
                   <div>
@@ -248,6 +256,10 @@ export function SettingsPanel({
 
 
 
+              </section>}
+              {visibleIds.has("economic") && <section className="settings-rule settings-group" aria-labelledby="settings-group-economic" data-settings-group="economic">
+                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("economic")}</span>}<h4 id="settings-group-economic">{groupTitle("economic")}</h4></div><SettingsHelp label="经济事件说明"><span>每 15 分钟自动检查，更新时间为本机最近成功获取日程的时间。实际值可能延迟。筛选保存后对看盘和回放生效，隐藏训练日期时不显示事件。多个关键词用逗号分隔，匹配任意一个即可。</span></SettingsHelp></header>
+                <EconomicSettings value={draft.economicFilter} change={economicFilter=>onDraftChange(next=>({...next,economicFilter}))}/>
               </section>}
               {visibleIds.has("history") && <section className="settings-rule settings-group" aria-labelledby="settings-group-history" data-settings-group="history">
                 <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("history")}</span>}<h4 id="settings-group-history">{groupTitle("history")}</h4></div><SettingsHelp label={`${groupTitle("history")}说明`}><span>每次新训练开始时，显示起点左侧最近多少根 K 线；最少 100、最多 5000。训练推进后，新揭示的 K 线会继续追加，已保存训练不会随设置变化。</span></SettingsHelp></header>
@@ -621,7 +633,7 @@ export function SettingsPanel({
                 <div className="settings-row-action">
                   <div>
 
-                    <strong>{draft.strictModeEnabled ? "严格模式已开启" : "严格模式未开启"}</strong>
+                    <strong>{draft.strictModeEnabled ? "严格模式已开启 · 所有训练禁止回退和重置" : "严格模式未开启"}</strong>
 
                   </div>
                   <SettingsSwitch
@@ -631,6 +643,22 @@ export function SettingsPanel({
                   />
                 </div>
 
+              </section>}
+              {visibleIds.has("risk-reward") && <section className="settings-rule settings-group" aria-labelledby="settings-group-risk-reward" data-settings-group="risk-reward">
+                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("risk-reward")}</span>}<h4 id="settings-group-risk-reward">{groupTitle("risk-reward")}</h4></div><SettingsHelp label="盈亏比说明"><span>预期盈利价差 ÷ 预期亏损价差。挂单以委托价计算，市价单以预计入场价计算。止盈按品种最小价格变动单位取整，价差不含交易费用。</span></SettingsHelp></header>
+                <div className="settings-row-action">
+                  <strong>强制开仓盈亏比</strong>
+                  <SettingsSwitch checked={draft.riskRewardDiscipline.enabled} label="强制开仓盈亏比" descriptionId={draft.riskRewardDiscipline.enabled ? "settings-risk-reward-consequence" : undefined}
+                    onChange={() => onDraftChange(next => ({ ...next, riskRewardDiscipline: { ...next.riskRewardDiscipline, enabled: !next.riskRewardDiscipline.enabled } }))} />
+                </div>
+                <div className="execution-settings-grid">
+                  <label>目标盈亏比（盈利 : 1）
+                    <input type="number" step="any" inputMode="decimal" value={draft.riskRewardDiscipline.ratio || ""}
+                      disabled={!draft.riskRewardDiscipline.enabled}
+                      onChange={event => onDraftChange(next => ({ ...next, riskRewardDiscipline: { ...next.riskRewardDiscipline, ratio: Number(event.target.value) } }))} />
+                  </label>
+                </div>
+                {draft.riskRewardDiscipline.enabled && <p className="settings-consequence" id="settings-risk-reward-consequence">设置止损后自动计算止盈。缺少有效止损或无法计算止盈时，暂停提交开仓。</p>}
               </section>}
               {visibleIds.has("pretrade") && <section className="settings-rule settings-group" aria-labelledby="settings-group-pretrade" data-settings-group="pretrade">
                 <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("pretrade")}</span>}<h4 id="settings-group-pretrade">{groupTitle("pretrade")}</h4></div><SettingsHelp label={`${groupTitle("pretrade")}说明`}><span>开启后只检查下面勾选的字段；关闭某一项后，严格模式不再因该项为空而拦截。</span></SettingsHelp></header>
@@ -740,7 +768,7 @@ export function SettingsPanel({
                 <p className="settings-consequence">关闭面板不会平仓或停止 MT4 中的 EA。</p>
               </section>}
               {visibleIds.has("mt4-motion") && <section className="settings-rule settings-group" aria-labelledby="settings-group-mt4-motion" data-settings-group="mt4-motion">
-                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("mt4-motion")}</span>}<h4 id="settings-group-mt4-motion">{groupTitle("mt4-motion")}</h4></div><SettingsHelp label={`${groupTitle("mt4-motion")}说明`}><span>开启后，每根 K 线只在开盘后与收盘前的指定秒数内实时更新，中间冻结图表与浮动盈亏。报价、持仓变动、交易和历史保存继续实时更新。首次进入、切换品种或周期、换根时显示一次当前数据；历史回看不冻结。</span></SettingsHelp></header>
+                <header className="settings-group-head"><div>{searching && <span className="settings-group-category">{groupCategory("mt4-motion")}</span>}<h4 id="settings-group-mt4-motion">{groupTitle("mt4-motion")}</h4></div><SettingsHelp label={`${groupTitle("mt4-motion")}说明`}><span>波动窗口按当前 MT4 品种和周期的 K 线计算，覆盖开盘后的指定秒数和收盘前的指定秒数。仅显示开收盘波动和自动切回 MT4 可分别开启。</span></SettingsHelp></header>
 
                 <div className="settings-row-action" title="开启后，每根 K 线只在开盘后与收盘前的指定秒数内实时更新，中间冻结图表与浮动盈亏。报价、持仓变动、交易和历史保存继续实时更新。首次进入或切换品种、周期及换根时显示一次当前真实数据，历史回看不冻结。">
                   <div><strong>仅显示开收盘波动</strong></div>
@@ -750,20 +778,26 @@ export function SettingsPanel({
 
                 <div className="settings-row-action" title="开启后，每次图表从冻结恢复实时波动时播放一次；首次打开、切换图表和持续更新不重复提示。可点击试听启用浏览器声音。">
                   <div><strong>开始波动提示音</strong></div>
-                  <button type="button" className="ghost-button" aria-label="试听开始波动提示音" onClick={async () => setSoundError(await notificationSound.preview() ? "" : "无法播放提示音，请允许此页面播放声音后重试试听。")}>试听</button>
+                  <button type="button" className="ghost-button settings-preview-button" aria-label="试听开始波动提示音" onClick={async () => setSoundError(await notificationSound.preview() ? "" : "无法播放提示音，请允许此页面播放声音后重试试听。")}>试听</button>
                   <SettingsSwitch checked={draft.mt4ChartMotion.soundEnabled} label="开始波动提示音" descriptionId="settings-mt4-sound-help"
                     onChange={() => onDraftChange(next => ({ ...next, mt4ChartMotion: { ...next.mt4ChartMotion, soundEnabled: !next.mt4ChartMotion.soundEnabled } }))} />
                 </div>
                 <span id="settings-mt4-sound-help" className="live-sr-only">仅在开启开收盘波动窗口时生效；每次解除冻结播放一次，试听可确认浏览器声音是否可用。</span>
+                <div className="settings-row-action" title="当前 MT4 品种和周期进入开盘后或收盘前的波动窗口时，从应用内其他页面切回 MT4。图表持续更新时也生效。">
+                  <div><strong>开始波动时切回 MT4</strong></div>
+                  <SettingsSwitch checked={draft.mt4ChartMotion.autoReturn} label="开始波动时切回 MT4" descriptionId="settings-mt4-return-help"
+                    onChange={() => onDraftChange(next => ({ ...next, mt4ChartMotion: { ...next.mt4ChartMotion, autoReturn: !next.mt4ChartMotion.autoReturn } }))} />
+                </div>
+                <span id="settings-mt4-return-help" className="live-sr-only">当前 MT4 品种和周期进入开盘后或收盘前的波动窗口时，从应用内其他页面切回 MT4。图表持续更新时也生效。</span>
                 {soundError && <div className="mt4-error" role="alert">{soundError}</div>}
                 <span id="settings-mt4-window-help" className="live-sr-only">开盘后、收盘前秒数均为 1–86400 的整数；两个窗口覆盖整根 K 线时持续更新。按 MT4 服务器时间计算。</span>
                 <div className="execution-settings-grid">
-                  <label title="每根 K 线开盘后允许更新的秒数；1–86400 的整数。两个窗口覆盖整根 K 线时持续更新。">开盘后（秒）
-                    <input aria-label="开盘后波动秒数" aria-describedby="settings-mt4-window-help" type="number" min="1" max="86400" step="1" disabled={!draft.mt4ChartMotion.enabled} value={draft.mt4ChartMotion.startSeconds}
+                  <label title="每根 K 线开盘后的波动窗口长度，填写 1–86400 的整数秒数。">开盘后（秒）
+                    <input aria-label="开盘后波动秒数" aria-describedby="settings-mt4-window-help" type="number" min="1" max="86400" step="1" disabled={!draft.mt4ChartMotion.enabled && !draft.mt4ChartMotion.autoReturn} value={draft.mt4ChartMotion.startSeconds}
                       onChange={event => onDraftChange(next => ({ ...next, mt4ChartMotion: { ...next.mt4ChartMotion, startSeconds: Number(event.target.value) } }))} />
                   </label>
-                  <label title="每根 K 线收盘前允许更新的秒数；1–86400 的整数。按 MT4 服务器时间计算，两个窗口重叠时持续更新。">收盘前（秒）
-                    <input aria-label="收盘前波动秒数" aria-describedby="settings-mt4-window-help" type="number" min="1" max="86400" step="1" disabled={!draft.mt4ChartMotion.enabled} value={draft.mt4ChartMotion.endSeconds}
+                  <label title="每根 K 线收盘前的波动窗口长度，填写 1–86400 的整数秒数。按 MT4 服务器时间计算。">收盘前（秒）
+                    <input aria-label="收盘前波动秒数" aria-describedby="settings-mt4-window-help" type="number" min="1" max="86400" step="1" disabled={!draft.mt4ChartMotion.enabled && !draft.mt4ChartMotion.autoReturn} value={draft.mt4ChartMotion.endSeconds}
                       onChange={event => onDraftChange(next => ({ ...next, mt4ChartMotion: { ...next.mt4ChartMotion, endSeconds: Number(event.target.value) } }))} />
                   </label>
                 </div>

@@ -100,8 +100,8 @@ function fixture(t, { pairId = "EURUSD.FX", beforeFetch, beforeRun } = {}) {
       FROM candles WHERE instrument_id = ? AND timeframe = '1m'`).run(pairId, pairId);
   };
   seed("2026-08-13");
-  const create = (mode = "update", endDate = "2026-08-18") => service.createFxTask(db, mode, {
-    pairId, startDate: "2026-08-01", endDate, targetTimeframes: timeframes.TIMEFRAME_IDS,
+  const create = (mode = "update", endDate = "2026-08-18", startDate = "2026-08-01") => service.createFxTask(db, mode, {
+    pairId, startDate, endDate, targetTimeframes: timeframes.TIMEFRAME_IDS,
   });
   const run = (id) => service.runFxTask(db, id);
   const finish = async (task) => {
@@ -127,6 +127,9 @@ for (const pairId of ["EURUSD.FX", "XAUUSD.GOLD"]) {
     const m15 = f.sqlite.prepare("SELECT volume FROM candles WHERE instrument_id = ? AND timeframe = '15m' AND timestamp = ?")
       .get(pairId, epoch("2026-08-18") + 23 * 60 * minute + 45 * minute);
     assert.equal(m15.volume, 150);
+    const closedWeek = aggregation.bucketStartTimestamp(epoch("2026-08-14"), "1w");
+    assert.ok(f.sqlite.prepare("SELECT volume FROM candles WHERE instrument_id = ? AND timeframe = '1w' AND timestamp = ?")
+      .get(pairId, closedWeek)?.volume > 0, "the Sunday reopen must materialize the preceding closed week");
     assert.equal(JSON.parse(task.progressJson).percent, 100);
   });
 }
@@ -148,6 +151,56 @@ test("429 retries resume at the failed day and retain the completed Friday and e
   assert.deepEqual(f.requests, ["2026-08-13", "2026-08-14", "2026-08-16", "2026-08-16", "2026-08-17", "2026-08-18"]);
 });
 
+test("a stale running task is reclaimed while a fresh claim is left alone", async (t) => {
+  const f = fixture(t);
+  const task = await f.create();
+  const markRunning = f.sqlite.prepare("UPDATE fx_data_tasks SET status = 'running', updated_at = ? WHERE id = ?");
+  markRunning.run(new Date().toISOString(), task.id);
+  assert.equal((await f.run(task.id)).status, "running");
+  assert.deepEqual(f.requests, []);
+  markRunning.run("2026-08-01T00:00:00.000Z", task.id);
+  await f.finish(await f.run(task.id));
+  assert.deepEqual(f.requests, ["2026-08-13", "2026-08-14", "2026-08-16", "2026-08-17", "2026-08-18"]);
+});
+
+test("the next UTC day closes M5 and M15 even if the previous day lacks its final minute", async (t) => {
+  const f = fixture(t, { beforeFetch: (date) => date === "2026-08-17"
+    ? Response.json({ candles: dayCandles(date).slice(0, -1) }) : undefined });
+  const task = await f.finish(await f.create());
+  assert.equal(task.status, "completed");
+  const midnight = epoch("2026-08-18");
+  const get = f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe = ? AND timestamp = ?");
+  assert.equal(get.get("5m", midnight - 5 * minute)?.volume, 40);
+  assert.equal(get.get("15m", midnight - 15 * minute)?.volume, 140);
+});
+
+test("an explicit repair range does not redownload an earlier unrelated gap", async (t) => {
+  const f = fixture(t);
+  f.seed("2026-08-18");
+  await f.finish(await f.create("repair", "2026-08-18", "2026-08-17"));
+  assert.deepEqual(f.requests, ["2026-08-17", "2026-08-18"]);
+});
+
+test("repair restores a missing closed week from local M5 when M1 has no gap", async (t) => {
+  const f = fixture(t);
+  const insert = f.sqlite.prepare(`INSERT INTO candles
+    (instrument_id, timeframe, timestamp, open, high, low, close, volume, source)
+    VALUES ('EURUSD.FX', '5m', ?, 1.1, 1.2, 1.0, 1.15, 50, 'dukascopy')`);
+  const friday = epoch("2026-08-14");
+  const sunday = epoch("2026-08-16") + 22 * 60 * minute;
+  for (let ts = friday; ts < friday + 21 * 60 * minute; ts += 5 * minute) insert.run(ts);
+  insert.run(sunday);
+  f.sqlite.prepare("UPDATE candles SET timestamp = ? WHERE timeframe = '1m' AND timestamp = ?")
+    .run(sunday, epoch("2026-08-14") - minute);
+  // Keep the minute history contiguous in the repair window so the only
+  // missing data under test is the weekly materialization.
+  f.sqlite.prepare("DELETE FROM candles WHERE timeframe = '1m' AND timestamp < ?").run(sunday);
+  const task = await f.finish(await f.create("repair", "2026-08-18", "2026-08-14"));
+  assert.equal(task.insertedCount, 1);
+  assert.deepEqual(f.requests, []);
+  assert.equal(f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe = '1w'").get().volume, 252 * 50);
+});
+
 test("gap repair scans once and advances even if the provider retains a small gap", async (t) => {
   const f = fixture(t, { beforeFetch: (date) => date === "2026-08-14"
     ? Response.json({ candles: dayCandles(date).filter((candle) => candle.timestamp !== epoch(date) + 12 * 60 * minute) }) : undefined });
@@ -163,7 +216,8 @@ test("gap repair scans once and advances even if the provider retains a small ga
 test("a failure after M1 persistence retries that day to finish the higher timeframes", async (t) => {
   let fail = true;
   const f = fixture(t, { beforeRun: (sql, values) => {
-    if (fail && sql.includes("INSERT OR REPLACE INTO candles") && values[1] === "5m") {
+    if (fail && sql.includes("INSERT OR REPLACE INTO candles") && values[1] === "5m"
+      && JSON.parse(values[3]).some(([timestamp]) => timestamp >= epoch("2026-08-14"))) {
       fail = false;
       throw new Error("fixture interrupted M5 write");
     }

@@ -1,8 +1,11 @@
 import {
+  defaultAtrSettings,
   defaultMacdSettings,
   defaultMovingAverageSettings,
+  normalizeAtrSettings,
   normalizeMacdSettings,
   normalizeMovingAverageSettings,
+  type AtrSettings,
   type MacdSettings,
   type MovingAverageSettings,
 } from "../../lib/chartIndicators.ts";
@@ -33,6 +36,7 @@ export const settingsStorageKeys = Object.freeze({
   quickRandomMode: "kline-replay-lab:quick-random-mode-v1",
   movingAverageSettings: "kline-replay-lab:moving-average-indicators-v1",
   macdSettings: "kline-replay-lab:macd-indicator-v1",
+  atrSettings: "kline-replay-lab:atr-indicator-v1",
 });
 
 export type SettingsStorage = {
@@ -284,19 +288,27 @@ export function createSettingsStorageGateway(storage: SettingsStorage) {
     storage.setItem(settingsStorageKeys.movingAverageSettings, JSON.stringify(normalizeMovingAverageSettings(settings)));
   };
 
-  const loadMacdSettings = (): MacdSettings => {
-    const stored = storage.getItem(settingsStorageKeys.macdSettings);
-    if (stored == null) return defaultMacdSettings;
+  const loadSubpaneSettings = <T>(key: string, fallback: T, normalize: (value: unknown) => T): T => {
+    const stored = storage.getItem(key);
+    if (stored == null) return fallback;
     try {
-      return normalizeMacdSettings(JSON.parse(stored));
+      return normalize(JSON.parse(stored));
     } catch {
-      storage.removeItem(settingsStorageKeys.macdSettings);
-      return defaultMacdSettings;
+      storage.removeItem(key);
+      return fallback;
     }
   };
 
+  const loadMacdSettings = () => loadSubpaneSettings(settingsStorageKeys.macdSettings, defaultMacdSettings, normalizeMacdSettings);
+
   const saveMacdSettings = (settings: MacdSettings) => {
     storage.setItem(settingsStorageKeys.macdSettings, JSON.stringify(normalizeMacdSettings(settings)));
+  };
+
+  const loadAtrSettings = () => loadSubpaneSettings(settingsStorageKeys.atrSettings, defaultAtrSettings, normalizeAtrSettings);
+
+  const saveAtrSettings = (settings: AtrSettings) => {
+    storage.setItem(settingsStorageKeys.atrSettings, JSON.stringify(normalizeAtrSettings(settings)));
   };
 
   const saveLastDraft = <T>(draft: T) => {
@@ -336,6 +348,8 @@ export function createSettingsStorageGateway(storage: SettingsStorage) {
     saveMovingAverageSettings,
     loadMacdSettings,
     saveMacdSettings,
+    loadAtrSettings,
+    saveAtrSettings,
     saveLastDraft,
     loadLastDraft,
     removeLastDraft,

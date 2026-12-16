@@ -20,10 +20,11 @@ type ReviewPanelProps = {
   summary: ReviewSummary;
   hasReviewedSession: boolean;
   reviewMetrics?: DeterministicReviewMetrics;
+  metricsLoading: boolean;
   timeframe: string;
   onOpenPatternFilters: () => void;
   onOpenSettings: () => void;
-  linkedDecisionLabel: (id: string | undefined) => string | undefined;
+  linkedDecisionLabel: (positionId: string) => string | undefined;
   onBack: () => void;
   onEvidence: (timestamp: number, label: string) => void;
   formatDate: (timestamp: number, timeframe: string) => string;
@@ -39,6 +40,7 @@ export function ReviewPanel({
   summary,
   hasReviewedSession,
   reviewMetrics,
+  metricsLoading,
   timeframe,
   onOpenPatternFilters,
   onOpenSettings,
@@ -78,14 +80,14 @@ export function ReviewPanel({
         <div className="metric-card"><span>已提交计划</span><strong>{summary.submittedPlans}</strong><small>每次提交均绑定原始K线</small></div>
         <div className="metric-card"><span>本场训练结果</span><strong className={summary.resultTone}>{summary.resultValue}</strong><small>{summary.resultMeta}</small></div>
       </div>}
-      <article className="deterministic-review-card">
+      <article className="deterministic-review-card" aria-busy={metricsLoading || undefined}>
         <div className="performance-section-head">
-          <div><span className="section-label">确定性指标 · {reviewMetrics?.version ?? "历史记录"}</span><h2>每个结果都能回到原始 K 线</h2></div>
-          <small>{reviewMetrics
+          <div><span className="section-label">确定性指标{!metricsLoading && ` · ${reviewMetrics?.version ?? "历史记录"}`}</span><h2>每个结果都能回到原始 K 线</h2></div>
+          {!metricsLoading && <small>{reviewMetrics
             ? `${reviewMetrics.generatedFromBarCount} 根证据 K 线 · ${reviewMetrics.evidenceComplete ? "证据完整" : "部分记录缺少入场/出场 K 线"}`
-            : "这份训练保存时尚未生成确定性指标；继续训练并重新保存后会补齐。"}</small>
+            : "这份训练保存时尚未生成确定性指标；继续训练并重新保存后会补齐。"}</small>}
         </div>
-        {resultWarning ? <div className="empty-state">权息处理证据不完整，暂不展示收益指标。</div> : reviewMetrics ? (
+        {resultWarning ? <div className="empty-state">权息处理证据不完整，暂不展示收益指标。</div> : metricsLoading ? null : reviewMetrics ? (
           <>
             <div className="deterministic-metrics-grid">
               <div><span>期望值 / 笔</span><strong className={reviewMetrics.expectancy >= 0 ? "up" : "down"}>{money(reviewMetrics.expectancy)}</strong><small>{reviewMetrics.expectancyR == null ? "无初始止损，无法计算 R" : `${reviewMetrics.expectancyR.toFixed(2)}R`}</small></div>
@@ -99,7 +101,7 @@ export function ReviewPanel({
               <table className="orders-table deterministic-trades-table">
                 <thead><tr><th>仓位</th><th>入场 → 出场</th><th>净盈亏 / R</th><th>MFE / MAE</th><th>出场效率</th><th>后续 1/3/5/10 根</th><th>证据</th></tr></thead>
                 <tbody>{reviewMetrics.trades.length ? reviewMetrics.trades.map((trade) => {
-                  const linkedDecision = linkedDecisionLabel(trade.decisionSubmissionId);
+                  const linkedDecision = linkedDecisionLabel(trade.positionId);
                   return (
                     <tr key={trade.positionId}>
                       <td data-label="仓位"><span className="position-id">#{trade.positionId.slice(0, 6)}</span><small>{trade.side === "long" ? "多" : "空"} · {trade.holdingBars} 根</small><small>{linkedDecision ? `计划 · ${linkedDecision}` : "未明确关联计划"}</small></td>

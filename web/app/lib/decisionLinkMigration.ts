@@ -1,3 +1,5 @@
+import { DECISION_TRADE_UNLINKED } from "./decisionWorkflow.ts";
+
 type MigrationRecord = Record<string, unknown>;
 
 export type DecisionLinkMigrationResult = {
@@ -70,7 +72,7 @@ export function migrateDecisionLinksByBarRelation(
   for (const position of positions) {
     const positionId = nonEmptyString(position.id);
     const existingDecisionId = nonEmptyString(position.decisionSubmissionId);
-    if (!positionId) continue;
+    if (!positionId || position.decisionSubmissionId === DECISION_TRADE_UNLINKED) continue;
     if (existingDecisionId) {
       positionDecisionById.set(positionId, existingDecisionId);
       continue;

@@ -12,19 +12,22 @@ import {
   type InstrumentEconomics,
 } from "./fxTrading.ts";
 
-export type RiskSizingInput = {
+type StopLossRiskInput = {
   side: "buy" | "sell";
-  equity: number;
-  riskPercent: number;
   entryRawPrice: number;
   entryPriceBasis?: "source" | "quote";
   stopLoss: number;
+  profile?: Partial<ExecutionCostProfile>;
+  instrumentEconomics?: InstrumentEconomics;
+};
+
+export type RiskSizingInput = StopLossRiskInput & {
+  equity: number;
+  riskPercent: number;
   minimumQuantity: number;
   quantityStep: number;
   availableCash?: number;
   availableMargin?: number;
-  profile?: Partial<ExecutionCostProfile>;
-  instrumentEconomics?: InstrumentEconomics;
 };
 
 export type RiskSizingResult = {
@@ -75,14 +78,10 @@ export function inferRiskSizingSide(
   return stop < entry ? "buy" : "sell";
 }
 
-export function calculateRiskSizedQuantity(input: RiskSizingInput): RiskSizingResult | null {
-  const equity = Number(input.equity);
-  const riskPercent = Number(input.riskPercent);
+function stopLossRiskModel(input: StopLossRiskInput) {
   const entryRawPrice = Number(input.entryRawPrice);
   const stopLoss = Number(input.stopLoss);
-  if (![equity, riskPercent, entryRawPrice, stopLoss].every(Number.isFinite)) return null;
-  if (equity <= 0 || riskPercent <= 0 || entryRawPrice <= 0 || stopLoss <= 0) return null;
-  if (input.side === "buy" ? stopLoss >= entryRawPrice : stopLoss <= entryRawPrice) return null;
+  if (inferRiskSizingSide(entryRawPrice, stopLoss) !== input.side) return null;
 
   const economics = input.instrumentEconomics;
   const usesBidQuotes = economics?.quoteBasis === "bid";
@@ -102,13 +101,30 @@ export function calculateRiskSizedQuantity(input: RiskSizingInput): RiskSizingRe
     economics,
   ) ?? 0);
   if (priceRiskPerQuantity <= 0) return null;
-  const riskBudget = equity * Math.min(100, riskPercent) / 100;
-  const roughMaximum = riskBudget / priceRiskPerQuantity;
   const riskAt = (quantity: number) => (
     priceRiskPerQuantity * quantity
     + executionFee(entryPrice, quantity, input.profile, economics)
     + executionFee(stopExecutionPrice, quantity, input.profile, economics)
   );
+  return { entryPrice, stopExecutionPrice, priceRiskPerQuantity, riskAt };
+}
+
+export function estimateStopLossRisk(input: StopLossRiskInput, quantity: number): number | undefined {
+  if (!Number.isFinite(quantity) || quantity <= 0) return undefined;
+  return stopLossRiskModel(input)?.riskAt(quantity);
+}
+
+export function calculateRiskSizedQuantity(input: RiskSizingInput): RiskSizingResult | null {
+  const equity = Number(input.equity);
+  const riskPercent = Number(input.riskPercent);
+  if (![equity, riskPercent].every(Number.isFinite) || equity <= 0 || riskPercent <= 0) return null;
+  const model = stopLossRiskModel(input);
+  if (!model) return null;
+  const { entryPrice, stopExecutionPrice, priceRiskPerQuantity, riskAt } = model;
+  const { instrumentEconomics: economics } = input;
+  const entryRawPrice = Number(input.entryRawPrice);
+  const riskBudget = equity * Math.min(100, riskPercent) / 100;
+  const roughMaximum = riskBudget / priceRiskPerQuantity;
   const riskLimitedQuantity = highestAlignedQuantity(
     roughMaximum,
     input.minimumQuantity,

@@ -7,6 +7,7 @@ import {
   type PersonalSopRule,
 } from "../../lib/performanceSop.ts";
 import type { PretradePlanField } from "../settings/settingsContracts.ts";
+import { checkOrderRiskReward, type RiskRewardDiscipline, type RiskRewardOrderPrices } from "../../lib/orderPriceValidation.ts";
 
 export type SopDecisionInput = {
   marketState: string;
@@ -33,10 +34,13 @@ export type DisciplineGateInput = {
   patterns: string[];
   instrument?: PersonalSopEntryInput["instrument"];
   riskReward?: number;
+  riskRewardDiscipline?: RiskRewardDiscipline;
+  orderPrices?: RiskRewardOrderPrices;
+  hideTargetPrice?: boolean;
 };
 
 export type DisciplineCheck = {
-  id: "pretrade-plan" | "builtin-sop" | "personal-sop";
+  id: "pretrade-plan" | "builtin-sop" | "personal-sop" | "risk-reward";
   status: "pass" | "warning" | "blocked";
   message: string;
 };
@@ -144,11 +148,14 @@ function evaluatePersonalSop(input: DisciplineGateInput): DisciplineCheck {
 }
 
 export function evaluateDisciplineGate(input: DisciplineGateInput): DisciplineGateResult {
-  if (!input.strictModeEnabled) return { allowed: true, checks: [] };
   const checks: DisciplineCheck[] = [];
-  if (input.requirePretradePlan) checks.push(evaluatePretradePlan(input));
-  if (input.sopCheckEnabled) checks.push(evaluateBuiltinSop(input));
-  if (input.personalSopCheckEnabled) checks.push(evaluatePersonalSop(input));
+  const riskRewardError = checkOrderRiskReward(input.riskRewardDiscipline, input.orderPrices, input.hideTargetPrice);
+  if (riskRewardError) checks.push({ id: "risk-reward", status: "blocked", ...riskRewardError });
+  if (input.strictModeEnabled) {
+    if (input.requirePretradePlan) checks.push(evaluatePretradePlan(input));
+    if (input.sopCheckEnabled) checks.push(evaluateBuiltinSop(input));
+    if (input.personalSopCheckEnabled) checks.push(evaluatePersonalSop(input));
+  }
   return {
     allowed: !checks.some((check) => check.status === "blocked"),
     checks,

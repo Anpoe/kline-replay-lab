@@ -82,7 +82,7 @@ test("supports touch long-press decision backfill without disabling chart draggi
   assert.match(chart, /Math\.hypot/);
   assert.match(chart, /window\.setTimeout/);
   assert.match(chart, /onPointerCancel=\{cancelLongPress\}/);
-  assert.match(chart, /右键或长按已揭示的 K 线/);
+  assert.match(chart, /右键选择补写事前决策卡，或长按 K 线直接补写/);
 });
 
 test("selects protection prices from a mobile touch release", async () => {
@@ -123,31 +123,22 @@ test("locks mobile gestures while drawing and preserves refresh-scoped chart zoo
 });
 
 test("supports TradingView-style drawing groups, object management and drawing history", async () => {
-  const [workbench, chart, catalog, rail, decision, text, objects, properties] = await Promise.all([
+  const [workbench, chart, rail, decision, text, objects, properties] = await Promise.all([
     readFile(new URL("app/components/TrainingWorkbench.tsx", root), "utf8"),
     readFile(new URL("app/components/KLineReplayChart.tsx", root), "utf8"),
-    ...["chartDrawingTools.ts", "ChartDrawingRail.tsx", "DecisionPlanCard.tsx", "ChartDrawingTextEditor.tsx", "DrawingObjectPanel.tsx", "DrawingPropertyBar.tsx"].map(file => readFile(new URL(`app/components/${file}`, root), "utf8")),
+    ...["ChartDrawingRail.tsx", "DecisionPlanCard.tsx", "ChartDrawingTextEditor.tsx", "DrawingObjectPanel.tsx", "DrawingPropertyBar.tsx"].map(file => readFile(new URL(`app/components/${file}`, root), "utf8")),
   ]);
-  const drawingGroupsStart = catalog.indexOf("const drawingToolGroups");
-  const drawingGroupsEnd = catalog.indexOf("const trainingPositionTool", drawingGroupsStart);
-  const drawingGroups = drawingGroupsStart >= 0 && drawingGroupsEnd >= 0
-    ? catalog.slice(drawingGroupsStart, drawingGroupsEnd)
-    : "";
+  const { drawingToolGroups, drawingLabel } = await import("../app/components/chartDrawingTools.ts");
 
   assert.match(workbench, /CUSTOM_REASON_TAGS_KEY/);
   assert.match(decision, /aria-label="自定义交易理由标签"/);
-  assert.match(catalog, /name: "segment", label: "趋势线"/);
-  assert.match(catalog, /name: "trainingRectangle", label: "矩形区域"/);
-  assert.match(catalog, /name: "trainingPosition", label: "多空仓位"/);
-  assert.match(catalog, /id: "channels"/);
-  assert.match(catalog, /name: "parallelStraightLine", label: "二线平行通道"/);
-  assert.match(catalog, /name: "priceChannelLine", label: "三线价格通道"/);
+  assert.equal(drawingLabel("segment"), "趋势线");
+  assert.equal(drawingLabel("trainingRectangle"), "矩形区域");
+  assert.equal(drawingLabel("trainingPosition"), "多空仓位");
+  assert.deepEqual(drawingToolGroups.find(group => group.id === "channels").tools.slice(0, 2).map(tool => tool.label), ["二线平行通道", "三线价格通道"]);
   assert.match(rail, /group\.tools\.length === 1/);
-  assert.doesNotMatch(rail, /group\.id === "position"/);
-  assert.match(drawingGroups, /id: "notes"[\s\S]*?label: "画笔"[\s\S]*?tools: \[\{ name: "brush", label: "画笔"/);
-  assert.match(drawingGroups, /id: "text"[\s\S]*?tools: \[\{ name: "trainingTextBox", label: "文字标记"/);
-  assert.doesNotMatch(drawingGroups, /画笔与注释/);
-  assert.match(catalog, /name: "trainingTextBox", label: "文字标记"/);
+  assert.equal(drawingToolGroups.find(group => group.id === "notes").tools[0].name, "brush");
+  assert.equal(drawingToolGroups.find(group => group.id === "text").tools[0].name, "trainingText");
   assert.match(text, /aria-label="图表文字"/);
   assert.match(properties, /aria-label="文字内容"/);
   assert.match(properties, /aria-label="文字大小"/);
@@ -155,7 +146,7 @@ test("supports TradingView-style drawing groups, object management and drawing h
   assert.match(objects, /aria-label="绘图对象列表"/);
   assert.match(properties, /aria-label=\{isRectangle \? "矩形边框" : "线条粗细"\}/);
   assert.match(properties, /<option value=\{0\}>无边框<\/option>/);
-  assert.match(workbench, /lock: !selectedDrawing\.lock/);
+  assert.match(properties, /lock: !drawing\.lock/);
   assert.match(rail, /aria-label="撤销绘图"/);
   assert.match(rail, /aria-label="重做绘图"/);
   assert.match(workbench, /setDrawingsRestoreNonce\(\(nonce\) => nonce \+ 1\)/);
@@ -238,12 +229,12 @@ test("wires chart protection picking, trailing stops and risk sizing into the wo
   assert.match(workbench, /const riskBalance = liveMode && currentLiveExecutionAccount/);
   assert.match(workbench, /currentLiveExecutionAccount\.riskCapital \+ liveAccountRealizedPnl/);
   assert.match(workbench, /: tradingMode === "capital"/);
-  assert.match(workbench, /equity: riskBalance/);
-  assert.match(workbench, /拖动止损线后风险/);
+  assert.match(workbench, /calculateOpeningRiskSize\(side, entryPrice, stopLoss, type, riskBalance,/);
+  assert.match(workbench, /调整预设止损价后自动重算风险/);
   assert.match(workbench, /ensureProtectiveDecisionCard/);
   assert.match(workbench, /protective_level_selected_on_chart/);
-  assert.match(workbench, /draftTriggerPrice: orderType === "market" \? undefined : Number\(orderTriggerPrice\)/);
-  assert.match(workbench, /draftTriggerOrderType: orderType === "market" \? undefined : orderType/);
+  assert.match(workbench, /const entry = orderType === "market" \? currentBar.close : Number\(orderTriggerPrice\)/);
+  assert.match(workbench, /draftStopLossLines: draftStopPreview \? \[draftStopPreview\] : undefined/);
   assert.match(workbench, /type=\{hideTaskPrice \? "password" : "number"\}/);
   assert.match(workbench, /placeholder=\{hideTaskPrice \? "•••"/);
   assert.match(workbench, /const effectiveOpeningGapUnit: OpeningGapUnit = hideTaskPrice \? "percent" : openingGapUnit/);

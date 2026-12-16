@@ -16,6 +16,15 @@ test('remembers filters independently per account and restores the last account'
   assert.equal(restored.accountKey,b);assert.equal(restored.accounts[a].symbol,'XAUUSD.a');assert.equal(restored.accounts[b].showOnChart,false);
   assert.equal(readHistoryPreferences('broken').accountKey,'');
 });
+test('restores drawings-only and hidden chart marker preferences independently', () => {
+  const first = 'a'.repeat(64), second = 'b'.repeat(64);
+  const drawingsOnly = { symbol: '', from: '', to: '', showOnChart: false };
+  let prefs = rememberHistoryFilter(readHistoryPreferences(null), first, drawingsOnly);
+  prefs = rememberHistoryFilter(prefs, second, { ...drawingsOnly, hideDrawings: true });
+  const restored = readHistoryPreferences(JSON.stringify(prefs));
+  assert.deepEqual(restored.accounts[first], drawingsOnly);
+  assert.deepEqual(restored.accounts[second], { ...drawingsOnly, hideDrawings: true });
+});
 test('plots executions on their containing candle, never the nearer future candle or a gap', () => {
   const base=Date.UTC(2026,9,15,12), bars=[0,15,45].map(min=>({timestamp:base+min*60000}));
   const o={ticket:7,symbol:'XAUUSD',type:0,lots:.1,openTime:(base+14*60000)/1000,closeTime:(base+29*60000)/1000,openPrice:2000,closePrice:2010,profit:10,swap:0,commission:-1};
@@ -35,7 +44,9 @@ test('initial history restoration waits for account status and does not misclass
   assert.equal(restoreHistorySelection(fresh,[],a,true),null);
   const remembered=rememberHistoryFilter(fresh,b,{symbol:'',from:'',to:'',showOnChart:true});
   assert.equal(restoreHistorySelection(remembered,accounts,'',false),null);
-  assert.deepEqual(restoreHistorySelection(remembered,accounts,a,true),{accountKey:b,filter:remembered.accounts[b]});
+  assert.deepEqual(restoreHistorySelection(remembered,accounts,a,true),{accountKey:a,filter:{symbol:'',from:'',to:'',showOnChart:true}});
+  assert.equal(restoreHistorySelection(remembered,[{accountKey:b}],a,true),null);
+  assert.deepEqual(restoreHistorySelection(remembered,accounts,'',true),{accountKey:b,filter:remembered.accounts[b]});
   assert.deepEqual(restoreHistorySelection(remembered,accounts,b,true),{accountKey:b,filter:remembered.accounts[b]});
   const dated=rememberHistoryFilter(fresh,a,{symbol:'XAUUSD',from:'2026-10-01',to:'2026-10-15',showOnChart:true});
   const restored=restoreHistorySelection(dated,accounts,a,true);

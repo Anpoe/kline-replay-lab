@@ -1,34 +1,47 @@
 'use client';
-import { useId, type ReactNode } from 'react';
-import { Pencil, Trash2, X } from 'lucide-react';
+import type { ReactNode } from 'react';
+import { Link2, Pencil, Trash2, X } from 'lucide-react';
 import { decisionPlanScore } from '../lib/decisionPlan';
 import type { DecisionRecord } from '../lib/decisionWorkflow';
-
-export function ChartMarkerToggle({ checked, onChange, className = '' }: { checked: boolean; onChange: (checked: boolean) => void; className?: string }) {
-  const helpId = useId();
-  const help = '显示或隐藏图表上的交易与计划标记；当前委托和持仓的保护价保持显示。';
-  return <label className={`chart-marker-toggle ${className}`} title={help}><input type="checkbox" checked={checked} onChange={event => onChange(event.target.checked)} aria-label="图表标记" aria-describedby={helpId} /><span>图表标记</span><span id={helpId} className="live-sr-only">{help}</span></label>;
-}
 
 export type DecisionTradeView = {
   id: string; label: string; side: 'long' | 'short'; quantity: string; result: string; tone?: 'up' | 'down';
   entryTime: string; entryPrice: string; exitTime?: string; exitPrice?: string; note?: string;
 };
-export function DecisionTradeSummary({ trades, onEvidence, compact = false, totalCount = trades.length, loading, error, onRetry }: { trades: DecisionTradeView[]; onEvidence: (id: string, event: 'entry' | 'exit') => void; compact?: boolean; totalCount?: number; loading?: boolean; error?: string; onRetry?: () => void }) {
+export function DecisionTradePicker({ picking, disabled, hasTrades, onClick }: {
+  picking: boolean; disabled: boolean; hasTrades: boolean; onClick: () => void;
+}) {
+  return <button type="button" className="decision-trade-pick"
+    disabled={disabled}
+    aria-pressed={picking}
+    aria-label={picking ? "取消选择交易" : "关联交易"}
+    title={hasTrades ? "在图上点选交易标记或连线" : "当前还没有可关联的交易"}
+    onClick={onClick}>
+    <Link2 size={12} aria-hidden="true" />{picking ? "取消" : "关联"}
+  </button>;
+}
+
+export function DecisionTradeSummary({ trades, onEvidence, compact = false, totalCount = trades.length, loading, error, onRetry, action, onUnlink }: { trades: DecisionTradeView[]; onEvidence: (id: string, event: 'entry' | 'exit') => void; compact?: boolean; totalCount?: number; loading?: boolean; error?: string; onRetry?: () => void; action?: ReactNode; onUnlink?: (id: string) => void }) {
   return <div className={'decision-linked-trades' + (compact ? ' compact' : '')}>
-    <div className="decision-linked-trades-head"><span>关联交易</span><strong>{totalCount ? totalCount + ' 笔' : '尚未关联'}</strong></div>
+    <div className="decision-linked-trades-head"><span>关联交易</span><div className="decision-linked-trades-actions">
+      <strong aria-live="polite">{totalCount ? totalCount + ' 笔' : '尚未关联'}</strong>{action}
+    </div></div>
     {loading && <span role="status">正在读取关联交易</span>}{error && <div role="alert">{error}</div>}
     {!loading && totalCount > trades.length && onRetry && <button type="button" className="evidence-link" onClick={onRetry}>{error ? "重试读取" : "读取关联交易"}</button>}
-    <div className="decision-linked-trade-list">{trades.map(trade => <div className="decision-linked-trade" key={trade.id}>
-      <div className="decision-linked-trade-head"><strong>{trade.label} · <span className={trade.side === 'long' ? 'side-long' : 'side-short'}>{trade.side === 'long' ? '多 / 买' : '空 / 卖'}</span> · {trade.quantity}</strong><strong className={trade.tone}>{trade.result}</strong></div>
+    {trades.length > 0 && <div className="decision-linked-trade-list">{trades.map(trade => <div className="decision-linked-trade" key={trade.id}>
+      <div className="decision-linked-trade-head"><strong>{trade.label} · <span className={trade.side === 'long' ? 'side-long' : 'side-short'}>{trade.side === 'long' ? '多 / 买' : '空 / 卖'}</span> · {trade.quantity}</strong>
+        <div className="decision-linked-trade-result"><strong className={trade.tone}>{trade.result}</strong>
+          {onUnlink && <button type="button" className="row-icon-action" title="取消关联" aria-label={`取消关联 ${trade.label}`} onClick={() => onUnlink(trade.id)}><Trash2 size={13} aria-hidden="true" /></button>}
+        </div>
+      </div>
       <div className="decision-linked-trade-evidence"><button type="button" className="evidence-link" title="跳到入场 K 线" aria-label={'跳到交易 ' + trade.id + ' 的入场 K 线'} onClick={() => onEvidence(trade.id, 'entry')}>入场 {trade.entryTime} · {trade.entryPrice}</button>
         {trade.exitTime ? <><span>→</span><button type="button" className="evidence-link" title="跳到出场 K 线" aria-label={'跳到交易 ' + trade.id + ' 的出场 K 线'} onClick={() => onEvidence(trade.id, 'exit')}>出场 {trade.exitTime} · {trade.exitPrice}</button></> : <span className="decision-linked-trade-open">· 尚未平仓</span>}</div>
       {trade.note && <small>{trade.note}</small>}
-    </div>)}</div>
+    </div>)}</div>}
   </div>;
 }
-type RecordProps = { record: DecisionRecord; dateLabel: (timestamp: number) => string; priceLabel: (price: number) => string; hidePrice?: boolean; linkedTrades?: ReactNode; linkedTradeCount?: number; onLocate: () => void; onEdit?: () => void; onDelete?: () => void };
-export function DecisionDetails({ record, dateLabel, priceLabel, hidePrice = false, linkedTrades, linkedTradeCount = 0, onLocate, onEdit, onDelete, onClose, history = false }: RecordProps & { onClose?: () => void; history?: boolean }) {
+type RecordProps = { record: DecisionRecord; planLabel?: string; dateLabel: (timestamp: number) => string; priceLabel: (price: number) => string; hidePrice?: boolean; linkedTrades?: ReactNode; linkedTradeCount?: number; onLocate: () => void; onEdit?: () => void; onDelete?: () => void };
+export function DecisionDetails({ record, planLabel, dateLabel, priceLabel, hidePrice = false, linkedTrades, linkedTradeCount = 0, onLocate, onEdit, onDelete, onClose, history = false }: RecordProps & { onClose?: () => void; history?: boolean }) {
   const value = record.decision;
   const createdAt = new Date(record.submittedAt);
   const hasCreationTime = Number.isFinite(createdAt.getTime());
@@ -36,7 +49,7 @@ export function DecisionDetails({ record, dateLabel, priceLabel, hidePrice = fal
     ? createdAt.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
     : '时间未知';
   return <article className={history ? 'decision-history-item' : 'decision-chart-card'} aria-label="已保存决策详情" data-shared-decision-details>
-    <div className="decision-chart-card-head"><div><span>{record.autoGenerated ? '订单自动计划' : record.backfilled ? '补写决策' : '已提交决策'}</span>
+    <div className="decision-chart-card-head"><div><span>{history ? record.autoGenerated ? '订单自动计划' : record.backfilled ? '补写决策' : '已提交决策' : planLabel ?? '计划'}</span>
       {history ? <strong><button type="button" className="evidence-link" title="跳到计划 K 线" onClick={onLocate}>{dateLabel(record.barTimestamp)}</button></strong>
         : <button type="button" className="decision-created-time" title={hasCreationTime ? `创建时间 ${createdAt.toLocaleString('zh-CN', { hour12: false })}，点击定位计划 K 线` : '创建时间未知，点击定位计划 K 线'} onClick={onLocate}><time dateTime={hasCreationTime ? createdAt.toISOString() : undefined}>创建 {creationLabel}</time></button>}
       </div>

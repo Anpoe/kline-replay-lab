@@ -352,10 +352,14 @@ export function modifyPendingOrderFromTradingCommand<TOrder extends { id?: unkno
   if (!order || order.action !== "open" || (order.orderType !== "limit" && order.orderType !== "stop") || (order.side !== "buy" && order.side !== "sell")) throw new TradingCommandError("order_not_found", "挂单已成交、撤销或不支持修改，请重新读取");
   if (command.expectedTriggerPrice !== order.triggerPrice) throw new TradingCommandError("account_version_conflict", "挂单价格已经变化，请重新打开后修改");
   const price = Number(command.triggerPrice);
-  const error = pendingPriceError(order.side, order.orderType, price, reference) || entryProtectionError(order.side, price, order.stopLoss, order.takeProfit);
+  const takeProfit = command.takeProfit ?? order.takeProfit;
+  const error = pendingPriceError(order.side, order.orderType, price, reference) || entryProtectionError(order.side, price, order.stopLoss, takeProfit);
   if (error) throw new TradingCommandError("invalid_command", error);
   if (tick > 0 && Math.abs(price / tick - Math.round(price / tick)) > 0.00001) throw new TradingCommandError("invalid_command", "价格不符合品种的最小跳动单位");
-  return orders.map(item => item === order ? { ...item, triggerPrice: price } : item);
+  if (command.takeProfit != null && (!(command.takeProfit > 0) || (tick > 0 && Math.abs(command.takeProfit / tick - Math.round(command.takeProfit / tick)) > 0.00001))) {
+    throw new TradingCommandError("invalid_command", "止盈价格不符合品种的最小跳动单位");
+  }
+  return orders.map(item => item === order ? { ...item, triggerPrice: price, ...(command.takeProfit == null ? {} : { takeProfit }) } : item);
 }
 
 export function modifyProtectionFromTradingCommand<TPosition extends {

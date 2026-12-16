@@ -8,6 +8,8 @@ import {
   type DecisionLinkBarRelation,
 } from "../../lib/decisionLinkMigration";
 import { isSupportedTimeframe } from "../../lib/timeframeCatalog";
+import { REVIEW_OVERVIEW_BATCH_SIZE, type ReviewSessionHeader } from "../../features/review/reviewContracts";
+import { compactReviewSessionState } from "../../features/review/reviewController";
 import {
   beginSessionSave, commitSessionSave, putSessionChunks, readSessionState,
   SessionStorageError, writeSessionState, type SessionMetadata,
@@ -199,6 +201,42 @@ export async function GET(request: Request) {
   const id = searchParams.get("id");
   const includeTrash = searchParams.get("trash") === "1";
   const visibilityClause = includeTrash ? "deleted_at IS NOT NULL" : "deleted_at IS NULL";
+  const history = searchParams.get("history") === "1";
+  const columns = `id, instrument_id AS instrumentId, timeframe, data_snapshot_id AS dataSnapshotId,
+    created_at AS createdAt, updated_at AS updatedAt, deleted_at AS deletedAt`;
+  if (history) {
+    const overviewIds = [...new Set(searchParams.getAll("overview"))].slice(0, REVIEW_OVERVIEW_BATCH_SIZE);
+    if (overviewIds.length) {
+      const rows = await db.prepare(`SELECT ${columns}, CASE WHEN length(state_json) < 1024 THEN state_json END AS stateJson
+        FROM training_sessions WHERE ${visibilityClause} AND id IN (${overviewIds.map(() => "?").join(",")})`)
+        .bind(...overviewIds).all<ReviewSessionHeader & { stateJson: string | null }>();
+      const overviews = [];
+      for (const row of rows.results) {
+        if (request.signal.aborted) break;
+        try {
+          const stateJson = await readSessionState(db, row.id, row.stateJson);
+          const summary = compactReviewSessionState(JSON.parse(stateJson));
+          if (summary) overviews.push({ id: row.id, updatedAt: row.updatedAt, ...summary });
+        } catch {
+          // Leave the metadata and other summaries available when one record cannot be read.
+        }
+      }
+      return Response.json({ overviews });
+    }
+    if (id) {
+      const session = await db.prepare(`SELECT ${columns} FROM training_sessions WHERE id = ? AND ${visibilityClause}`)
+        .bind(id).first<ReviewSessionHeader>();
+      return session ? Response.json({ session }) : Response.json({ error: "训练记录不存在" }, { status: 404 });
+    }
+    const sessions: ReviewSessionHeader[] = [];
+    for (let offset = 0; ; offset += 100) {
+      const rows = await db.prepare(`SELECT ${columns} FROM training_sessions WHERE ${visibilityClause}
+        ORDER BY created_at DESC, id DESC LIMIT 100 OFFSET ?`).bind(offset).all<ReviewSessionHeader>();
+      sessions.push(...rows.results);
+      if (rows.results.length < 100) break;
+    }
+    return Response.json({ sessions });
+  }
   if (id) {
     const session = await db
       .prepare(`SELECT id, instrument_id AS instrumentId, timeframe,
@@ -210,6 +248,7 @@ export async function GET(request: Request) {
       .first<{ id: string; stateJson: string | null }>();
     if (!session) return Response.json({ error: "训练记录不存在" }, { status: 404 });
     session.stateJson = await readSessionState(db, id, session.stateJson);
+    if (searchParams.get("state") === "1") return Response.json({ session });
     const state = JSON.parse(session.stateJson) as { events?: unknown[] };
     if (Array.isArray(state.events)) return Response.json({ session, events: state.events });
     const events = await db

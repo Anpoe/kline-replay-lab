@@ -188,13 +188,22 @@ export function aggregateCandles(candles: Iterable<FxCandle>, timeframe: FxTimef
   const session = resolveSession(inputSession);
   const sorted = [...candles].sort((left, right) => left.timestamp - right.timestamp);
   const result: FxCandle[] = [];
+  // The standard New York rollover stays outside the DST transition hour.
+  // Reuse its calendar bucket for minute histories until the next rollover.
+  const reuseCalendarBucket = session.timeZone === DEFAULT_FX_SESSION.timeZone
+    && session.sessionStartHour === DEFAULT_FX_SESSION.sessionStartHour
+    && (timeframe === "1d" || timeframe === "1w" || timeframe === "1mo");
+  let bucketEnd = -Infinity;
   let currentBucket: number | undefined;
   let current: FxCandle | undefined;
   for (const candle of sorted) {
-    const bucket = bucketStartTimestamp(candle.timestamp, timeframe, session);
+    const bucket = currentBucket != null && candle.timestamp < bucketEnd
+      ? currentBucket
+      : bucketStartTimestamp(candle.timestamp, timeframe, session);
     if (currentBucket == null || bucket !== currentBucket) {
       if (current) result.push(current);
       currentBucket = bucket;
+      if (reuseCalendarBucket) bucketEnd = nextBucketStartTimestamp(bucket, timeframe, session);
       current = firstCandle(candle, bucket);
     } else if (current) {
       current = mergeCandle(current, candle);

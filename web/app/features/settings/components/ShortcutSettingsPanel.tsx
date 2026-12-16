@@ -29,7 +29,7 @@ export function ShortcutSettingsPanel({ value, query, onChange }: {
       <label title="长按后每次连续操作之间的间隔；50–500 毫秒。只影响标有长按的操作。">长按间隔（毫秒）<input aria-label="长按间隔（毫秒）" type="number" min="50" max="500" step="10" value={value.repeatIntervalMs} onChange={event => onChange({ ...value, repeatIntervalMs: Number(event.target.value) })} /></label>
       <button type="button" className="ghost-button" title="恢复所有快捷键及长按间隔；保存后生效。" onClick={() => { onChange(normalizeShortcutSettings(defaultShortcutSettings)); setRecording(null); setError(null); }}><RotateCcw size={14} />恢复默认</button>
     </div>
-    <p className="settings-consequence">交易按键仅触发一次；MT4 操作会提交至已授权账户，全平覆盖账户全部持仓。回退不撤销交易，随机训练不能回退。</p>
+    <p className="settings-consequence">交易按键仅触发一次。MT4 操作会提交至已授权账户，全平覆盖账户全部持仓。</p>
     {groups.map(group => <div className="shortcut-group" key={group}><h5>{group}</h5>
       {actions.filter(action => action.group === group).map(action => <div className="shortcut-row" key={action.id}>
         <span className="shortcut-label" title={action.help}>{action.label}{action.repeat && <span className="shortcut-repeat">长按</span>}</span>

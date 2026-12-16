@@ -1,6 +1,9 @@
 "use client";
 
+import { EconomicProvider } from "./EconomicProvider";
+import { priceBarRef, liveBarRef, historyBarRef, floatingBars } from "./floatingBars";
 import { acknowledgeTrainingCheckpoint, saveTrainingCheckpoint } from "../lib/trainingCheckpoint";
+import { prepareSessionState } from "../lib/sessionPreparation";
 
 import {
   Activity,
@@ -50,15 +53,18 @@ import {
 } from "./KLineReplayChart";
 import { dataMarkets, marketRuleCode, marketSelectionLabel, type DataMarket } from "../lib/dataMarkets";
 import {
+  accountProtectionEstimate,
+  commonPositionStopLoss,
   deriveProtectionLines,
-  resetConsumedStopDraftAfterFlatten,
-  resetConsumedStopDraftAfterOpenFills,
+  draftStopLossLine,
+  inheritedStopLossText,
+  consumeOrderStopDraft,
+  type ProtectionValuation,
 } from "../lib/tradeProtection";
 import {
   chartDisplayTimeZone,
   chartTimeZoneLabel,
   configuredDefaultOrderQuantity,
-  configuredDefaultOrderQuantityForRequest,
   defaultAppSettings,
   liveAccountRuntimeDefaultsForMarket,
   normalizeSettings,
@@ -82,26 +88,33 @@ import type { ShortcutAction } from "../lib/keyboardShortcuts";
 import { useDesktopLayout } from "./useDesktopLayout";
 import { WatchlistPanel, type WatchlistSource } from "../features/watchlist/WatchlistPanel";
 import type { WatchlistItem, WatchlistQuote } from "../features/watchlist/watchlistController";
-import { allDrawingTools, trainingPositionTool, defaultDrawingTools, type DrawingTool } from "./chartDrawingTools";
-import { drawingVisualStyles } from "../lib/drawingStyles";
+import { allDrawingTools, createDrawingRequest, trainingPositionTool, defaultDrawingTools, type DrawingTool } from "./chartDrawingTools";
+import { drawingRequiresContentBeforePlacement } from "../lib/drawingCatalog";
 import { DrawingObjectPanel } from "./DrawingObjectPanel";
+import { useDrawingTradePicker } from "./useDrawingTradePicker";
 import { DrawingPropertyBar } from "./DrawingPropertyBar";
 import { ChartDrawingTextEditor } from "./ChartDrawingTextEditor";
 import { ChartDrawingRail } from "./ChartDrawingRail";
+import { useChartPreference, useDecisionSidebar } from "./useDecisionSidebar";
 import { DecisionPlanCard } from "./DecisionPlanCard";
-import { ChartMarkerToggle, DecisionDetails, DecisionHistory, DecisionTradeSummary } from "./DecisionReview";
-import { decisionChartView, commitDecisionRecord, ensureProtectiveDecisionRecord, decisionProtectionMatches, decisionForEntry, hasDecisionPlanContent, draftAfterDecisionSaved, decisionProtectionFromDrawings, updateDecisionRecord, removeDecisionRecord, validateDecisionPlan, normalizeDecisionTag, latestEntryDecisionRecord, renameDecisionReason, type DecisionRecord } from "../lib/decisionWorkflow";
+import { DecisionDetails, DecisionHistory, DecisionTradePicker, DecisionTradeSummary } from "./DecisionReview";
+import { ChartMarkerFilter } from "./ChartMarkerFilter";
+import { drawingMarkerCategory, noHiddenChartMarkers, type ChartMarkerCategory } from "../lib/chartMarkerVisibility.mjs";
+import { DECISION_TRADE_UNLINKED, decisionTradeLinksByPosition, decisionChartView, commitDecisionRecord, ensureProtectiveDecisionRecord, decisionProtectionMatches, decisionForEntry, hasDecisionPlanContent, draftAfterDecisionSaved, decisionProtectionFromDrawings, updateDecisionRecord, withoutDecisionPositions, removeDecisionRecord, validateDecisionPlan, normalizeDecisionTag, latestEntryDecisionRecord, renameDecisionReason, type DecisionRecord } from "../lib/decisionWorkflow";
 import { decisionPlanScore, updateDeletedDecisionReasonTags, type DecisionPlanValue, type DecisionReasonTagChanges } from "../lib/decisionPlan";
 import { ChartIndicatorEditor } from "./ChartIndicatorEditor";
 import { ChartIndicatorMenu } from "./ChartIndicatorMenu";
+import { EmaOrderMenu, useEmaOrderDraft } from "./EmaOrderMenu";
+import { emaDraftWithRunMode, emaOrderChoice, emaOrderOffsetSpec, emaOrderPrice, emaReentryDraftError, emaReentryReady, emaReentryWaitStatus, emaSettingsFromDraft, type EmaOrderSettings } from "../lib/emaOrders";
 import { ChartTimeframePicker } from "./ChartTimeframePicker";
 import { OrderEntryControls, OrderEntryActions, OrderProtectionPrice } from "./OrderEntryControls";
 import type { PendingOrderCancellation } from "./ChartTradingMenu";
 import { chartOrderLabel } from "../lib/chartTrading";
-import { entryProtectionError, pendingPriceError } from "../lib/orderPriceValidation";
-import { calculateOrderReservation } from "../lib/orderReservation";
+import { checkOrderRiskReward, entryProtectionError, pendingPriceError, resolveOrderTakeProfit } from "../lib/orderPriceValidation";
+import { calculateOrderReservation, resizeRiskSizedPendingOrder } from "../lib/orderReservation";
 import { modifyPendingOrderFromTradingCommand } from "../lib/tradingCommands";
 import { Mt4Panel } from "../features/mt4/components/Mt4Panel";
+import { useMt4WindowReturn } from "../features/mt4/useMt4ChartWindow";
 import { buildLiveAccountLifecycleCommand, livePortfolioMatchesScope, sharedLiveAccountEquity, type LiveAccountLifecycleType } from "../features/live/liveAccountController";
 import { PersonalSopRecommendations } from "../features/sop/components/PersonalSopRecommendations";
 import { evaluateDisciplineGate } from "../features/sop/sopController";
@@ -121,13 +134,22 @@ import {
 } from "../lib/marketAdjustments";
 import {
   buildReviewSessionSummariesInBatches,
+  compareReviewSessions,
   filterReviewSessions,
   hasMeaningfulTrainingActivity,
+  nextReviewSessionVisibleCount,
+  REVIEW_SESSION_PAGE_SIZE,
   REVIEW_SESSION_SUMMARY_BATCH_SIZE,
+  reviewSessionTimestamp,
 } from "../features/review/reviewController";
 import {
   defaultReviewSessionFilters,
+  defaultReviewSessionSort,
+  REVIEW_OVERVIEW_BATCH_SIZE,
+  type ReviewSessionDetail,
   type ReviewSessionFilters,
+  type ReviewSessionHeader,
+  type ReviewSessionSort,
 } from "../features/review/reviewContracts";
 import { createReviewGateway } from "../features/review/reviewGateway";
 import { ReviewPanel } from "../features/review/components/ReviewPanel";
@@ -147,12 +169,10 @@ import { LiveScanPanel } from "../features/live/components/LiveScanPanel";
 import { normalizeLiveScanLookbackDays } from "../lib/liveScanLookback.mjs";
 import { ProviderSettingsPanel } from "../features/market-data/components/ProviderSettingsPanel";
 import {
-  aggregateCandles as aggregateFxCandles,
   bucketStartTimestamp,
   type FxTimeframe,
 } from "../lib/fx/dukascopyAggregation";
 import {
-  aggregateCandlesToTimeframe,
   canAggregateTimeframe,
   timeframeBucketKey,
   type SupportedTimeframe,
@@ -163,7 +183,8 @@ import {
   resolveAvailableTimeframe,
 } from "../lib/timeframeAvailability";
 import { TIMEFRAME_IDS, timeframeLabel, timeframeLookbackMs, timeframeMinutes } from "../lib/timeframeCatalog";
-import { findTimeframeViewCursor, rebaseReplayTaskToFinerBars, remapReplayDrawingPoints, replayTimeframeEnd, visibleTimeframeViewBars } from "../lib/timeframeView";
+import { readReplayChartPeriod, saveReplayChartPeriod } from "../lib/replayChartViewport";
+import { aggregateReplayChartBars, findTimeframeViewCursor, rebaseReplayTaskToFinerBars, remapReplayDrawingEdits, remapReplayDrawingPoints, replayTimeframeEnd, visibleTimeframeViewBars } from "../lib/timeframeView";
 import { randomReplayPairs } from "../lib/replayRange";
 import {
   CN_A_MAINBOARD_RULES_V1,
@@ -200,8 +221,8 @@ import {
   advanceReplayCursor,
   rewindReplayCursor,
   createReplayTradingSessionPredicate,
-  firstReplaySkippedBarIndex,
   isReplayOrderDueAtBar,
+  replayTradingSessionForAdvance,
 } from "../lib/replayTradingSession";
 import {
   markTrainingAutosaveSaved,
@@ -247,12 +268,17 @@ import {
   PATTERN_PRESET_RESTORE_ACTION,
 } from "../lib/patternPresetPersistence";
 import {
+  defaultAtrSettings,
   defaultMacdSettings,
   defaultMovingAverageSettings,
+  formatAtrLegend,
+  normalizeAtrSettings,
   normalizeMacdSettings,
   normalizeMovingAverageSettings,
+  type AtrSettings,
   type MacdSettings,
   type MovingAverageSettings,
+  calculateLatestEma, updateEma,
 } from "../lib/chartIndicators";
 import {
   isUsMarket,
@@ -279,6 +305,7 @@ import {
 import {
   EXECUTION_ENGINE_VERSION,
   executeBarStep,
+  hasPositionOpenedAt,
   normalizeExecutionCostProfile,
   type ExecutionCostProfile,
   type ExecutionReason,
@@ -308,10 +335,10 @@ import {
   type InstrumentEconomics,
 } from "../lib/fxTrading";
 import {
-  calculateDeterministicReviewMetrics,
+  calculateTrainingReviewMetrics,
   type DeterministicReviewMetrics,
 } from "../lib/reviewMetrics";
-import { calculateRiskSizedQuantity, inferRiskSizingSide } from "../lib/riskSizing";
+import { calculateRiskSizedQuantity, estimateStopLossRisk, inferRiskSizingSide } from "../lib/riskSizing";
 import {
   cancelPendingOrderFromTradingCommand,
   createCloseOrderFromTradingCommand,
@@ -519,6 +546,11 @@ type Coverage = Instrument & {
   adjustmentType: string;
   source: string;
 };
+type CoverageResponse = {
+  coverage: Coverage[];
+  total: number;
+  summary: { barCount: number; timeframeCount: number; hasNonSampleData?: boolean };
+};
 function coverageKey(item: Coverage) {
   return `${item.id}\u0000${item.timeframe}\u0000${item.adjustmentType}\u0000${item.source}`;
 }
@@ -561,6 +593,15 @@ type PendingOrder = {
   reservedMargin?: number;
   instrumentEconomics?: InstrumentEconomics;
   discipline?: SopDisciplineMetadata;
+};
+type TrainingEmaOrderRun = EmaOrderSettings & {
+  scope: string;
+  id: string;
+  ema: number;
+  entry: { template: PendingOrder; entryDraft: Decision };
+  waitingSince?: number;
+  paused?: boolean;
+  status?: string;
 };
 type PositionLot = {
   id: string;
@@ -879,7 +920,7 @@ type TrainingState = {
   orderRejections: OrderRejection[];
   decision: Decision;
   decisionSubmissions: DecisionSubmission[];
-  orderQty: number;
+  orderQty?: number;
   orderType?: OrderType;
   orderTriggerPrice?: string;
   orderStopLoss?: string;
@@ -907,16 +948,7 @@ type TrainingState = {
     cashBalance?: number;
   };
 };
-type TrainingSession = {
-  id: string;
-  instrumentId: string;
-  timeframe: string;
-  dataSnapshotId?: string;
-  stateJson: string;
-  createdAt: string;
-  updatedAt: string;
-  deletedAt?: string;
-};
+type TrainingSession = ReviewSessionDetail;
 
 type ReviewChartSnapshot = {
   sessionId: string;
@@ -935,20 +967,21 @@ type ReviewChartLoadState = {
   corporateActionsError?: string;
 };
 
-function compareTrainingSessionsByCreatedAt(left: TrainingSession, right: TrainingSession) {
-  const leftTime = Date.parse(left.createdAt);
-  const rightTime = Date.parse(right.createdAt);
-  const safeLeft = Number.isFinite(leftTime) ? leftTime : Number.NEGATIVE_INFINITY;
-  const safeRight = Number.isFinite(rightTime) ? rightTime : Number.NEGATIVE_INFINITY;
-  return safeRight - safeLeft || right.id.localeCompare(left.id);
+function compareTrainingSessionsByCreatedAt(left: ReviewSessionHeader, right: ReviewSessionHeader) {
+  return compareReviewSessions(left, right);
 }
 
 function compareTrainingSessionSummariesByCreatedAt(
-  left: TrainingSessionSummary,
-  right: TrainingSessionSummary,
+  left: { session: ReviewSessionHeader },
+  right: { session: ReviewSessionHeader },
 ) {
   return compareTrainingSessionsByCreatedAt(left.session, right.session);
 }
+
+function formatReviewSessionTimestamp(timestamp: number | null) {
+  return timestamp === null ? "—" : new Date(timestamp).toLocaleString("zh-CN");
+}
+
 type DuplicateMarketWarning = {
   session: TrainingSession;
   state: TrainingState;
@@ -1014,6 +1047,7 @@ type SyncedPreferences = {
   patternPresetAction?: "restore-defaults";
   movingAverageSettings: MovingAverageSettings;
   macdSettings?: MacdSettings;
+  atrSettings?: AtrSettings;
   reasonTags?: string[];
   deletedReasonTags?: string[];
   reasonTagChanges?: DecisionReasonTagChanges;
@@ -1284,7 +1318,7 @@ function backfillCandidatePositions(
       position.entryTimestamp >= targetTimestamp
       && position.entryTimestamp <= currentTimestamp
       && (nextDecisionTimestamp == null || position.entryTimestamp < nextDecisionTimestamp)
-      && !position.decisionSubmissionId
+      && position.decisionSubmissionId == null
     ))
     .sort((left, right) => left.entryTimestamp - right.entryTimestamp || left.id.localeCompare(right.id));
 }
@@ -1346,12 +1380,12 @@ function exitReasonLabel(value: ExecutionReason | undefined) {
   return "手动平仓";
 }
 
-function DecisionLinkedTradeSummary({ positions, tradingMode, marginInstrument, dateLabel, priceLabel, onEvidence, compact = false }: {
+function DecisionLinkedTradeSummary({ positions, tradingMode, marginInstrument, dateLabel, priceLabel, onEvidence, compact = false, action, onUnlink }: {
   positions: PositionLot[]; tradingMode: TradingMode; marginInstrument: boolean;
   dateLabel: (timestamp: number) => string; priceLabel: (price: number | undefined) => string;
-  onEvidence: (timestamp: number, label: string) => void; compact?: boolean;
+  onEvidence: (timestamp: number, label: string) => void; compact?: boolean; action?: React.ReactNode; onUnlink?: (id: string) => void;
 }) {
-  return <DecisionTradeSummary compact={compact} trades={positions.map(position => ({
+  return <DecisionTradeSummary compact={compact} action={action} onUnlink={onUnlink} trades={positions.map(position => ({
     id: position.id, label: '交易 #' + position.id.slice(0, 8), side: position.side,
     quantity: marginInstrument ? position.qty.toFixed(2) + ' 手' : '数量 ' + position.qty,
     result: position.status === 'closed' ? tradingMode === 'capital' ? money(position.realizedPnl ?? 0) : percent(positionReturnPct(position, position.exitPrice ?? position.entryPrice)) : '持仓中',
@@ -1542,6 +1576,8 @@ function eventLabel(type: string) {
     session_manually_saved: "手动保存",
     decision_submitted: "提交事前决策",
     decision_updated: "编辑事前决策",
+    decision_trade_linked: "关联计划交易",
+    decision_trade_unlinked: "取消计划交易关联",
     decision_deleted: "删除事前决策",
     reason_tag_updated: "编辑交易理由标签",
     reason_tag_deleted: "删除交易理由标签",
@@ -1702,10 +1738,12 @@ export function TrainingWorkbench() {
   const [selectedCorporateActionId, setSelectedCorporateActionId] = useState("");
   const [chartTimeframe, setChartTimeframe] = useState("1d");
   const [chartBars, setChartBars] = useState<KLineData[]>([]);
+  const [observationFetchedAt, setObservationFetchedAt] = useState(0);
   const [chartViewLoading, setChartViewLoading] = useState(false);
   const [chartViewError, setChartViewError] = useState("");
   const [snapshotDataIndexOffset, setSnapshotDataIndexOffset] = useState(0);
   const [cursor, setCursor] = useState(0);
+  const [replayEvidenceFocus, setReplayEvidenceFocus] = useState<{ timestamp: number; sessionId: string; cursor: number; nonce: number; tradeId?: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
@@ -1714,7 +1752,7 @@ export function TrainingWorkbench() {
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [orderRejections, setOrderRejections] = useState<OrderRejection[]>([]);
   const [decisionSubmissions, setDecisionSubmissions] = useState<DecisionSubmission[]>([]);
-  const [orderQty, setOrderQty] = useState(100);
+  const [fixedOrderQuantity, setFixedOrderQuantity] = useState<{ quantity?: number; input?: string }>({});
   const [positionSizeMode, setPositionSizeMode] = useState<PositionSizeMode>(defaultAppSettings.positionSizeMode);
   const [riskPercent, setRiskPercent] = useState(defaultAppSettings.riskPercent);
   const [orderType, setOrderType] = useState<OrderType>(defaultAppSettings.orderType);
@@ -1734,26 +1772,38 @@ export function TrainingWorkbench() {
   const [hoveredClosedPositionId, setHoveredClosedPositionId] = useState<string | null>(null);
   const [mobileOrdersExpanded, setMobileOrdersExpanded] = useState(false);
   const nextBarButtonRef = useRef<HTMLButtonElement>(null);
-  const [chartHeight, setChartHeight] = useState(520);
-  const [chartHeightAdjusted, setChartHeightAdjusted] = useState(false);
-  const [chartHeightMinimum, setChartHeightMinimum] = useState(350);
-  const [chartHeightLimit, setChartHeightLimit] = useState(720);
+  const [desktopHeight, saveDesktopHeight] = useChartPreference("height", 0, 120, Number.MAX_SAFE_INTEGER);
+  const [mobileHeight, setMobileHeight] = useState(0);
+  const chartHeight = desktopLayout ? desktopHeight : mobileHeight;
+  const [desktopDockCollapsed, saveDockCollapsed] = useChartPreference("dock-hidden", 0);
+  const dockCollapsed = desktopLayout && Boolean(desktopDockCollapsed);
+  const toggleDock = () => saveDockCollapsed(Number(!dockCollapsed));
+  const [quickOrderHost, setQuickOrderHost] = useState<HTMLDivElement | null>(null);
+  const [docked, saveReplayDocked] = useChartPreference("replay-docked", 0);
+  const replayDocked = Boolean(docked);
+  const [replayLocked, saveReplayLocked] = useChartPreference("replay-locked", 0);
+  const replayResize = useRef<{ x: number; width: number } | null>(null);
+  const toggleReplayLock = useCallback(() => {
+    replayResize.current = null;
+    saveReplayLocked(Number(!replayLocked));
+  }, [replayLocked, saveReplayLocked]);
+  const replayBarRef = useCallback((bar: HTMLDivElement | null) =>
+    floatingBars["replay-controls"](bar, toggleReplayLock), [toggleReplayLock]);
+  const floatingReplay = desktopLayout && !replayDocked;
+  const lockHint = replayLocked ? "已固定，长按解锁回放条" : "拖动移动，长按固定回放条";
+  const toggleReplayDock = () => saveReplayDocked(Number(!replayDocked));
+  const [replayWidth, setReplayWidth] = useChartPreference("replay-width", 720, 480, 960);
+  const chartHeightMinimum = desktopLayout ? 120 : 240;
   const [actualChartHeight, setActualChartHeight] = useState(520);
   const chartAreaRef = useRef<HTMLDivElement>(null);
   const chartResizeStart = useRef<{ y: number; height: number } | null>(null);
-  const visibleChartHeight = Math.min(chartHeight, chartHeightLimit);
-  useEffect(() => {
-    const updateChartHeightLimit = () => {
-      const mobileLayout = window.innerWidth <= 920;
-      setChartHeightMinimum(mobileLayout ? 240 : 350);
-      setChartHeightLimit(mobileLayout
-        ? Math.max(380, window.innerHeight - 160)
-        : Math.max(350, window.innerHeight - 370));
-    };
-    updateChartHeightLimit();
-    window.addEventListener("resize", updateChartHeightLimit);
-    return () => window.removeEventListener("resize", updateChartHeightLimit);
-  }, []);
+  const resizeChart = (height: number) => {
+    const next = Math.max(chartHeightMinimum, Math.round(height));
+    if (desktopLayout) {
+      if (dockCollapsed) saveDockCollapsed(0);
+      saveDesktopHeight(next);
+    } else setMobileHeight(Math.min(next, Math.max(380, window.innerHeight - 160)));
+  };
   useEffect(() => {
     if (view !== "replay" || !chartAreaRef.current) return;
     const chartArea = chartAreaRef.current;
@@ -1764,7 +1814,12 @@ export function TrainingWorkbench() {
   const [mobileToolbarOpen, setMobileToolbarOpen] = useState(false);
   const [indicatorMenuOpen, setIndicatorMenuOpen] = useState(false);
   const [movingAverageSettings, setMovingAverageSettings] = useState<MovingAverageSettings>(defaultMovingAverageSettings);
+  const [emaOrderOpen, setEmaOrderOpen] = useState(false);
+  const [mobileEmaOrderOpen, setMobileEmaOrderOpen] = useState(false);
+  const [emaOrderRun, setEmaOrderRun] = useState<TrainingEmaOrderRun | null>(null);
+  const [emaOrderStatus, setEmaOrderStatus] = useState("");
   const [macdSettings, setMacdSettings] = useState<MacdSettings>(defaultMacdSettings);
+  const [atrSettings, setAtrSettings] = useState<AtrSettings>(defaultAtrSettings);
   const [movingAverageSettingsReady, setMovingAverageSettingsReady] = useState(false);
   const [quickRandomMode, setQuickRandomMode] = useState<"free" | "blind">("free");
   const [quickRandomPatternPresetId, setQuickRandomPatternPresetId] = useState("");
@@ -1796,9 +1851,10 @@ export function TrainingWorkbench() {
   const [drawingMagnetMode, setDrawingMagnetMode] = useState<"normal" | "weak_magnet" | "strong_magnet">("normal");
   const [drawingColor, setDrawingColor] = useState("#2962ff");
   const [drawingLineWidth, setDrawingLineWidth] = useState(2);
+  const [keepDrawing, setKeepDrawing] = useState(true);
   const [selectedDrawingId, setSelectedDrawingId] = useState("");
   const [drawingObjectsOpen, setDrawingObjectsOpen] = useState(false);
-  const [drawingTextOpen, setDrawingTextOpen] = useState(false);
+  const [drawingTextTool, setDrawingTextTool] = useState<DrawingTool | null>(null);
   const [drawingText, setDrawingText] = useState("");
   const [saveState, setSaveState] = useState("未保存");
   const [trainingSaveRetryNonce, setTrainingSaveRetryNonce] = useState(0);
@@ -1847,11 +1903,9 @@ export function TrainingWorkbench() {
   const [liveNavigatorSource, setLiveNavigatorSource] = useState<LiveNavigatorSource>("scan");
   const [liveNavigatorResume, setLiveNavigatorResume] = useState<NonNullable<SyncedPreferences["liveNavigatorResume"]>>({ source: "scan", index: 0 });
   const [liveScanResume, setLiveScanResume] = useState<NonNullable<SyncedPreferences["liveScanResume"]>>({ index: 0 });
-  const [liveBarOffset, setLiveBarOffset] = useState({ x: 0, y: 0 });
-  const [trainingNavigatorSessions, setTrainingNavigatorSessions] = useState<TrainingSession[]>([]);
+  const [trainingNavigatorSessions, setTrainingNavigatorSessions] = useState<ReviewSessionHeader[]>([]);
   const [trainingNavigatorIndex, setTrainingNavigatorIndex] = useState(0);
   const [trainingNavigatorActive, setTrainingNavigatorActive] = useState(false);
-  const [trainingNavigatorOffset, setTrainingNavigatorOffset] = useState({ x: 0, y: 0 });
   const [performanceSection, setPerformanceSection] = useState<"training" | "sop" | "live" | "watch">("training");
   const performanceHeading = {
     training: { label: "PERFORMANCE", title: "训练表现", help: "默认分析全部已保存训练；需要比较特定习惯时，可筛选训练集" },
@@ -1871,6 +1925,14 @@ export function TrainingWorkbench() {
   const [patternDiscardPromptOpen, setPatternDiscardPromptOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("basic");
   const [appSettings, setAppSettings] = useState<AppSettings>(defaultAppSettings);
+  const defaultQuantity = configuredDefaultOrderQuantity(appSettings, instrument.market, instrument.id, marketRules);
+  const [lastQuantity, rememberQuantity] = useChartPreference(
+    `quantity.${instrument.market}.${instrument.id}.${defaultQuantity}`, defaultQuantity, minimumBuyQuantity(marketRules), Number.MAX_SAFE_INTEGER,
+  );
+  const orderQty = fixedOrderQuantity.quantity ?? (desktopLayout && !liveMode ? lastQuantity : defaultQuantity);
+  const minimumOrderQty = minimumBuyQuantity(marketRules);
+  const enteredOrderQty = Number(fixedOrderQuantity.input ?? orderQty);
+  const invalidFixedOrderQty = positionSizeMode === "fixed" && (!Number.isFinite(enteredOrderQty) || enteredOrderQty < minimumOrderQty);
   const [settingsDraft, setSettingsDraft] = useState<AppSettings>(defaultAppSettings);
   const activeChartTimeZone = chartDisplayTimeZone(appSettings, instrument.market, instrument.id, instrument.timezone);
   const [settingsError, setSettingsError] = useState("");
@@ -1890,8 +1952,10 @@ export function TrainingWorkbench() {
   const [ruleNotice, setRuleNotice] = useState("");
   const [events, setEvents] = useState<TrainingEvent[]>([]);
   const [selectedDecisionId, setSelectedDecisionId] = useState("");
-  const [showChartMarkers, setShowChartMarkers] = useState(true);
+  const [selectedTradeId, setSelectedTradeId] = useState("");
+  const [hiddenChartMarkers, setHiddenChartMarkers] = useState<readonly ChartMarkerCategory[]>(noHiddenChartMarkers);
   const [reviewDecisionFocus, setReviewDecisionFocus] = useState({ id: '', nonce: 0 });
+  const [tradeLinkTarget, setTradeLinkTarget] = useState("");
   const [decisionTarget, setDecisionTarget] = useState<CandleContextTarget | null>(null);
   const [backfillAssociation, setBackfillAssociation] = useState<"associate" | "none">("associate");
   const [editingDecisionId, setEditingDecisionId] = useState("");
@@ -1899,19 +1963,29 @@ export function TrainingWorkbench() {
   const [reviewChartLoadState, setReviewChartLoadState] = useState<ReviewChartLoadState | null>(null);
   const [duplicateMarketWarning, setDuplicateMarketWarning] = useState<DuplicateMarketWarning | null>(null);
   const [duplicateTrainingPreview, setDuplicateTrainingPreview] = useState<DuplicateTrainingPreview | null>(null);
-  const [coverage, setCoverage] = useState<Coverage[]>([]);
   const [coveragePage, setCoveragePage] = useState(1);
-  const [coverageTotal, setCoverageTotal] = useState(0);
-  const [coverageSummary, setCoverageSummary] = useState({ barCount: 0, timeframeCount: 0, hasNonSampleData: false });
   const [coverageSearch, setCoverageSearch] = useState("");
   const [coverageQuery, setCoverageQuery] = useState("");
-  const [coverageLoading, setCoverageLoading] = useState(false);
   const [selectedCoverageKeys, setSelectedCoverageKeys] = useState<string[]>([]);
   const [dataMarket, setDataMarket] = useState<DataMarket>("CN");
-  const activeDataMarketRef = useRef(dataMarket);
-  const coverageLoadRef = useRef(0);
-  useEffect(() => { activeDataMarketRef.current = dataMarket; }, [dataMarket]);
+  const [coverageResult, setCoverageResult] = useState<(CoverageResponse & { scope: string; page: number }) | null>(null);
+  const [coverageError, setCoverageError] = useState("");
+  const [coverageDeleting, setCoverageDeleting] = useState(false);
+  const coverageScope = JSON.stringify([dataMarket, coverageQuery]);
+  const coverageForScope = coverageResult?.scope === coverageScope ? coverageResult : null;
+  const coverage = coverageForScope?.page === coveragePage ? coverageForScope.coverage : [];
+  const coverageTotal = coverageForScope?.total;
+  const activeCoverageRef = useRef({ market: dataMarket, scope: coverageScope, page: coveragePage, query: coverageQuery });
+  const coverageLoadRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    activeCoverageRef.current = { market: dataMarket, scope: coverageScope, page: coveragePage, query: coverageQuery };
+  }, [coveragePage, coverageQuery, coverageScope, dataMarket]);
   const [sessionSummaries, setSessionSummaries] = useState<TrainingSessionSummary[]>([]);
+  const [reviewHistoryHeaders, setReviewHistoryHeaders] = useState<ReviewSessionHeader[]>([]);
+  const [reviewHistorySummaries, setReviewHistorySummaries] = useState<ReadonlyMap<string, TrainingSessionSummary>>(new Map());
+  const [reviewHistoryStatus, setReviewHistoryStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [reviewDetailStatus, setReviewDetailStatus] = useState<{ id: string; error?: string } | null>(null);
+  const [reviewHistoryRevision, setReviewHistoryRevision] = useState(0);
   const [trashSessions, setTrashSessions] = useState<TrainingSession[]>([]);
   const [showTrash, setShowTrash] = useState(false);
   const [trashLoading, setTrashLoading] = useState(false);
@@ -1926,7 +2000,9 @@ export function TrainingWorkbench() {
   const [livePerformanceFilters, setLivePerformanceFilters] = useState<LivePerformanceFilters>(defaultLivePerformanceFilters);
   const [livePerformanceAdvancedOpen, setLivePerformanceAdvancedOpen] = useState(false);
   const [reviewSessionFilters, setReviewSessionFilters] = useState<ReviewSessionFilters>(defaultReviewSessionFilters);
+  const [reviewSessionSort, setReviewSessionSort] = useState<ReviewSessionSort>(defaultReviewSessionSort);
   const [selectedPerformanceSessionId, setSelectedPerformanceSessionId] = useState("");
+  const [performancePage, setPerformancePage] = useState({ scope: "", count: REVIEW_SESSION_PAGE_SIZE });
   const [importStatus, setImportStatus] = useState("");
   const [chartLoadError, setChartLoadError] = useState("");
   const [observationLoad, setObservationLoad] = useState(false);
@@ -1949,12 +2025,16 @@ export function TrainingWorkbench() {
   const saveCompletedTrainingRef = useRef(false);
   const appSettingsRef = useRef<AppSettings>(defaultAppSettings);
   const eventSequenceRef = useRef(0);
+  const { collapsed: decisionCollapsed, remember: rememberDecisionCollapsed, reveal: revealDecision } = useDecisionSidebar("training");
   const decisionPanelRef = useRef<HTMLElement | null>(null);
   const [decisionDraftBeforeBackfill, setDecisionDraftBeforeBackfill] = useState<Decision | null>(null);
   const marketLoadRef = useRef<{ id: number; controller: AbortController | null }>({ id: 0, controller: null });
   const timeframeViewLoadRef = useRef<{ id: number; controller: AbortController | null }>({ id: 0, controller: null });
   const sessionSummaryLoadRef = useRef<{ id: number; controller: AbortController | null }>({ id: 0, controller: null });
   const sessionSummariesReadyRef = useRef<false | "recent" | "all">(false);
+  const reviewHistoryLoadRef = useRef<AbortController | null>(null);
+  const reviewHistorySummariesRef = useRef<ReadonlyMap<string, TrainingSessionSummary>>(new Map());
+  const reviewDetailLoadRef = useRef<AbortController | null>(null);
   const liveRequestRef = useRef<LiveMarketResult | null>(null);
   const liveRequestTimeframeRef = useRef<string | null>(null);
   const liveAccountsRef = useRef<LiveAccountRecord[]>([]);
@@ -1967,8 +2047,6 @@ export function TrainingWorkbench() {
   const livePriceRefreshRef = useRef<((options?: { ensureMarketData?: boolean; includePortfolios?: boolean }) => Promise<void>) | null>(null);
   const liveAutoUpdateFinishedAtRef = useRef<string | null | undefined>(undefined);
   const livePersistSignatureRef = useRef("");
-  const liveBarDragRef = useRef<{ pointerId: number; startX: number; startY: number; offsetX: number; offsetY: number } | null>(null);
-  const trainingBarDragRef = useRef<{ pointerId: number; startX: number; startY: number; offsetX: number; offsetY: number } | null>(null);
   const startupRandomStartedRef = useRef(false);
   const startupRandomCancelledRef = useRef(false);
   const syncedPreferencesLoadStartedRef = useRef(false);
@@ -1989,6 +2067,7 @@ export function TrainingWorkbench() {
     watchlist: [] as LiveWatchRecord[],
   });
   const trainingAutosaveGateRef = useRef<TrainingAutosaveGate>(resetTrainingAutosaveGate());
+  const pendingTradeLinkSaveRef = useRef("");
   const trainingAutosaveTimerRef = useRef<number | null>(null);
   const trainingAutosavePendingSinceRef = useRef<number | null>(null);
   const trainingSaveRetryTimerRef = useRef<number | null>(null);
@@ -2011,8 +2090,13 @@ export function TrainingWorkbench() {
     startupRandomCancelledRef.current = true;
     setStartupReady(true);
   }, []);
+  const openMt4 = () => { preemptStartupRandom(); setView("mt4"); };
+  useMt4WindowReturn(desktopLayout && settingsReady && appSettings.mt4Enabled && view !== "mt4", appSettings.mt4ChartMotion, () => {
+    setPlaying(false);
+    openMt4();
+  });
 
-  const rememberOrderEntryPreference = (update: Partial<Pick<AppSettings, "orderType" | "positionSizeMode" | "riskPercent" | "openingGapMode" | "openingGapUnit" | "openingGapThreshold">>) => {
+  const rememberOrderEntryPreference = (update: Partial<Pick<AppSettings, "defaultSpeed" | "orderType" | "positionSizeMode" | "riskPercent" | "openingGapMode" | "openingGapUnit" | "openingGapThreshold">>) => {
     const nextSettings = normalizeSettings({ ...appSettingsRef.current, ...update });
     appSettingsRef.current = nextSettings;
     setAppSettings(nextSettings);
@@ -2135,8 +2219,8 @@ export function TrainingWorkbench() {
   const chartDrawings = useMemo(() => showingCanonicalChart ? drawings
     : drawings.map(drawing => remapReplayDrawingPoints(drawing, bars, chartBars, snapshotDataIndexOffset)),
   [bars, chartBars, drawings, showingCanonicalChart, snapshotDataIndexOffset]);
-  const renderedChartBars = useMemo(() => {
-    if (showingCanonicalChart) return visibleBars;
+  const alternateChartBarsAt = useCallback((cursor: number) => {
+    const currentBar = bars[cursor];
     if (!currentBar) return [];
     const canBuildPartialBar = Boolean(chartStepBucketKey);
     const viewStartTimestamp = chartBars[0]?.timestamp ?? Number.NEGATIVE_INFINITY;
@@ -2147,49 +2231,34 @@ export function TrainingWorkbench() {
     ).filter((bar) => bar.timestamp >= viewStartTimestamp);
     if (!chartStepBucketKey) return visible;
 
-    const isFxInstrument = instrument.market.toUpperCase() === "FX" || /\.FX$/i.test(instrument.id);
     const currentTargetBucket = chartStepBucketKey(currentBar.timestamp);
     let bucketStartCursor = cursor;
     while (bucketStartCursor > 0 && chartStepBucketKey(bars[bucketStartCursor - 1].timestamp) === currentTargetBucket) bucketStartCursor -= 1;
-    const sourceCandles = bars.slice(bucketStartCursor, cursor + 1)
-      .map((bar) => ({
-      timestamp: bar.timestamp,
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close,
-      volume: bar.volume ?? null,
-      turnover: null,
-    }));
-    const partialCandles = isFxInstrument
-      ? aggregateFxCandles(sourceCandles, chartTimeframe as FxTimeframe, {
-          timeZone: instrument.timezone,
-          sessionStartHour: 17,
-          sessionStartMinute: 0,
-          weekStartsOn: 0,
-        })
-      : aggregateCandlesToTimeframe(sourceCandles, chartTimeframe as SupportedTimeframe, instrument.timezone);
+    const partialCandles = aggregateReplayChartBars(bars.slice(bucketStartCursor, cursor + 1), chartTimeframe as SupportedTimeframe, instrument);
     if (!partialCandles.length) return visible;
-    return [
-      ...visible.filter((bar) => {
-        const bucket = chartStepBucketKey(bar.timestamp);
-        return bucket !== currentTargetBucket;
-      }),
-      ...partialCandles,
-    ] as KLineData[];
+    // Timeframe bars are ordered, so only the trailing bars can belong to the current bucket.
+    let completedCount = visible.length;
+    while (completedCount > 0 && chartStepBucketKey(visible[completedCount - 1].timestamp) === currentTargetBucket) completedCount -= 1;
+    return [...visible.slice(0, completedCount), ...partialCandles];
   }, [
     bars,
     chartBars,
     chartTimeframe,
     chartStepBucketKey,
-    cursor,
-    currentBar,
-    instrument.id,
-    instrument.market,
-    instrument.timezone,
-    showingCanonicalChart,
-    visibleBars,
+    instrument,
   ]);
+  const renderedChartBars = useMemo(() => showingCanonicalChart ? visibleBars : alternateChartBarsAt(cursor),
+    [alternateChartBarsAt, cursor, showingCanonicalChart, visibleBars]);
+  const closedAlternateChartBarsAt = useCallback((barIndex: number) => {
+    const revealed = alternateChartBarsAt(barIndex);
+    const last = revealed.at(-1);
+    const base = bars[barIndex];
+    if (!last || !base) return revealed;
+    const fx = instrument.market.toUpperCase() === "FX" || /\.FX$/i.test(instrument.id);
+    return replayTimeframeEnd(last.timestamp, chartTimeframe, instrument.timezone, fx)
+      <= replayTimeframeEnd(base.timestamp, timeframe, instrument.timezone, fx)
+      ? revealed : revealed.slice(0, -1);
+  }, [alternateChartBarsAt, bars, chartTimeframe, instrument.id, instrument.market, instrument.timezone, timeframe]);
   const observationHistory = useObservationHistory(
     !loading && (liveMode), instrumentId, chartTimeframe, chartBars,
   );
@@ -2248,6 +2317,21 @@ export function TrainingWorkbench() {
   const hideTaskInstrument = trainingTask?.status === "active" && trainingTask.hideInstrument;
   const hideTaskDate = trainingTask?.status === "active" && trainingTask.hideDate;
   const hideTaskPrice = trainingTask?.status === "active" && trainingTask.hidePrice;
+  const atrLegend = useMemo(() => {
+    if (!atrSettings.enabled || hideTaskPrice || loading || chartViewLoading) return undefined;
+    const atrBars = liveMode ? observationHistory.bars : renderedChartBars;
+    const last = atrBars.at(-1);
+    let end = atrBars.length;
+    if (last && (liveMode || !showingCanonicalChart)) {
+      const isFx = instrument.market.toUpperCase() === "FX" || /\.FX$/i.test(instrument.id);
+      const cutoff = liveMode ? observationFetchedAt : currentBar
+        ? replayTimeframeEnd(currentBar.timestamp, timeframe, instrument.timezone, isFx)
+        : 0;
+      if (replayTimeframeEnd(last.timestamp, chartTimeframe, instrument.timezone, isFx) > cutoff) end -= 1;
+    }
+    return formatAtrLegend(atrSettings, atrBars, instrument.pricePrecision, end);
+  }, [atrSettings, chartTimeframe, chartViewLoading, currentBar, hideTaskPrice, instrument, liveMode, loading,
+    observationFetchedAt, observationHistory.bars, renderedChartBars, showingCanonicalChart, timeframe]);
   const effectiveOpeningGapUnit: OpeningGapUnit = hideTaskPrice ? "percent" : openingGapUnit;
   const corporateActionMarkers = useMemo<CorporateActionMarker[]>(() => corporateActionMarkersForBars(
     corporateActionsForInstrumentId === instrument.id ? corporateActions : [],
@@ -2279,6 +2363,11 @@ export function TrainingWorkbench() {
   );
   const openPositions = useMemo(() => positions.filter((position) => position.status === "open"), [positions]);
   const closedPositions = useMemo(() => positions.filter((position) => position.status === "closed"), [positions]);
+  const openPositionsAtCursor = useMemo(() => !liveMode && currentBar
+    ? openPositions.filter((position) => hasPositionOpenedAt(position, currentBar.timestamp))
+    : openPositions, [currentBar, liveMode, openPositions]);
+  const canQueueCloseAll = openPositionsAtCursor.some((position) =>
+    !pendingOrders.some((order) => order.action === "close" && order.positionId === position.id));
   const closablePositions = useMemo(() => currentBar
     ? openPositions.filter((position) => validateCloseOrder(
       marketRules,
@@ -2376,45 +2465,75 @@ export function TrainingWorkbench() {
       ? Math.max(0, cashBalance)
       : Math.max(0, initialCapital + realizedPnl);
   const currentEntryDecision = decisionTarget ? decisionDraftBeforeBackfill ?? defaultDecision : decision;
+  const emaTrainingScope = view === "replay" && !liveMode && !trashPreview ? JSON.stringify([sessionId, instrument.id, chartTimeframe]) : "";
+  const emaPriceTick = Math.max(marketRules.priceTick, 10 ** -instrument.pricePrecision);
+  const emaOffsetSpec = emaOrderOffsetSpec(instrumentEconomics?.pipSize, emaPriceTick, instrument.pricePrecision);
+  const emaOffsetUnit = emaOffsetSpec?.unit ?? "price";
+  const emaDraft = useEmaOrderDraft(["training", instrument.id], emaOffsetUnit);
+  const trackedEmaOrder = emaOrderRun && pendingOrders.find(item => item.id === emaOrderRun.id);
+  const activeEmaOrder = emaOrderRun?.scope === emaTrainingScope && movingAverageSettings.ema.enabled
+    && movingAverageSettings.ema.periods.includes(emaOrderRun.period) && !loading
+    && (trackedEmaOrder || emaOrderRun.waitingSince != null) ? emaOrderRun : null;
+  if (emaOrderRun && !activeEmaOrder) {
+    setEmaOrderRun(null);
+    setEmaOrderStatus(trackedEmaOrder ? "已停止跟踪。原挂单可在「待成交」管理。" : "挂单已结束，跟踪已停止。");
+  }
+  const emaSettings = emaSettingsFromDraft(emaDraft.draft, movingAverageSettings.ema, emaOffsetSpec);
+  const emaPreviewOpen = emaOrderOpen || mobileEmaOrderOpen && mobileToolbarOpen;
+  const previewEma = !activeEmaOrder && emaPreviewOpen && emaSettings && !hideTaskPrice
+    ? calculateLatestEma(showingCanonicalChart ? visibleBars : closedAlternateChartBarsAt(cursor), emaSettings.period) : null;
+  const emaBandSettings = activeEmaOrder ?? (emaPreviewOpen ? emaSettings : null);
+  const emaOrderBand = emaBandSettings && emaOffsetSpec && !hideTaskPrice
+    ? { period: emaBandSettings.period, priceOffset: emaBandSettings.priceOffset, tick: emaOffsetSpec.tick, precision: emaOffsetSpec.precision } : undefined;
   const effectiveOrderStop = (() => {
     const entered = Number(orderStopLoss);
     if (Number.isFinite(entered) && entered > 0) return entered;
     const planned = Number(currentEntryDecision.stop);
     return Number.isFinite(planned) && planned > 0 ? planned : undefined;
   })();
+  const expectedOrderEntry = orderType === "market" ? currentBar?.close ?? 0 : Number(orderTriggerPrice);
+  const inheritedStopFor = (side: "buy" | "sell", entry = expectedOrderEntry, type = orderType) => {
+    if (positionSizeMode !== "risk-percent" || effectiveOrderStop || (side === "sell" && !marketRules.allowShort)) return;
+    const reference = type === "market"
+      ? sourceQuotePrice(side === "buy" ? "sell" : "buy", entry, executionProfile.spreadBps, instrumentEconomics)
+      : entry;
+    return commonPositionStopLoss(openPositionsAtCursor, side, reference);
+  };
+  const inheritedBuyStop = inheritedStopFor("buy");
+  const inheritedSellStop = inheritedStopFor("sell");
+  const inheritedStopLabel = inheritedStopLossText(inheritedBuyStop, inheritedSellStop, trainingPriceLabel);
+  const automaticTakeProfit = (side: "buy" | "sell", entryPrice: number, type: OrderType) => {
+    const price = resolveOrderTakeProfit(appSettings.riskRewardDiscipline, {
+      side, entryPrice, stopLoss: effectiveOrderStop ?? inheritedStopFor(side, entryPrice, type), tick: marketRules.priceTick,
+    });
+    return price == null ? undefined : trainingPriceLabel(price);
+  };
   const effectiveOrderTarget = (() => {
     const entered = Number(orderTakeProfit);
     if (Number.isFinite(entered) && entered > 0) return entered;
     const planned = Number(currentEntryDecision.target);
     return Number.isFinite(planned) && planned > 0 ? planned : undefined;
   })();
-  const riskSizingFor = (side: "buy" | "sell", entryRawPrice: number, stopLoss: number, entryOrderType = orderType) => (
+  const calculateOpeningRiskSize = useCallback((side: "buy" | "sell", entryPrice: number, stopLoss: number,
+    type: OrderType, equity: number, percent: number, buyingPower: number, profile: Partial<ExecutionCostProfile>) => (
     calculateRiskSizedQuantity({
-      side,
-      equity: riskBalance,
-      riskPercent,
-      entryRawPrice,
-      entryPriceBasis: entryOrderType === "market" ? "source" : "quote",
-      stopLoss,
-      minimumQuantity: minimumBuyQuantity(marketRules),
-      quantityStep: buyQuantityStep(marketRules),
-      availableCash: tradingMode === "capital" && side === "buy" && !marginInstrument
-        ? availableBuyingPower
-        : undefined,
-      availableMargin: tradingMode === "capital" && marginInstrument ? availableBuyingPower : undefined,
-      profile: liveMode && currentLiveExecutionAccount
-        ? currentLiveExecutionAccount.executionProfile
-        : executionProfile,
-      instrumentEconomics,
+      side, equity, riskPercent: percent, entryRawPrice: entryPrice,
+      entryPriceBasis: type === "market" ? "source" : "quote", stopLoss,
+      minimumQuantity: minimumBuyQuantity(marketRules), quantityStep: buyQuantityStep(marketRules),
+      availableCash: tradingMode === "capital" && side === "buy" && !marginInstrument ? buyingPower : undefined,
+      availableMargin: tradingMode === "capital" && marginInstrument ? buyingPower : undefined,
+      profile, instrumentEconomics,
     })
-  );
+  ), [instrumentEconomics, marginInstrument, marketRules, tradingMode]);
+  const riskSizingFor = (side: "buy" | "sell", entryPrice: number, stopLoss: number, type = orderType) =>
+    calculateOpeningRiskSize(side, entryPrice, stopLoss, type, riskBalance, riskPercent, availableBuyingPower,
+      liveMode && currentLiveExecutionAccount ? currentLiveExecutionAccount.executionProfile : executionProfile);
   const riskSizingPreview = (() => {
-    if (positionSizeMode !== "risk-percent" || !currentBar || !effectiveOrderStop) return null;
-    const expectedEntry = orderType === "market"
-      ? currentBar.close
-      : Number(orderTriggerPrice) || currentBar.close;
-    const side = inferRiskSizingSide(expectedEntry, effectiveOrderStop);
-    return side ? riskSizingFor(side, expectedEntry, effectiveOrderStop) : null;
+    if (positionSizeMode !== "risk-percent" || !currentBar) return null;
+    const expectedEntry = expectedOrderEntry || currentBar.close;
+    const stop = effectiveOrderStop ?? inheritedBuyStop ?? inheritedSellStop;
+    const side = stop && inferRiskSizingSide(expectedEntry, stop);
+    return side && stop ? riskSizingFor(side, expectedEntry, stop) : null;
   })();
   const tradeMarkers = useMemo<TradeMarker[]>(() => positions
     .filter((position) => !currentBar || position.entryTimestamp <= currentBar.timestamp)
@@ -2433,10 +2552,42 @@ export function TrainingWorkbench() {
         realizedPnl: exitIsVisible ? position.realizedPnl : undefined,
       };
     }), [currentBar, executions, positions]);
+  const tradeDecisionLinks = useMemo(() => decisionTradeLinksByPosition([
+    ...positions, ...pendingOrders.filter(order => !positions.some(position => position.id === order.positionId))
+      .map(order => ({ id: order.positionId, decisionSubmissionId: order.decisionSubmissionId })),
+  ], events, decisionSubmissions), [positions, pendingOrders, events, decisionSubmissions]);
+  const selectedPlanIds = useMemo(() => selectedDecisionId ? [selectedDecisionId]
+    : selectedTradeId ? tradeDecisionLinks.get(selectedTradeId) ?? [] : [], [selectedDecisionId, selectedTradeId, tradeDecisionLinks]);
+  const visiblePlanRecords = decisionSubmissions.filter(record => selectedPlanIds.includes(record.id) && record.barTimestamp <= (currentBar?.timestamp ?? 0));
   const decisionChart = useMemo(() => decisionChartView(decisionSubmissions, renderedChartBars, {
-    selectedId: hideTaskPrice ? '' : editingDecisionId || selectedDecisionId,
-    currentTimestamp: currentBar?.timestamp ?? 0, visible: showChartMarkers, periodMs: timeframeLookbackMs(chartTimeframe) ?? undefined,
-  }), [decisionSubmissions, renderedChartBars, editingDecisionId, hideTaskPrice, selectedDecisionId, currentBar, showChartMarkers, chartTimeframe]);
+    selectedIds: hideTaskPrice ? [] : selectedPlanIds,
+    currentTimestamp: currentBar?.timestamp ?? 0, periodMs: timeframeLookbackMs(chartTimeframe) ?? undefined,
+  }), [decisionSubmissions, renderedChartBars, hideTaskPrice, selectedPlanIds, currentBar, chartTimeframe]);
+  const chartAccountCurrency = String(currentLiveExecutionAccount?.currency
+    ?? liveAccountCurrencyForMarket(tradingCommandMarketFor(instrument.market, instrument.id, instrument.market)));
+  const protectionValuation = useMemo<ProtectionValuation | undefined>(() => hideTaskInstrument || hideTaskPrice ? undefined : ({
+    digits: instrument.pricePrecision, mode: tradingMode, currency: chartAccountCurrency, instrumentEconomics,
+  }), [hideTaskInstrument, hideTaskPrice, instrument.pricePrecision, tradingMode, chartAccountCurrency, instrumentEconomics]);
+  const draftStopPreview = (() => {
+    if (!chartTrainingInteractive || trashPreview || loading || !currentBar || !effectiveOrderStop || !protectionValuation
+      || !marketRules.tradingEnabled || (!liveMode && trainingTask?.status === "completed")) return;
+    const entry = orderType === "market" ? currentBar.close : Number(orderTriggerPrice);
+    const side = inferRiskSizingSide(entry, effectiveOrderStop);
+    const amount = side && (side === "buy" || marketRules.allowShort)
+      ? positionSizeMode === "risk-percent"
+        ? riskSizingFor(side, entry, effectiveOrderStop)?.estimatedRisk
+        : estimateStopLossRisk({
+          side, entryRawPrice: entry, entryPriceBasis: orderType === "market" ? "source" : "quote",
+          stopLoss: effectiveOrderStop, instrumentEconomics,
+          profile: liveMode && currentLiveExecutionAccount ? currentLiveExecutionAccount.executionProfile : executionProfile,
+        }, invalidFixedOrderQty ? 0 : orderQty)
+      : undefined;
+    return draftStopLossLine({
+      price: effectiveOrderStop, timestamp: currentBar.timestamp, digits: instrument.pricePrecision,
+      movable: !protectionCommandRunning,
+      loss: side && amount != null ? { side, amount, currency: instrumentEconomics?.accountCurrency || chartAccountCurrency } : undefined,
+    });
+  })();
   const protectionLines = useMemo<ProtectionLine[]>(() => {
     if (!currentBar) return [];
     return [...deriveProtectionLines({
@@ -2445,15 +2596,12 @@ export function TrainingWorkbench() {
       openingGapMode,
       openingGapUnit: effectiveOpeningGapUnit,
       openingGapThreshold,
-      draftTriggerPrice: orderType === "market" ? undefined : Number(orderTriggerPrice),
-      draftTriggerOrderType: orderType === "market" ? undefined : orderType,
-      draftStopLoss: effectiveOrderStop,
-      draftTakeProfit: effectiveOrderTarget,
       positions,
       hoveredClosedPositionId,
       movable: liveMode || trainingTask?.status !== "completed",
+      valuation: protectionValuation,
     }), ...decisionChart.protectionLines];
-  }, [currentBar, decisionChart.protectionLines, effectiveOpeningGapUnit, effectiveOrderStop, effectiveOrderTarget, hoveredClosedPositionId, liveMode, openingGapMode, openingGapThreshold, orderTriggerPrice, orderType, positions, trainingTask?.status]);
+  }, [currentBar, decisionChart.protectionLines, effectiveOpeningGapUnit, hoveredClosedPositionId, liveMode, openingGapMode, openingGapThreshold, positions, protectionValuation, trainingTask?.status]);
   const chartTaskBars = useMemo(() => trainingTask && chartStepBucketKey
     ? chartBars.filter(bar => bar.timestamp > trainingTask.startTimestamp && bar.timestamp <= trainingTask.endTimestamp)
     : null, [chartBars, chartStepBucketKey, trainingTask]);
@@ -2468,7 +2616,10 @@ export function TrainingWorkbench() {
     : bars.length > 1 ? (cursor / (bars.length - 1)) * 100 : 0;
   const trainingComplete = trainingTask?.status === "completed";
   const playbackDisabled = loading || chartViewLoading || trainingComplete;
-  const rewindLocked = Boolean(trainingTask?.randomRun);
+  const rewindLockReason = trainingTask?.randomRun ? "随机训练" : appSettings.strictModeEnabled && !trashPreview ? "严格模式下" : "";
+  const rewindLocked = Boolean(rewindLockReason);
+  const chartEvidenceFocus = replayEvidenceFocus?.sessionId === sessionId && replayEvidenceFocus.cursor === cursor
+    ? replayEvidenceFocus : null;
   const reviewLocked = Boolean(
     hideTaskInstrument || hideTaskDate || hideTaskPrice,
   );
@@ -2480,10 +2631,23 @@ export function TrainingWorkbench() {
   const linkedDecisionPositions = useMemo(() => (
     activeDecisionSubmission
       ? positions
-        .filter((position) => position.decisionSubmissionId === activeDecisionSubmission.id)
+        .filter((position) => tradeDecisionLinks.get(position.id)?.includes(activeDecisionSubmission.id))
         .sort((left, right) => left.entryTimestamp - right.entryTimestamp)
       : []
-  ), [activeDecisionSubmission, positions]);
+  ), [activeDecisionSubmission, positions, tradeDecisionLinks]);
+  const canLinkDecisionTrade = view === "replay" && !liveMode && !trashPreview && !loading && !!activeDecisionSubmission;
+  const tradeLinkScope = canLinkDecisionTrade && !chartViewLoading && !chartLoadError
+    ? `${sessionId}:${chartTimeframe}:${activeDecisionSubmission?.id}` : "";
+  const pickingDecisionTrade = !!tradeLinkTarget && tradeLinkTarget === tradeLinkScope;
+  if (tradeLinkTarget && !pickingDecisionTrade) setTradeLinkTarget("");
+  useEffect(() => {
+    if (!pickingDecisionTrade) return;
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setTradeLinkTarget("");
+    };
+    window.addEventListener("keydown", cancel);
+    return () => window.removeEventListener("keydown", cancel);
+  }, [pickingDecisionTrade]);
   const backfillCandidates = useMemo(() => (
     decisionTarget && !editingDecisionId && currentBar
       ? backfillCandidatePositions(
@@ -2494,17 +2658,56 @@ export function TrainingWorkbench() {
       )
       : []
   ), [currentBar, decisionSubmissions, decisionTarget, editingDecisionId, positions]);
-
   const dataSignature = useMemo(() => bars.length
     ? `${bars.length}:${bars[0].timestamp}:${bars[bars.length - 1].timestamp}`
     : "", [bars]);
-  const currentReviewMetrics = useMemo(() => calculateDeterministicReviewMetrics({
-    bars: bars.slice(0, cursor + 1),
+  const showCurrentReview = view === "review" && !reviewedSession;
+  const currentReviewInput = useMemo(() => ({
+    bars,
+    cursor,
     positions,
     initialCapital,
-    spreadBps: executionProfile.spreadBps,
-    corporateActionEvents: events,
-  }), [bars, cursor, events, executionProfile.spreadBps, initialCapital, positions]);
+    executionProfile,
+    events,
+  }), [bars, cursor, events, executionProfile, initialCapital, positions]);
+  const [currentReviewResult, setCurrentReviewResult] = useState<{
+    input: typeof currentReviewInput;
+    metrics: DeterministicReviewMetrics;
+  } | null>(null);
+  const currentReviewMetrics = currentReviewResult?.input === currentReviewInput
+    ? currentReviewResult.metrics : undefined;
+  useEffect(() => {
+    if (!showCurrentReview || currentReviewMetrics) return;
+    const { bars, ...state } = currentReviewInput;
+    let worker: Worker | undefined;
+    let fallbackTimer: number | undefined;
+    const finish = (metrics: DeterministicReviewMetrics) => {
+      setCurrentReviewResult({ input: currentReviewInput, metrics });
+    };
+    const fallback = () => {
+      worker?.terminate();
+      fallbackTimer ??= window.setTimeout(() => finish(calculateTrainingReviewMetrics(state, bars)), 0);
+    };
+    try {
+      worker = new Worker(new URL("../features/review/reviewMetrics.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<DeterministicReviewMetrics>) => finish(event.data);
+      worker.onerror = (event) => {
+        event.preventDefault();
+        fallback();
+      };
+      worker.onmessageerror = fallback;
+      worker.postMessage({
+        state: { ...state, events: state.events.filter(event => event.type === CORPORATE_ACTION_APPLIED_EVENT_TYPE) },
+        bars: bars.slice(0, state.cursor + 1),
+      });
+    } catch {
+      fallback();
+    }
+    return () => {
+      worker?.terminate();
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [currentReviewInput, currentReviewMetrics, showCurrentReview]);
   /* The persisted snapshot intentionally retains the exact state objects frozen by this render. */
   /* eslint-disable react-hooks/preserve-manual-memoization */
   const trainingState = useMemo<TrainingState>(() => ({
@@ -2538,7 +2741,6 @@ export function TrainingWorkbench() {
     cashBalance,
     executionProfile,
     executionEngineVersion: EXECUTION_ENGINE_VERSION,
-    reviewMetrics: currentReviewMetrics,
     pnlSnapshot: {
       realized: realizedPnl,
       floating: openPnl,
@@ -2549,11 +2751,15 @@ export function TrainingWorkbench() {
       equity,
       cashBalance,
     },
-  }), [cashBalance, closedPositions.length, currentReviewMetrics, cursor, currentBar?.timestamp, dataSignature, dataSnapshotId, currentEntryDecision, decisionSubmissions, drawings, equity, events, executionProfile, executions, initialCapital, marketRules, openPnl, openPositions.length, orderQty, orderStopLoss, orderTakeProfit, orderTriggerPrice, orderType, orderRejections, pendingOrders, positionSizeMode, positions, randomSeed, realizedPnl, riskPercent, snapshotDataIndexOffset, snapshotHash, totalPnl, totalReturnPct, tradingMode, trainingTask]);
+  }), [cashBalance, closedPositions.length, cursor, currentBar?.timestamp, dataSignature, dataSnapshotId, currentEntryDecision, decisionSubmissions, drawings, equity, events, executionProfile, executions, initialCapital, marketRules, openPnl, openPositions.length, orderQty, orderStopLoss, orderTakeProfit, orderTriggerPrice, orderType, orderRejections, pendingOrders, positionSizeMode, positions, randomSeed, realizedPnl, riskPercent, snapshotDataIndexOffset, snapshotHash, totalPnl, totalReturnPct, tradingMode, trainingTask]);
   /* eslint-enable react-hooks/preserve-manual-memoization */
 
   // Cursor movement, playback, speed and derived review metrics are intentionally
   // excluded. They are navigation state, not a user's training edit.
+  // Secondary links can change in the audit history without changing the primary
+  // decision stored on a position or its executions.
+  const lastTradeLinkChangeId = useMemo(() => events.findLast(event =>
+    event.type === "decision_trade_linked" || event.type === "decision_trade_unlinked")?.id, [events]);
   const trainingMutationSignature = useMemo(() => JSON.stringify({
     positions,
     pendingOrders,
@@ -2561,7 +2767,8 @@ export function TrainingWorkbench() {
     orderRejections,
     decision: currentEntryDecision,
     decisionSubmissions,
-    orderQty,
+    lastTradeLinkChangeId,
+    orderQty: fixedOrderQuantity.quantity,
     orderType,
     orderTriggerPrice,
     orderStopLoss,
@@ -2576,7 +2783,7 @@ export function TrainingWorkbench() {
     cashBalance,
     dividendIncome,
     executionProfile,
-  }), [cashBalance, currentEntryDecision, decisionSubmissions, dividendIncome, drawings, executionProfile, executions, initialCapital, marketRules, orderQty, orderStopLoss, orderTakeProfit, orderTriggerPrice, orderType, orderRejections, pendingOrders, positionSizeMode, positions, riskPercent, tradingMode, trainingTask]);
+  }), [cashBalance, currentEntryDecision, decisionSubmissions, dividendIncome, drawings, executionProfile, executions, fixedOrderQuantity.quantity, initialCapital, lastTradeLinkChangeId, marketRules, orderStopLoss, orderTakeProfit, orderTriggerPrice, orderType, orderRejections, pendingOrders, positionSizeMode, positions, riskPercent, tradingMode, trainingTask]);
 
   useEffect(() => {
     if (!liveStateHydratedRef.current || liveAccountCommandRunningRef.current) return;
@@ -2720,39 +2927,17 @@ export function TrainingWorkbench() {
     });
   }, [cashBalance, currentBar, currentEntryDecision, decisionSubmissions, executions, initialCapital, instrument.id, liveContext, liveMode, loading, orderRejections, pendingOrders, positions, tradingMode, trainingReady]);
 
-  useEffect(() => {
-    const move = (event: PointerEvent) => {
-      const drag = liveBarDragRef.current;
-      if (drag && event.pointerId === drag.pointerId) {
-        setLiveBarOffset({
-          x: drag.offsetX + event.clientX - drag.startX,
-          y: drag.offsetY + event.clientY - drag.startY,
-        });
-        return;
-      }
-      const trainingDrag = trainingBarDragRef.current;
-      if (trainingDrag && event.pointerId === trainingDrag.pointerId) {
-        setTrainingNavigatorOffset({
-          x: trainingDrag.offsetX + event.clientX - trainingDrag.startX,
-          y: trainingDrag.offsetY + event.clientY - trainingDrag.startY,
-        });
-      }
-    };
-    const end = (event: PointerEvent) => {
-      if (liveBarDragRef.current?.pointerId === event.pointerId) liveBarDragRef.current = null;
-      if (trainingBarDragRef.current?.pointerId === event.pointerId) trainingBarDragRef.current = null;
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", end);
-    window.addEventListener("pointercancel", end);
-    return () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", end);
-      window.removeEventListener("pointercancel", end);
-    };
-  }, []);
   const reviewState = reviewedSession?.state ?? trainingState;
-  const reviewMetrics = reviewState.reviewMetrics;
+  const reviewTradeDecisionLinks = useMemo(() => decisionTradeLinksByPosition(reviewState.positions, reviewState.events, reviewState.decisionSubmissions),
+    [reviewState.positions, reviewState.events, reviewState.decisionSubmissions]);
+  const reviewTradeCountByPlan = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const planIds of reviewTradeDecisionLinks.values()) {
+      for (const id of planIds) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  }, [reviewTradeDecisionLinks]);
+  const reviewMetrics = reviewedSession ? reviewedSession.state.reviewMetrics : currentReviewMetrics;
   const reviewClosedPositions = reviewState.positions.filter((position) => position.status === "closed");
   const reviewRealizedPnl = reviewClosedPositions.reduce((sum, position) => sum + (position.realizedPnl ?? 0), 0);
   const reviewDividendIncome = cashDividendIncomeFromEvents(reviewState.events);
@@ -2865,6 +3050,13 @@ export function TrainingWorkbench() {
     if (!value || typeof value !== "object") return null;
     const state = value as Partial<TrainingState>;
     if (!Number.isFinite(state.cursor) || !Array.isArray(state.positions) || !Array.isArray(state.pendingOrders)) return null;
+    const events = Array.isArray(state.events) ? state.events : [];
+    // Older builds could replace the saved field during a preference refresh.
+    const manualQuantity = events.findLast((event) => {
+      const quantity = event?.payload?.quantity;
+      return event?.type === "order_quantity_changed" && typeof quantity === "number" && Number.isFinite(quantity) && quantity > 0;
+    })?.payload.quantity;
+    const savedQuantity = typeof manualQuantity === "number" ? manualQuantity : state.orderQty;
     return {
       version: 10,
       cursor: Number(state.cursor),
@@ -2882,7 +3074,7 @@ export function TrainingWorkbench() {
       orderRejections: Array.isArray(state.orderRejections) ? state.orderRejections : [],
       decision: state.decision && typeof state.decision === "object" ? { ...defaultDecision, ...state.decision } : defaultDecision,
       decisionSubmissions: Array.isArray(state.decisionSubmissions) ? state.decisionSubmissions : [],
-      orderQty: typeof state.orderQty === "number" && state.orderQty > 0 ? state.orderQty : 100,
+      orderQty: typeof savedQuantity === "number" && Number.isFinite(savedQuantity) && savedQuantity > 0 ? savedQuantity : undefined,
       orderType: state.orderType === "market" || state.orderType === "limit" || state.orderType === "stop"
         ? state.orderType
         : undefined,
@@ -2894,7 +3086,7 @@ export function TrainingWorkbench() {
         ? Math.min(100, state.riskPercent)
         : defaultAppSettings.riskPercent,
       drawings: Array.isArray(state.drawings) ? state.drawings : [],
-      events: Array.isArray(state.events) ? state.events : [],
+      events,
       marketRules: state.marketRules && typeof state.marketRules === "object" ? state.marketRules : undefined,
       trainingTask: state.trainingTask && typeof state.trainingTask === "object" ? state.trainingTask : undefined,
       tradingMode: state.tradingMode === "capital" ? "capital" : "return",
@@ -2955,6 +3147,7 @@ export function TrainingWorkbench() {
       ...(options?.allowPatternPresetRestore ? { patternPresetAction: PATTERN_PRESET_RESTORE_ACTION } : {}),
       movingAverageSettings,
       macdSettings,
+      atrSettings,
       reasonTags: pendingReasonTagsRef.current ?? reasonTags,
       deletedReasonTags: deletedReasonTagsRef.current,
       ...(pendingReasonTagChangesRef.current ? { reasonTagChanges: pendingReasonTagChangesRef.current } : {}),
@@ -3006,6 +3199,7 @@ export function TrainingWorkbench() {
     liveScanSort,
     movingAverageSettings,
     macdSettings,
+    atrSettings,
     patternPresets,
     reasonTags,
     settingsGateway,
@@ -3035,7 +3229,6 @@ export function TrainingWorkbench() {
       if (!nextSettings.mt4Enabled) setView(current => current === "mt4" ? "replay" : current);
       setSettingsDraft(nextSettings);
       setSpeed(nextSettings.defaultSpeed);
-      setOrderQty(configuredDefaultOrderQuantity(nextSettings, instrument.market, instrument.id, marketRules));
       setOrderType(nextSettings.orderType);
       setOpeningGapMode(nextSettings.openingGapMode);
       setOpeningGapUnit(nextSettings.openingGapUnit);
@@ -3075,6 +3268,11 @@ export function TrainingWorkbench() {
       setMacdSettings(nextMacd);
       settingsGateway.saveMacdSettings(nextMacd);
     }
+    if (stored.atrSettings && typeof stored.atrSettings === "object") {
+      const nextAtr = normalizeAtrSettings(stored.atrSettings);
+      setAtrSettings(nextAtr);
+      settingsGateway.saveAtrSettings(nextAtr);
+    }
     setQuickRandomMode(localRandomPreferences.quickRandomMode);
     // A confirm dialog can trigger a focus refresh before the debounced save.
     // Keep local edits until the matching write has been acknowledged.
@@ -3099,7 +3297,7 @@ export function TrainingWorkbench() {
       if (["normal", "weak_magnet", "strong_magnet"].includes(drawingPreferences.magnetMode)) {
         setDrawingMagnetMode(drawingPreferences.magnetMode);
       }
-      if (typeof drawingPreferences.color === "string" && /^#[0-9a-f]{6}$/i.test(drawingPreferences.color)) {
+      if (typeof drawingPreferences.color === "string" && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(drawingPreferences.color)) {
         setDrawingColor(drawingPreferences.color);
       }
       if (Number.isFinite(drawingPreferences.lineWidth)) {
@@ -3156,7 +3354,7 @@ export function TrainingWorkbench() {
           : {}),
       });
     }
-  }, [instrument.id, instrument.market, marketRules, patternPresets, settingsGateway]);
+  }, [patternPresets, settingsGateway]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -3171,9 +3369,6 @@ export function TrainingWorkbench() {
       setOpeningGapUnit(nextSettings.openingGapUnit);
       setOpeningGapThreshold(nextSettings.openingGapThreshold);
       setOpeningGapThresholdInput(nextSettings.openingGapThreshold.toFixed(OPENING_GAP_THRESHOLD_DECIMALS));
-      // The initial render is the CN seed screen; the market load below
-      // replaces this with the selected instrument's configured quantity.
-      setOrderQty(nextSettings.defaultOrderQtyByMarket.CN);
       setSettingsReady(true);
     }, 0);
     return () => window.clearTimeout(timer);
@@ -3211,6 +3406,7 @@ export function TrainingWorkbench() {
     const timer = window.setTimeout(() => {
       setMovingAverageSettings(settingsGateway.loadMovingAverageSettings());
       setMacdSettings(settingsGateway.loadMacdSettings());
+      setAtrSettings(settingsGateway.loadAtrSettings());
       setMovingAverageSettingsReady(true);
     }, 0);
     return () => window.clearTimeout(timer);
@@ -3225,6 +3421,11 @@ export function TrainingWorkbench() {
     if (!movingAverageSettingsReady) return;
     settingsGateway.saveMacdSettings(macdSettings);
   }, [macdSettings, movingAverageSettingsReady, settingsGateway]);
+
+  useEffect(() => {
+    if (!movingAverageSettingsReady) return;
+    settingsGateway.saveAtrSettings(atrSettings);
+  }, [atrSettings, movingAverageSettingsReady, settingsGateway]);
 
   useEffect(() => {
     if (!patternPresetsReady) return;
@@ -3738,8 +3939,24 @@ export function TrainingWorkbench() {
           }, controller.signal);
       }
       if (marketLoadRef.current.id !== requestId) return;
-      const initialChartTimeframe = liveRequest ? requestTimeframe : newTaskRequest?.selectionTimeframe ?? requestTimeframe;
-      const initialChartBars = data.candles;
+      let initialChartTimeframe = liveRequest ? requestTimeframe : newTaskRequest?.selectionTimeframe ?? requestTimeframe;
+      let initialChartBars = data.candles;
+      if (restoreRequest && !restoreRequest.preview && restoreRequest.evidenceTimestamp == null && requestedSnapshotId) {
+        const savedPeriod = readReplayChartPeriod(restoreRequest.id, data.instrument.id);
+        if (savedPeriod && savedPeriod !== requestTimeframe && TIMEFRAME_IDS.includes(savedPeriod as typeof TIMEFRAME_IDS[number])) {
+          const restoredView = await marketDataGateway.createSnapshot<{ candles: KLineData[] }>({
+            instrumentId: data.instrument.id,
+            timeframe: savedPeriod,
+            adjustmentType: defaultAdjustmentTypeForInstrument(data.instrument.id, data.instrument.market),
+            timeframeView: { sourceSnapshotId: requestedSnapshotId, sourceTimeframe: requestTimeframe },
+          }, controller.signal).catch(() => null);
+          if (marketLoadRef.current.id !== requestId) return;
+          if (restoredView?.candles.length) {
+            initialChartTimeframe = savedPeriod;
+            initialChartBars = restoredView.candles;
+          }
+        }
+      }
       let preparedTask: TrainingTask | undefined;
       if (newTaskRequest?.draft.randomRun && initialChartTimeframe !== requestTimeframe && !restoreRequest && !liveRequest) {
         if (!data.snapshot) throw new Error('训练快照未能读取，请重新载入。');
@@ -3775,6 +3992,7 @@ export function TrainingWorkbench() {
       setBars(data.candles);
       setChartTimeframe(initialChartTimeframe);
       setChartBars(initialChartBars);
+      if (liveRequest) setObservationFetchedAt(Date.now());
       setChartViewError("");
       setSnapshotDataIndexOffset(loadedDataIndexOffset);
       setDataSnapshotId(data.snapshot?.id ?? '');
@@ -3821,12 +4039,7 @@ export function TrainingWorkbench() {
         setSelectedDecisionId("");
         setDecisionTarget(null);
         setEditingDecisionId("");
-        setOrderQty(configuredDefaultOrderQuantity(
-          appSettingsRef.current,
-          data.instrument.market,
-          data.instrument.id,
-          loadedMarketRules,
-        ));
+        setFixedOrderQuantity({});
         setOrderType(appSettingsRef.current.orderType);
         setOrderTriggerPrice("");
         setOrderStopLoss("");
@@ -3904,7 +4117,7 @@ export function TrainingWorkbench() {
         setSelectedDecisionId("");
         setDecisionTarget(null);
         setEditingDecisionId("");
-        setOrderQty(restoreRequest.state.orderQty);
+        setFixedOrderQuantity({ quantity: restoreRequest.state.orderQty });
         setOrderType(restoreRequest.state.orderType ?? appSettingsRef.current.orderType);
         setOpeningGapMode(appSettingsRef.current.openingGapMode);
         setOpeningGapUnit(appSettingsRef.current.openingGapUnit);
@@ -4025,12 +4238,7 @@ export function TrainingWorkbench() {
         setSelectedDecisionId("");
         setDecisionTarget(null);
         setEditingDecisionId("");
-        setOrderQty(configuredDefaultOrderQuantity(
-          appSettingsRef.current,
-          data.instrument.market,
-          data.instrument.id,
-          loadedMarketRules,
-        ));
+        setFixedOrderQuantity({});
         setPositionSizeMode(appSettingsRef.current.positionSizeMode);
         setRiskPercent(appSettingsRef.current.riskPercent);
         const nextTradingDefaults = trainingAccountRuntimeDefaults(
@@ -4117,6 +4325,7 @@ export function TrainingWorkbench() {
         if (controller.signal.aborted || timeframeViewLoadRef.current.id !== requestId) return;
         if (!page.candles.length) throw new Error('这个周期没有 K 线，请选择其他周期或准备行情数据。');
         setChartBars(page.candles);
+        setObservationFetchedAt(Date.now());
         setChartTimeframe(nextTimeframe);
       } catch (error) {
         if (!controller.signal.aborted) setChartViewError(error instanceof Error ? error.message : '行情未能读取，请重新选择周期重试。');
@@ -4131,6 +4340,7 @@ export function TrainingWorkbench() {
         controller: null,
       };
       setChartTimeframe(timeframe);
+      if (sessionId && !trashPreview) saveReplayChartPeriod(sessionId, instrument.id, timeframe);
       setChartBars(bars);
       setChartViewError("");
       setChartViewLoading(false);
@@ -4144,7 +4354,7 @@ export function TrainingWorkbench() {
     setProtectionPriceSelection(null);
     setDrawingRequest(null);
     setDrawingGroupOpen("");
-    setDrawingTextOpen(false);
+    setDrawingTextTool(null);
     setDrawingObjectsOpen(false);
     setSelectedDrawingId("");
     const requestId = timeframeViewLoadRef.current.id + 1;
@@ -4168,6 +4378,7 @@ export function TrainingWorkbench() {
       if (timeframeViewLoadRef.current.id !== requestId) return;
       setChartBars(data.candles);
       setChartTimeframe(nextTimeframe);
+      if (sessionId && !trashPreview) saveReplayChartPeriod(sessionId, instrument.id, nextTimeframe);
       setChartViewError("");
     } catch (error) {
       if (controller.signal.aborted || timeframeViewLoadRef.current.id !== requestId) return;
@@ -4183,11 +4394,29 @@ export function TrainingWorkbench() {
     chartTimeframe,
     liveMode,
     dataSnapshotId,
+    instrument.id,
     instrument.market,
     instrumentId,
     marketDataGateway,
+    sessionId,
     timeframe,
+    trashPreview,
   ]);
+
+  // Cursor-only replay and untouched random rounds do not trigger history saves.
+  useEffect(() => {
+    if (!trainingReady || loading || liveMode || trashPreview || !sessionId || !randomSeed || instrument.id !== instrumentId) return;
+    const capture = () => {
+      try {
+        settingsGateway.saveLastDraft({ id: sessionId, instrumentId, timeframe, state: trainingState, baseVersion: reviewGateway.savedVersion(sessionId), updatedAt: new Date().toISOString() });
+      } catch {
+        // Large sessions use the existing chunked save. Keep the selected id if storage is tight.
+        try { settingsGateway.saveLastDraft({ id: sessionId }); } catch { /* Browser storage disabled. */ }
+      }
+    };
+    window.addEventListener("pagehide", capture);
+    return () => window.removeEventListener("pagehide", capture);
+  }, [trainingReady, loading, liveMode, trashPreview, sessionId, randomSeed, instrument.id, instrumentId, timeframe, trainingState, settingsGateway, reviewGateway]);
 
   const persistTrainingState = useCallback(async (
     state: TrainingState,
@@ -4199,14 +4428,7 @@ export function TrainingWorkbench() {
       trainingSaveRetryTimerRef.current = null;
     }
     const savedAt = new Date().toISOString();
-    const stateJson = JSON.stringify(state);
-    const cachedSessionFields = {
-      instrumentId,
-      timeframe,
-      dataSnapshotId: dataSnapshotId || undefined,
-      stateJson,
-      updatedAt: savedAt,
-    };
+    const preparation = prepareSessionState(state, bars);
     const checkpoint = saveTrainingCheckpoint({
       id: sessionId,
       instrumentId,
@@ -4214,7 +4436,7 @@ export function TrainingWorkbench() {
       state,
       updatedAt: savedAt,
       dataSnapshotId,
-    });
+    }, preparation);
     // The local list only patches transport fields above; its derived PnL and
     // habit-trade summary must be rebuilt before the next history view.
     sessionSummaryLoadRef.current.controller?.abort();
@@ -4226,27 +4448,33 @@ export function TrainingWorkbench() {
     // The floating training navigator keeps its own session list. Keep that
     // list in sync immediately, otherwise switching away and back can restore
     // the stale state captured when the navigator was opened.
-    setTrainingNavigatorSessions((items) => {
-      let changed = false;
-      const next = items.map((item) => {
-        if (item.id !== sessionId) return item;
-        changed = true;
-        return { ...item, ...cachedSessionFields };
+    void preparation.then(({ stateJson }) => {
+      if (requestId !== trainingSaveRequestRef.current) return;
+      const cachedSessionFields = {
+        instrumentId, timeframe, dataSnapshotId: dataSnapshotId || undefined, stateJson, updatedAt: savedAt,
+      };
+      setTrainingNavigatorSessions((items) => {
+        let changed = false;
+        const next = items.map((item) => {
+          if (item.id !== sessionId) return item;
+          changed = true;
+          return { ...item, ...cachedSessionFields };
+        });
+        return changed ? next : items;
       });
-      return changed ? next : items;
-    });
-    setSessionSummaries((items) => {
-      let changed = false;
-      const next = items.map((summary) => {
-        if (summary.session.id !== sessionId) return summary;
-        changed = true;
-        return { ...summary, session: { ...summary.session, ...cachedSessionFields } };
+      setSessionSummaries((items) => {
+        let changed = false;
+        const next = items.map((summary) => {
+          if (summary.session.id !== sessionId) return summary;
+          changed = true;
+          return { ...summary, session: { ...summary.session, ...cachedSessionFields } };
+        });
+        return changed ? next : items;
       });
-      return changed ? next : items;
-    });
+    }).catch(() => {});
     const [localResult, savedResult] = await Promise.allSettled([
       checkpoint,
-      reviewGateway.saveSession({ id: sessionId, instrumentId, timeframe, dataSnapshotId, state }),
+      reviewGateway.saveSession({ id: sessionId, instrumentId, timeframe, dataSnapshotId, state }, undefined, preparation),
     ]);
     if (localResult.status === "fulfilled") {
       // Remove the size-limited browser copy only after its replacement commits.
@@ -4256,6 +4484,10 @@ export function TrainingWorkbench() {
       }
     }
     if (requestId !== trainingSaveRequestRef.current) return false;
+    if (localResult.status === "fulfilled" || savedResult.status === "fulfilled") {
+      sessionSummariesReadyRef.current = false;
+    }
+    if (!sessionCleanupRunningRef.current) setReviewHistoryRevision((revision) => revision + 1);
     if (savedResult.status === "fulfilled") {
       setSaveState(successMessage);
       return true;
@@ -4269,7 +4501,7 @@ export function TrainingWorkbench() {
       if (requestId === trainingSaveRequestRef.current) setTrainingSaveRetryNonce(value => value + 1);
     }, 5_000);
     return false;
-  }, [dataSnapshotId, instrumentId, reviewGateway, sessionId, settingsGateway, timeframe]);
+  }, [bars, dataSnapshotId, instrumentId, reviewGateway, sessionId, settingsGateway, timeframe]);
 
   useEffect(() => {
     if (trashPreview || !sessionId || !randomSeed || !trainingReady || !trainingComplete || !saveCompletedTrainingRef.current) return;
@@ -4282,6 +4514,7 @@ export function TrainingWorkbench() {
 
   useEffect(() => {
     if (trashPreview || liveMode || !sessionId || !randomSeed || !trainingReady) {
+      pendingTradeLinkSaveRef.current = "";
       trainingAutosavePendingSinceRef.current = null;
       if (trainingSaveRetryTimerRef.current !== null) {
         window.clearTimeout(trainingSaveRetryTimerRef.current);
@@ -4304,10 +4537,12 @@ export function TrainingWorkbench() {
     const signatureToSave = trainingMutationSignature;
     const stateToSave = trainingState;
     trainingAutosavePendingSinceRef.current ??= Date.now();
-    const delay = Math.min(650, Math.max(0, 3_000 - (Date.now() - trainingAutosavePendingSinceRef.current)));
+    const saveTradeLink = !!lastTradeLinkChangeId && pendingTradeLinkSaveRef.current === lastTradeLinkChangeId;
+    const delay = saveTradeLink ? 0 : Math.min(650, Math.max(0, 3_000 - (Date.now() - trainingAutosavePendingSinceRef.current)));
     const timer = window.setTimeout(() => {
       trainingAutosaveTimerRef.current = null;
       trainingAutosavePendingSinceRef.current = null;
+      if (saveTradeLink) pendingTradeLinkSaveRef.current = "";
       setSaveState("自动保存中…");
       void persistTrainingState(stateToSave, "已自动保存").then((saved) => {
         if (saved) {
@@ -4323,7 +4558,7 @@ export function TrainingWorkbench() {
       window.clearTimeout(timer);
       if (trainingAutosaveTimerRef.current === timer) trainingAutosaveTimerRef.current = null;
     };
-  }, [liveMode, persistTrainingState, randomSeed, sessionId, trainingMutationSignature, trainingReady, trainingSaveRetryNonce, trainingState, trashPreview]);
+  }, [lastTradeLinkChangeId, liveMode, persistTrainingState, randomSeed, sessionId, trainingMutationSignature, trainingReady, trainingSaveRetryNonce, trainingState, trashPreview]);
 
   useEffect(() => () => {
     trainingSaveRequestRef.current += 1;
@@ -4431,35 +4666,13 @@ export function TrainingWorkbench() {
         discipline: position.discipline ?? exitOrder?.discipline,
       };
     });
-    const stopDraftAfterOpenFills = resetConsumedStopDraftAfterOpenFills({
-      orders,
-      fills: result.fills,
-      orderStopLoss,
-      decisionStop: decision.stop,
-    });
-    const stopDraftAfterExecution = resetConsumedStopDraftAfterFlatten({
-      previousPositions: basePositions,
-      nextPositions,
-      orderStopLoss: stopDraftAfterOpenFills.orderStopLoss,
-      decisionStop: stopDraftAfterOpenFills.decisionStop,
-    });
-    if (stopDraftAfterExecution.orderStopLoss !== orderStopLoss) {
-      setOrderStopLoss((current) => current === orderStopLoss
-        ? stopDraftAfterExecution.orderStopLoss
-        : current);
-    }
-    if (stopDraftAfterExecution.decisionStop !== decision.stop) {
-      setDecision((current) => current.stop === decision.stop
-        ? { ...current, stop: stopDraftAfterExecution.decisionStop }
-        : current);
-    }
     const nextPositionById = new Map(nextPositions.map((position) => [position.id, position]));
     const fills: Execution[] = result.fills.map((fill) => {
       const order = orderById.get(fill.orderId);
       const relatedPosition = nextPositionById.get(fill.positionId) ?? basePositionById.get(fill.positionId);
       return {
         ...fill,
-        decisionSubmissionId: order?.decisionSubmissionId ?? relatedPosition?.decisionSubmissionId,
+        decisionSubmissionId: relatedPosition?.decisionSubmissionId ?? order?.decisionSubmissionId,
         ruleId: order?.ruleId ?? marketRules.id,
         ruleVersion: order?.ruleVersion ?? marketRules.version,
         discipline: order?.discipline ?? relatedPosition?.discipline,
@@ -4509,7 +4722,7 @@ export function TrainingWorkbench() {
       }, bar.timestamp);
     }
     return { ...result, positions: nextPositions, fills, rejections };
-  }, [appendEvent, bars, cashBalance, decision.stop, effectiveOpeningGapUnit, executionProfile, instrument.pricePrecision, instrument.timezone, liveMode, marketRules, openingGapMode, openingGapThreshold, orderStopLoss, positions, timeframe, tradingMode]);
+  }, [appendEvent, bars, cashBalance, effectiveOpeningGapUnit, executionProfile, instrument.pricePrecision, instrument.timezone, liveMode, marketRules, openingGapMode, openingGapThreshold, positions, timeframe, tradingMode]);
 
   const settleTrainingAtBar = useCallback((
     basePositions: PositionLot[],
@@ -4566,7 +4779,263 @@ export function TrainingWorkbench() {
     }, bar.timestamp);
   }, [appendEvent, executionProfile, marketRules.id, marketRules.instrumentEconomics, marketRules.version, tradingMode]);
 
-  const revealMany = useCallback((count: number) => {
+  const patternFilter = trainingTask?.patternFilter;
+  const matchedPatternNames = useMemo(() => (
+    patternFilter?.matchedPresetIds?.map((id) => {
+      const index = patternFilter.presetIds.indexOf(id);
+      return patternFilter.presetNames[index] ?? id;
+    }) ?? []
+  ), [patternFilter]);
+
+  const evaluateEntryDiscipline = useCallback((side: "buy" | "sell", expectedEntry: number, stopLoss: number | undefined, takeProfit: number | undefined, entryDraft: Decision, barIndex: number) => {
+    const settings = appSettingsRef.current;
+    if (!settings.strictModeEnabled && !settings.riskRewardDiscipline.enabled) return { allowed: true, checks: [] };
+    const plannedRisk = stopLoss == null ? 0 : Math.abs(expectedEntry - stopLoss);
+    const plannedReward = takeProfit == null ? 0 : Math.abs(takeProfit - expectedEntry);
+    const rule = settings.personalSopCheckEnabled ? settings.activePersonalSopRule : null;
+    const instrumentAtEntry = {
+      market: instrument.market,
+      entryPrice: expectedEntry,
+      marketCap: instrument.marketCap != null && Number.isFinite(instrument.marketCap) && instrument.marketCap > 0
+        ? instrument.marketCap : undefined,
+    };
+    const sopInstrument = rule?.conditions.volumeRange || rule?.conditions.turnoverRange
+      ? deriveSopInstrumentContext(bars, barIndex, instrument.timezone, timeframe, instrumentAtEntry)
+      : instrumentAtEntry;
+    const plannedDecision = decisionForEntry(entryDraft, decisionSubmissions, bars[barIndex].timestamp);
+    const entryDecision = settings.riskRewardDiscipline.enabled && takeProfit != null
+      ? { ...plannedDecision, target: String(takeProfit) } : plannedDecision;
+    return evaluateDisciplineGate({
+      strictModeEnabled: settings.strictModeEnabled,
+      requirePretradePlan: settings.requirePretradePlan,
+      requiredPretradeFields: settings.requiredPretradeFields,
+      sopCheckEnabled: settings.sopCheckEnabled,
+      personalSopCheckEnabled: settings.personalSopCheckEnabled,
+      activePersonalSopRule: rule,
+      riskRewardDiscipline: settings.riskRewardDiscipline,
+      orderPrices: { side, entryPrice: expectedEntry, stopLoss, takeProfit, tick: marketRules.priceTick },
+      hideTargetPrice: hideTaskPrice,
+      scope: {
+        market: performanceMarketCode(instrument.market, instrument.id),
+        timeframe,
+        instrumentId: instrument.id,
+      },
+      decision: {
+        ...entryDecision,
+        score: decisionScore(entryDecision),
+      },
+      patterns: matchedPatternNames.length ? matchedPatternNames : patternFilter?.presetNames ?? [],
+      instrument: sopInstrument,
+      riskReward: plannedRisk > 0 && plannedReward > 0 ? plannedReward / plannedRisk : undefined,
+    });
+  }, [bars, decisionSubmissions, hideTaskPrice, instrument.id, instrument.market, instrument.marketCap, instrument.timezone, marketRules.priceTick, timeframe, matchedPatternNames, patternFilter]);
+
+  const reserveEditedOrder = useCallback((order: PendingOrder, buyingPower: number, balance: number) =>
+    resizeRiskSizedPendingOrder(order, {
+      minimumQuantity: minimumBuyQuantity(marketRules), quantityStep: buyQuantityStep(marketRules),
+      buyingPower, balance, capitalMode: tradingMode === "capital", profile: executionProfile,
+      economics: order.instrumentEconomics ?? instrumentEconomics, resizeRisk: !liveMode,
+    }), [executionProfile, instrumentEconomics, liveMode, marketRules, tradingMode]);
+
+  const preparePendingOrderPriceChange = useCallback((orders: PendingOrder[], order: PendingOrder, price: number, expectedPrice: number, barIndex: number, buyingPower: number, balance: number) => {
+    if (order.orderType !== "limit" && order.orderType !== "stop") throw new Error("请选择待成交的限价单或突破单");
+    const bar = bars[barIndex];
+    const portfolio = livePortfoliosRef.current.find(item => item.instrumentId === instrument.id);
+    const account = liveAccountsRef.current.find(item => item.id === portfolio?.accountId);
+    const rule = appSettingsRef.current.riskRewardDiscipline;
+    const takeProfit = resolveOrderTakeProfit(rule, { side: order.side, entryPrice: price, stopLoss: order.stopLoss, takeProfit: order.takeProfit, tick: marketRules.priceTick });
+    const command = normalizeTradingCommand({ commandId: createUuid(), type: "modify-order", environment: liveMode ? "live" : "training",
+      accountId: liveMode ? account?.id ?? "" : `training:${sessionId}`, market: tradingCommandMarketFor(marketRules.market, instrument.id, instrument.market), instrumentId: instrument.id,
+      timestamp: bar.timestamp, observedAccountVersion: account?.version ?? eventSequenceRef.current, orderId: order.id, triggerPrice: price, expectedTriggerPrice: expectedPrice,
+      ...(rule.enabled && takeProfit != null ? { takeProfit } : {}) });
+    const changed = modifyPendingOrderFromTradingCommand(orders, command, sourceQuotePrice(order.side, bar.close, executionProfile.spreadBps, instrumentEconomics), marketRules.priceTick);
+    const draft = decisionSubmissions.find(item => item.id === order.decisionSubmissionId)?.decision ?? currentEntryDecision;
+    const gate = evaluateEntryDiscipline(order.side, price, order.stopLoss, takeProfit, draft, barIndex);
+    if (!gate.allowed) throw new Error(gate.checks.filter(item => item.status === "blocked").map(item => item.message).join("；") || "改单未通过交易纪律检查");
+    const updatedOrder = reserveEditedOrder(changed.find(item => item.id === order.id)!, buyingPower, balance);
+    return { command, portfolio, account, updatedOrder, orders: changed.map(item => item.id === order.id ? updatedOrder : item) };
+  }, [bars, currentEntryDecision, decisionSubmissions, evaluateEntryDiscipline, executionProfile, instrument.id, instrument.market, instrumentEconomics,
+    liveMode, marketRules.market, marketRules.priceTick, reserveEditedOrder, sessionId]);
+
+  const rejectOrderAttempt = useCallback((validation: RuleValidation, details: Record<string, unknown> = {}, timestamp = currentBar?.timestamp) => {
+    if (timestamp == null || validation.ok) return;
+    const rejection = createOrderRejection(validation, marketRules, timestamp);
+    setOrderRejections((items) => [...items, rejection]);
+    setRuleNotice(rejection.message);
+    appendEvent("order_rejected", {
+      rejection,
+      ...details,
+    }, timestamp);
+    if (!desktopLayout) setSaveState("市场规则已拒绝委托");
+  }, [appendEvent, currentBar?.timestamp, desktopLayout, marketRules]);
+
+  const checkOpeningOrder = useCallback(({
+    side, qty, selectedOrderType, triggerPrice, stopLoss, takeProfit: requestedTakeProfit, entryDraft, barIndex,
+    positionSizeMode, riskPercent, availableBuyingPower, balanceForRisk, riskProfile,
+  }: {
+    side: "buy" | "sell"; qty: number; selectedOrderType: OrderType; triggerPrice?: number;
+    stopLoss?: number; takeProfit?: number; entryDraft: Decision; barIndex: number; positionSizeMode: PositionSizeMode;
+    riskPercent: number; availableBuyingPower: number; balanceForRisk: number; riskProfile: Partial<ExecutionCostProfile>;
+  }) => {
+    const bar = bars[barIndex];
+    const rejectAtBar = (validation: RuleValidation, details: Record<string, unknown>) =>
+      rejectOrderAttempt(validation, details, bar.timestamp);
+    const expectedEntry = triggerPrice ?? bar.close;
+    const takeProfit = resolveOrderTakeProfit(appSettingsRef.current.riskRewardDiscipline, {
+      side, entryPrice: expectedEntry, stopLoss, takeProfit: requestedTakeProfit, tick: marketRules.priceTick,
+    });
+    const protectiveError = entryProtectionError(side, expectedEntry, stopLoss, takeProfit);
+    const conditionalError = selectedOrderType === "market" ? "" : pendingPriceError(side, selectedOrderType, expectedEntry, sourceQuotePrice(side, bar.close, executionProfile.spreadBps, instrumentEconomics));
+    if (protectiveError || conditionalError) {
+      rejectAtBar({
+        ok: false,
+        code: "invalid_protective_level",
+        message: protectiveError || conditionalError,
+      }, { action: "open", side, qty, stopLoss, takeProfit, expectedEntry });
+      return;
+    }
+    const riskSizing = positionSizeMode === "risk-percent"
+      ? stopLoss == null ? null : calculateOpeningRiskSize(side, expectedEntry, stopLoss, selectedOrderType, balanceForRisk, riskPercent, availableBuyingPower, riskProfile)
+      : null;
+    if (positionSizeMode === "risk-percent") {
+      if (stopLoss == null) {
+        rejectAtBar({
+          ok: false,
+          code: "risk_sizing_requires_stop",
+          message: side === "buy" ? "请为本次买入选择止损价" : "请为本次卖出选择止损价",
+        }, { action: "open", side, riskPercent });
+        return;
+      }
+      if (!riskSizing || riskSizing.quantity <= 0) {
+        rejectAtBar({
+          ok: false,
+          code: "risk_budget_too_small",
+          message: "当前风险预算不足以满足最小下单数量，或止损方向无效",
+        }, { action: "open", side, riskPercent, stopLoss, expectedEntry });
+        return;
+      }
+      qty = riskSizing.quantity;
+    }
+    const disciplineGate = evaluateEntryDiscipline(side, expectedEntry, stopLoss, takeProfit, entryDraft, barIndex);
+    if (!disciplineGate.allowed) {
+      const blockedMessage = disciplineGate.checks
+        .filter((check) => check.status === "blocked")
+        .map((check) => check.message)
+        .join("；");
+      setRuleNotice(blockedMessage || "当前开仓未通过交易纪律检查");
+      setSaveState("交易纪律已拦截开仓");
+      appendEvent("sop_entry_blocked", {
+        checks: disciplineGate.checks,
+        scope: { market: instrument.market, instrumentId: instrument.id, timeframe },
+        side,
+        expectedEntry,
+      }, bar.timestamp);
+      return;
+    }
+    const disciplineWarning = disciplineGate.checks
+      .filter((check) => check.status === "warning")
+      .map((check) => check.message)
+      .join("；");
+    const validation = validateOpenOrder(marketRules, side, qty);
+    if (!validation.ok) {
+      rejectAtBar(validation, { action: "open", side, qty });
+      return;
+    }
+    const activeExecutionProfile = executionProfile;
+    const orderEconomics = marketRules.instrumentEconomics;
+    const marginMode = isMarginEconomics(orderEconomics);
+    const { entryFee, requiredOrderMargin, reservedMargin, reservedCash } = calculateOrderReservation(side, selectedOrderType, expectedEntry, qty, activeExecutionProfile, orderEconomics);
+    if (marginMode && (requiredOrderMargin == null || !Number.isFinite(entryFee))) {
+      rejectAtBar({
+        ok: false,
+        code: "currency_conversion_unavailable",
+        message: "账户币种与交易品种无法自动换算，请在设置中填写报价币到账户币的换算率",
+      }, { action: "open", side, qty, accountCurrency: orderEconomics?.accountCurrency });
+      return;
+    }
+    const requiredBuyingPower = marginMode ? reservedMargin : reservedCash;
+    if (tradingMode === "capital" && requiredBuyingPower > availableBuyingPower + 0.000001) {
+      rejectAtBar({
+        ok: false,
+        code: marginMode ? "insufficient_margin" : "insufficient_cash",
+        message: marginMode
+          ? `预计需要保证金及费用 ${requiredBuyingPower.toFixed(2)}，当前可用保证金仅 ${availableBuyingPower.toFixed(2)}`
+          : `预计需要 ${requiredBuyingPower.toFixed(2)}，当前可用资金仅 ${availableBuyingPower.toFixed(2)}`,
+      }, { action: "open", side, qty, availableBuyingPower });
+      return;
+    }
+    return { qty, expectedEntry, takeProfit, riskSizing, disciplineWarning, activeExecutionProfile, orderEconomics, reservedCash, reservedMargin };
+  }, [appendEvent, bars, calculateOpeningRiskSize, evaluateEntryDiscipline, executionProfile, instrument.id, instrument.market, instrumentEconomics, marketRules, rejectOrderAttempt, timeframe, tradingMode]);
+
+  const renewTrainingEmaOrder = useCallback((template: PendingOrder, entryDraft: Decision, price: number, type: "limit" | "stop",
+    barIndex: number, cash: number, orders: PendingOrder[], positions: PositionLot[]) => {
+    const bar = bars[barIndex];
+    const buyingPower = marginInstrument && instrumentEconomics ? marginAccountSnapshot({
+      balance: cash, positions: positions.filter(item => item.status === "open"), sourcePrice: bar.close,
+      spreadBps: executionProfile.spreadBps, reservedMargin: orders.reduce((sum, item) => sum + (item.reservedMargin ?? 0), 0), economics: instrumentEconomics,
+    }).availableMargin : calculateAvailableCash(cash, orders);
+    const balanceForRisk = tradingMode === "capital" ? cash
+      : initialCapital + positions.reduce((sum, position) => sum + (position.status === "closed" ? position.realizedPnl ?? 0 : 0), 0);
+    const sizingMode = template.sizingMode ?? "fixed";
+    const checked = checkOpeningOrder({
+      side: template.side, qty: template.qty, selectedOrderType: type, triggerPrice: price, stopLoss: template.stopLoss,
+      takeProfit: template.takeProfit, entryDraft, barIndex, positionSizeMode: sizingMode, riskPercent: template.riskPercent ?? 0,
+      availableBuyingPower: buyingPower, balanceForRisk: Math.max(0, balanceForRisk), riskProfile: executionProfile,
+    });
+    if (!checked) return;
+    const orderId = createUuid();
+    const command = normalizeTradingCommand({
+      commandId: orderId, type: "submit-order", environment: "training", accountId: `training:${sessionId}`,
+      market: tradingCommandMarketFor(marketRules.market, instrument.id, instrument.market), instrumentId: instrument.id,
+      timestamp: bar.timestamp, observedAccountVersion: eventSequenceRef.current, orderId, positionId: createUuid(),
+      side: template.side, qty: checked.qty, orderType: type, triggerPrice: price,
+      stopLoss: template.stopLoss ?? null, takeProfit: checked.takeProfit ?? null, sizingMode,
+      riskPercent: checked.riskSizing ? template.riskPercent ?? null : null, riskBudget: checked.riskSizing?.riskBudget ?? null,
+      openingGapMode: template.openingGapMode, openingGapUnit: template.openingGapUnit,
+      openingGapThreshold: template.openingGapThreshold, openingGapReferencePrice: bar.close,
+      decisionSubmissionId: template.decisionSubmissionId ?? null, marketRuleId: marketRules.id, marketRuleVersion: marketRules.version,
+    });
+    const order: PendingOrder = { ...createOpenOrderFromTradingCommand(command),
+      priceBand: replayPriceBand(marketRules, bars, barIndex, instrument.timezone, timeframe),
+      reservedCash: checked.reservedCash, reservedMargin: checked.reservedMargin || undefined,
+      instrumentEconomics: checked.orderEconomics, engineVersion: EXECUTION_ENGINE_VERSION,
+    };
+    appendEvent("order_queued", { order, marketRuleId: marketRules.id, marketRuleVersion: marketRules.version,
+      tradingMode, initialCapital, engineVersion: EXECUTION_ENGINE_VERSION, executionProfile }, bar.timestamp);
+    setRuleNotice(checked.disciplineWarning);
+    return order;
+  }, [appendEvent, bars, checkOpeningOrder, executionProfile, initialCapital, instrument.id, instrument.market, instrument.timezone,
+    instrumentEconomics, marginInstrument, marketRules, sessionId, timeframe, tradingMode]);
+
+  const replaySession = appSettings.replayTradingSession;
+  const replayEndCursor = Math.min(trainingTask?.endCursor ?? bars.length - 1, bars.length - 1);
+  const randomRun = trainingTask?.randomRun;
+  const replaySessionReminderPredicate = useMemo(() => {
+    if (!replaySession.enabled || !replaySession.remindOutsideHours || view !== "replay" || trashPreview || trainingComplete) return undefined;
+    return createReplayTradingSessionPredicate({
+      session: replaySession,
+      timeframe,
+      timezone: instrument.timezone,
+      sessionTimeZone: chartDisplayTimeZone(appSettings, instrument.market, instrument.id, instrument.timezone),
+      randomRun,
+      liveMode,
+    });
+  }, [replaySession, view, trashPreview, trainingComplete, timeframe, instrument.timezone, instrument.market, instrument.id, appSettings, randomRun, liveMode]);
+  const lastInSessionCursor = useMemo(() => {
+    if (!replaySessionReminderPredicate) return -1;
+    for (let index = replayEndCursor; index >= 0; index -= 1) {
+      if (replaySessionReminderPredicate(bars[index].timestamp)) return index;
+    }
+    return -1;
+  }, [bars, replayEndCursor, replaySessionReminderPredicate]);
+  const showReplaySessionReminder = !loading && currentBar && replaySessionReminderPredicate && !replaySessionReminderPredicate(currentBar.timestamp);
+  const canSkipReplaySession = lastInSessionCursor > cursor;
+  const skipConsequences = showReplaySessionReminder && canSkipReplaySession && !replaySessionReminderPredicate(bars[cursor + 1].timestamp)
+    ? [pendingOrders.length > 0 && "撤销待成交委托", openPositions.length > 0 && "尝试平仓",
+        activeEmaOrder?.waitingSince != null && "停止持续下单"].filter(Boolean).join("、")
+    : "";
+
+  const revealMany = useCallback((count: number, manualSessionSkip = false) => {
     if (loading || chartViewLoading) return;
     const endCursor = trainingTask?.endCursor ?? bars.length - 1;
     if (cursor >= endCursor || trainingTask?.status === "completed") {
@@ -4592,12 +5061,18 @@ export function TrainingWorkbench() {
       sessionTimeZone,
       randomRun: trainingTask?.randomRun,
       liveMode,
+      manualSessionSkip,
       scheduledOrderTimestamps: pendingOrders
         .filter((order) => order.executeAtTimestamp != null)
         .map((order) => Number(order.executeAtTimestamp)),
     });
+    if (manualSessionSkip) {
+      if (nextCursor === cursor) return;
+      setPlaying(false);
+    }
+    const skipSession = replayTradingSessionForAdvance(replayTradingSession, manualSessionSkip);
     const sessionOptions = {
-      session: replayTradingSession,
+      session: skipSession,
       timeframe,
       timezone: instrument.timezone,
       sessionTimeZone,
@@ -4605,17 +5080,11 @@ export function TrainingWorkbench() {
       liveMode,
     };
     const isWithinReplaySession = createReplayTradingSessionPredicate(sessionOptions);
-    const firstSkippedBarIndex = replayTradingSession.enabled
-      ? firstReplaySkippedBarIndex({
-          bars,
-          cursor,
-          destination: nextCursor,
-          ...sessionOptions,
-        })
-      : null;
+    let settledSkippedSession = false;
     let simulatedPositions = positions;
     let simulatedCashBalance = cashBalance;
     let remainingOrders = pendingOrders;
+    let emaRun = activeEmaOrder;
     const consumedOrderIds: string[] = [];
     const creditedDividendEventIds = new Set<string>();
     const processedActionIds = new Set<string>();
@@ -4628,9 +5097,12 @@ export function TrainingWorkbench() {
     let processedCursor = cursor;
     for (let barIndex = cursor + 1; barIndex <= nextCursor; barIndex += 1) {
       const executionBar = bars[barIndex];
+      let emaFilled = false;
+      let emaLiquidated = false;
       const isSkippedBar = isWithinReplaySession != null && !isWithinReplaySession(executionBar.timestamp);
-      const isWeekendSkippedBar = isSkippedBar && !replayTradingSession.enabled;
-      const hasExposure = simulatedPositions.some(position => position.status === "open") || remainingOrders.length > 0;
+      const isWeekendSkippedBar = isSkippedBar && !skipSession?.enabled;
+      const hasOpenPositions = simulatedPositions.some(position => position.status === "open");
+      const hasExposure = hasOpenPositions || (!isSkippedBar && remainingOrders.length > 0);
       if (!liveMode && instrument.market === "CN" && trainingPriceBasis === "unknown" && hasExposure) {
         setPlaying(false);
         setRuleNotice("行情复权口径未确认，请重新载入有明确复权口径的训练数据。");
@@ -4643,7 +5115,7 @@ export function TrainingWorkbench() {
       }
       const actionResult = applyCorporateActionsBeforeBar({
         events: !liveMode && !isWeekendSkippedBar && corporateActionsForInstrumentId === instrument.id ? corporateActions : [],
-        positions: simulatedPositions, pendingOrders: remainingOrders,
+        positions: simulatedPositions, pendingOrders: isSkippedBar ? [] : remainingOrders,
         barTimestamp: executionBar.timestamp, previousTimestamp: bars[barIndex - 1]?.timestamp, previousClose: bars[barIndex - 1]?.close,
         priceBasis: trainingPriceBasis, processedEventIds: processedActionIds, creditedDividendEventIds,
         aggregatedBarEndTimestamp: timeframe === "1w" || timeframe === "1mo"
@@ -4654,6 +5126,17 @@ export function TrainingWorkbench() {
         setPlaying(false);
         setRuleNotice(actionResult.blockedReason);
         break;
+      }
+      const cancelledOrders = isSkippedBar ? remainingOrders : [];
+      if (cancelledOrders.length) {
+        for (const order of cancelledOrders) {
+          appendEvent("order_cancelled", { orderId: order.id, order, reason: "replay_session_skip" }, executionBar.timestamp);
+        }
+        setRuleNotice(`已跳过训练时段，撤销 ${cancelledOrders.length} 笔待成交委托。`);
+      }
+      if (isSkippedBar && emaRun) {
+        setEmaOrderStatus(emaRun.waitingSince != null ? "已跳过训练时段，持续下单已停止。" : "已跳过训练时段，EMA 挂单已撤销。");
+        emaRun = null;
       }
       simulatedPositions = actionResult.positions;
       remainingOrders = actionResult.pendingOrders;
@@ -4674,8 +5157,10 @@ export function TrainingWorkbench() {
         }, executionBar.timestamp);
       }
       if (actionResult.cancelledOrderIds.length) setRuleNotice("已处理除权除息；除权日前的开仓委托已取消，请按当前价格重新下单。");
-      if (barIndex === firstSkippedBarIndex) {
-        const positionsToClose = simulatedPositions.filter((position) => position.status === "open");
+      if (isSkippedBar && !isWeekendSkippedBar && !settledSkippedSession) {
+        settledSkippedSession = true;
+        const positionsToClose = simulatedPositions.filter((position) =>
+          position.status === "open" && hasPositionOpenedAt(position, executionBar.timestamp));
         if (positionsToClose.length) {
           const sessionCloseOrders: PendingOrder[] = positionsToClose.map((position) => ({
             id: `session-close:${position.id}:${executionBar.timestamp}`,
@@ -4714,12 +5199,11 @@ export function TrainingWorkbench() {
               .map((fill) => fill.positionId),
           );
           if (closedPositionIds.size) {
-            const cancelledCloseOrderIds = remainingOrders
+            const cancelledCloseOrderIds = cancelledOrders
               .filter((order) => order.action === "close" && closedPositionIds.has(order.positionId))
               .map((order) => order.id);
-            consumedOrderIds.push(...cancelledCloseOrderIds);
-            remainingOrders = remainingOrders.filter((order) => !cancelledCloseOrderIds.includes(order.id));
-            setRuleNotice(`交易时段结束，已按 ${executionBar.open} 自动平仓 ${closedPositionIds.size} 笔持仓`);
+            const cancelledNotice = cancelledOrders.length ? `已撤销 ${cancelledOrders.length} 笔待成交委托。` : "";
+            setRuleNotice(`交易时段结束，已按 ${executionBar.open} 自动平仓 ${closedPositionIds.size} 笔持仓。${cancelledNotice}`);
             appendEvent("positions_settled_at_replay_session_end", {
               timestamp: executionBar.timestamp,
               closedPositionIds: [...closedPositionIds],
@@ -4734,25 +5218,12 @@ export function TrainingWorkbench() {
         }
       }
       const dueOrders = remainingOrders.filter((order) => isReplayOrderDueAtBar(order, executionBar.timestamp));
-      const futureOrders = remainingOrders.filter((order) => !isReplayOrderDueAtBar(order, executionBar.timestamp));
-      const executableOrders = isSkippedBar
-        ? isWeekendSkippedBar ? [] : dueOrders.filter((order) => order.action === "close")
-        : dueOrders;
-      const deferredOrders = isSkippedBar
-        ? isWeekendSkippedBar ? dueOrders : dueOrders.filter((order) => order.action === "open")
-        : [];
-      if (isWeekendSkippedBar) {
-        // Weekend candles are revealed for chart continuity, but they have no
-        // executable market or protective orders and do not settle positions.
-        remainingOrders = [...futureOrders, ...deferredOrders];
-      } else if (executableOrders.length === 0 && !simulatedPositions.some(position => position.status === "open")) {
-        // Corporate actions and session settlement above still visit every bar.
-        // With no exposure or eligible orders, execution cannot change the state.
-        // Avoid cloning all closed trades and queuing React updates overnight.
-        remainingOrders = [...futureOrders, ...deferredOrders];
-      } else {
+      // Skipped weekend bars still appear on the chart. A daily session can
+      // leave positions open if market rules blocked its settlement above.
+      if (!isWeekendSkippedBar && (dueOrders.length > 0 || (hasOpenPositions && simulatedPositions.some(position => position.status === "open")))) {
+        const futureOrders = remainingOrders.filter((order) => !isReplayOrderDueAtBar(order, executionBar.timestamp));
         const executionResult = executeOrders(
-          executableOrders,
+          dueOrders,
           executionBar,
           barIndex,
           simulatedPositions,
@@ -4761,16 +5232,83 @@ export function TrainingWorkbench() {
         );
         simulatedPositions = executionResult.positions;
         simulatedCashBalance = executionResult.cashBalance;
-        remainingOrders = [...futureOrders, ...deferredOrders, ...executionResult.remainingOrders];
+        remainingOrders = [...futureOrders, ...executionResult.remainingOrders];
         consumedOrderIds.push(...executionResult.consumedOrderIds);
+        emaFilled = !!emaRun && executionResult.fills.some(fill => fill.orderId === emaRun!.id);
+        emaLiquidated = Boolean(executionResult.liquidation);
       }
       processedCursor = barIndex;
+
+      // Fill at the price known before this candle. Its close can only move the order for subsequent candles.
+      if (emaRun) {
+        const trackedId = emaRun.id;
+        const order = remainingOrders.find(item => item.id === trackedId);
+        if (!order) {
+          const renewal = emaRun.entry;
+          const waitingSince = emaRun.waitingSince ?? (emaFilled ? executionBar.timestamp : undefined);
+          if (waitingSince != null && emaRun.mode === "continuous" && !emaLiquidated && barIndex < endCursor) {
+            const nextCandle = showingCanonicalChart ? executionBar.timestamp > waitingSince
+              : chartStepBucketKey?.(executionBar.timestamp) !== chartStepBucketKey?.(waitingSince);
+            const readyToRenew = emaReentryReady(emaRun.reentry, executionBar.timestamp - waitingSince, nextCandle);
+            const ema = showingCanonicalChart ? updateEma(emaRun.ema, executionBar.close, emaRun.period)
+              : readyToRenew ? calculateLatestEma(closedAlternateChartBarsAt(barIndex), emaRun.period) : null;
+            if (!readyToRenew) {
+              emaRun = { ...emaRun, ema: ema ?? emaRun.ema, waitingSince, status: emaReentryWaitStatus(emaRun.reentry) };
+            } else {
+              const price = emaOrderPrice(ema, emaRun.priceOffset, emaPriceTick, instrument.pricePrecision);
+              const choice = emaOrderChoice(emaRun, price,
+                sourceQuotePrice("buy", executionBar.close, executionProfile.spreadBps, instrumentEconomics),
+                sourceQuotePrice("sell", executionBar.close, executionProfile.spreadBps, instrumentEconomics));
+              const nextOrder = ema != null && price != null && choice
+                ? renewTrainingEmaOrder(renewal.template, renewal.entryDraft, price, choice.orderType, barIndex, simulatedCashBalance, remainingOrders, simulatedPositions)
+                : undefined;
+              if (nextOrder && ema != null) {
+                remainingOrders = [...remainingOrders, nextOrder];
+                emaRun = { ...emaRun, id: nextOrder.id, ema, paused: false, waitingSince: undefined, status: "原挂单已成交，已补挂下一笔。" };
+              } else {
+                emaRun = { ...emaRun, ema: ema ?? emaRun.ema, waitingSince, paused: true,
+                  status: "补单条件未满足，下一根 K 线继续检查。" };
+              }
+            }
+          } else {
+            setEmaOrderStatus(emaFilled ? "动态挂单已成交，跟踪结束。" : "挂单已结束，跟踪已停止。");
+            emaRun = null;
+          }
+        } else if (!emaRun.paused && barIndex < endCursor) {
+          const ema = showingCanonicalChart ? updateEma(emaRun.ema, executionBar.close, emaRun.period)
+            : calculateLatestEma(closedAlternateChartBarsAt(barIndex), emaRun.period);
+          const target = emaOrderPrice(ema, emaRun.priceOffset, emaPriceTick, instrument.pricePrecision);
+          if (ema != null) emaRun = { ...emaRun, ema };
+          if (target == null || pendingPriceError(order.side, order.orderType as "limit" | "stop", target, sourceQuotePrice(order.side, executionBar.close, executionProfile.spreadBps, instrumentEconomics))) {
+            emaRun = { ...emaRun, status: "等待有效挂单价。当前挂单仍有效。" };
+          } else if (target === order.triggerPrice) {
+            emaRun = { ...emaRun, status: undefined };
+          } else {
+            try {
+              const buyingPower = marginInstrument && instrumentEconomics ? marginAccountSnapshot({
+                balance: simulatedCashBalance, positions: simulatedPositions.filter(item => item.status === "open"), sourcePrice: executionBar.close,
+                spreadBps: executionProfile.spreadBps, reservedMargin: remainingOrders.reduce((sum, item) => sum + (item.reservedMargin ?? 0), 0), economics: instrumentEconomics,
+              }).availableMargin : calculateAvailableCash(simulatedCashBalance, remainingOrders);
+              const balance = tradingMode === "capital" ? simulatedCashBalance : initialCapital
+                + simulatedPositions.reduce((sum, position) => sum + (position.status === "closed" ? position.realizedPnl ?? 0 : 0), 0);
+              const change = preparePendingOrderPriceChange(remainingOrders, order, target, order.triggerPrice!, barIndex, buyingPower, balance);
+              remainingOrders = change.orders;
+              appendEvent("order_modified", { orderId: order.id, previousPrice: order.triggerPrice, nextPrice: target, previousQty: order.qty, nextQty: change.updatedOrder.qty, command: change.command }, executionBar.timestamp);
+              emaRun = { ...emaRun, status: undefined };
+            } catch (error) {
+              const message = error instanceof Error ? error.message : "挂单价格暂时无法更新";
+              emaRun = { ...emaRun, paused: true, status: `${message}。已暂停跟踪，当前挂单仍有效。` };
+            }
+          }
+        }
+      }
 
       const activePersonalSopRule = appSettingsRef.current.personalSopCheckEnabled
         ? appSettingsRef.current.activePersonalSopRule
         : null;
       if (
         activePersonalSopRule
+        && !isSkippedBar
         && barIndex < endCursor
       ) {
         simulatedPositions
@@ -4870,6 +5408,16 @@ export function TrainingWorkbench() {
     if (tradingMode === "capital") setCashBalance(simulatedCashBalance);
     setPositions(simulatedPositions);
     setPendingOrders(remainingOrders);
+    if (processedCursor >= endCursor && emaRun) {
+      if (trainingTask) {
+        emaRun = null;
+        setEmaOrderStatus("训练已结束，动态跟踪已停止。");
+      } else {
+        emaRun = { ...emaRun, paused: true, status: "已到最后一根 K 线，当前挂单仍有效。" };
+      }
+    }
+    if (emaRun !== activeEmaOrder) setEmaOrderRun(emaRun);
+    setReplayEvidenceFocus(null);
     setCursor(processedCursor);
     appendEvent("replay_advanced", {
       fromCursor: cursor,
@@ -4901,13 +5449,17 @@ export function TrainingWorkbench() {
         endCursor: completedTask.endCursor,
       }, bars[processedCursor]?.timestamp);
     }
-  }, [appendEvent, bars, cashBalance, chartStepBucketKey, chartViewLoading, corporateActions, corporateActionsError, corporateActionsForInstrumentId, trainingPriceBasis, cursor, events, executeOrders, executionProfile, instrument.id, instrument.market, instrument.timezone, liveMode, loading, marketRules, pendingOrders, positions, settleTrainingAtBar, timeframe, tradingMode, trainingTask]);
+  }, [activeEmaOrder, appendEvent, bars, cashBalance, chartStepBucketKey, chartViewLoading, closedAlternateChartBarsAt, corporateActions, corporateActionsError, corporateActionsForInstrumentId, trainingPriceBasis, cursor, emaPriceTick, events, executeOrders, executionProfile, initialCapital, instrument.id, instrument.market, instrument.pricePrecision, instrument.timezone, instrumentEconomics, liveMode, loading, marginInstrument, marketRules, pendingOrders, positions, preparePendingOrderPriceChange, renewTrainingEmaOrder, settleTrainingAtBar, showingCanonicalChart, timeframe, tradingMode, trainingTask]);
 
   const revealNext = useCallback(() => revealMany(1), [revealMany]);
   const revealPrevious = () => {
     if (rewindLocked || playbackDisabled) return;
     const nextCursor = rewindReplayCursor({ bars, cursor, startCursor: trainingTask?.startCursor ?? 0, stepBucketKey: chartStepBucketKey });
     if (nextCursor === cursor) return;
+    if (activeEmaOrder) {
+      setEmaOrderRun(null);
+      setEmaOrderStatus("回退后已停止跟踪。原挂单可在「待成交」管理。");
+    }
     if (decisionTarget && decisionTarget.dataIndex > nextCursor) {
       if (decisionDraftBeforeBackfill) setDecision(decisionDraftBeforeBackfill);
       setDecisionDraftBeforeBackfill(null);
@@ -4925,25 +5477,13 @@ export function TrainingWorkbench() {
     return () => window.clearInterval(timer);
   }, [playing, revealNext, speed]);
 
-  const rejectOrderAttempt = (validation: RuleValidation, details: Record<string, unknown> = {}) => {
-    if (!currentBar || validation.ok) return;
-    const rejection = createOrderRejection(validation, marketRules, currentBar.timestamp);
-    setOrderRejections((items) => [...items, rejection]);
-    setRuleNotice(rejection.message);
-    appendEvent("order_rejected", {
-      rejection,
-      ...details,
-    }, currentBar.timestamp);
-    setSaveState("市场规则已拒绝委托");
-  };
-
   const protectionPriceText = (price: number) => {
     const tick = Math.max(Number(marketRules.priceTick) || 0, 10 ** -instrument.pricePrecision);
     const rounded = Math.round(price / tick) * tick;
     return rounded.toFixed(instrument.pricePrecision);
   };
 
-  const ensureProtectiveDecisionCard = (stopLoss?: number, takeProfit?: number, reason = "protective_levels_attached_to_order", draft = decision): string | undefined => {
+  const ensureProtectiveDecisionCard = (stopLoss?: number, takeProfit?: number, reason = "protective_levels_attached_to_order", draft = decision, preserveBackfill = false): string | undefined => {
     if (!currentBar || (stopLoss == null && takeProfit == null)) return undefined;
     if (reason === "protective_levels_attached_to_order" && !hasDecisionPlanContent(draft)) {
       const existing = decisionSubmissions.find(item => !item.backfilled && item.barTimestamp === currentBar.timestamp
@@ -4952,7 +5492,10 @@ export function TrainingWorkbench() {
     }
     const base = reason === "protective_levels_attached_to_order" ? decisionForEntry(draft, decisionSubmissions, currentBar.timestamp) : draft;
     const linkedDecision: Decision = { ...base, stop: stopLoss == null ? base.stop : protectionPriceText(stopLoss), target: takeProfit == null ? base.target : protectionPriceText(takeProfit), reasons: [...base.reasons] };
-    if (reason !== "protective_levels_attached_to_order") setDecision(linkedDecision);
+    if (reason !== "protective_levels_attached_to_order") {
+      if (preserveBackfill && decisionTarget) setDecisionDraftBeforeBackfill(linkedDecision);
+      else setDecision(linkedDecision);
+    }
     const incoming: DecisionSubmission = { id: createUuid(), barTimestamp: currentBar.timestamp, cursor, referencePrice: currentBar.close, decision: linkedDecision, submittedAt: new Date().toISOString(), autoGenerated: true };
     const result = ensureProtectiveDecisionRecord(decisionSubmissions, incoming);
     if (!result.changed) return result.saved.id;
@@ -4961,10 +5504,10 @@ export function TrainingWorkbench() {
     return result.saved.id;
   };
 
-  const applyDraftProtectionPrice = (kind: PriceSelectionMode, rawPrice: number, draft = decision) => {
+  const applyDraftProtectionPrice = (kind: PriceSelectionMode, rawPrice: number, draft = decision, preserveBackfill = false) => {
     if (!Number.isFinite(rawPrice) || rawPrice <= 0) return false;
     const value = protectionPriceText(rawPrice);
-    if (decisionTarget && kind !== "entry-trigger") {
+    if (decisionTarget && !preserveBackfill && kind !== "entry-trigger") {
       setDecision(current => ({ ...current, [kind === "stop-loss" ? "stop" : "target"]: value }));
       setProtectionPriceSelection(null);
       setSaveState("计划保护价已更新 · 保存后生效");
@@ -4972,10 +5515,10 @@ export function TrainingWorkbench() {
     }
     if (kind === "stop-loss") {
       setOrderStopLoss(value);
-      setDecision((current) => ({ ...current, stop: value }));
+      if (!preserveBackfill || !decisionTarget) setDecision((current) => ({ ...current, stop: value }));
     } else if (kind === "take-profit") {
       setOrderTakeProfit(value);
-      setDecision((current) => ({ ...current, target: value }));
+      if (!preserveBackfill || !decisionTarget) setDecision((current) => ({ ...current, target: value }));
     } else {
       setOrderTriggerPrice(value);
     }
@@ -4987,6 +5530,7 @@ export function TrainingWorkbench() {
         kind === "take-profit" ? Number(value) : undefined,
         "protective_level_selected_on_chart",
         draft,
+        preserveBackfill,
       );
       appendEvent("protective_level_selected", { kind, price: Number(value), source: "chart" });
     } else {
@@ -5028,14 +5572,25 @@ export function TrainingWorkbench() {
       appendEvent("opening_gap_threshold_moved", { mode: openingGapMode, unit: effectiveOpeningGapUnit, threshold });
       return true;
     }
-    if (line.source === "draft") return rawPrice == null ? false : applyDraftProtectionPrice(line.kind, rawPrice);
+    if (line.source === "draft") {
+      if (rawPrice == null || !line.movable || line.price !== effectiveOrderStop || protectionCommandRunning || protectionPriceSelection) return false;
+      const price = Number(protectionPriceText(rawPrice));
+      if (!(price > 0) || price === line.price) return false;
+      return applyDraftProtectionPrice(line.kind, price, currentEntryDecision, true);
+    }
     if (!currentBar || (!line.positionId && !line.orderId) || protectionCommandLock.current || (!liveMode && trainingComplete)) return false;
     const position = line.orderId ? pendingOrders.find(item => item.id === line.orderId && item.action === "open") : openPositions.find((item) => item.id === line.positionId);
     if (!position) return false;
     const value = rawPrice == null ? null : Number(protectionPriceText(rawPrice));
     const previous = line.kind === "stop-loss" ? position.stopLoss : position.takeProfit;
-    if (line.orderId && value != null && "triggerPrice" in position) {
-      const error = entryProtectionError(position.side === "buy" ? "buy" : "sell", Number(position.triggerPrice), line.kind === "stop-loss" ? value : position.stopLoss, line.kind === "take-profit" ? value : position.takeProfit);
+    const stopLoss = line.kind === "stop-loss" ? value : position.stopLoss;
+    let takeProfit = line.kind === "take-profit" ? value : position.takeProfit;
+    if (line.orderId && (position.side === "buy" || position.side === "sell")) {
+      const reference = position.orderType === "market" || position.orderType == null ? currentBar.close : Number(position.triggerPrice);
+      const rule = appSettingsRef.current.riskRewardDiscipline;
+      if (line.kind === "stop-loss") takeProfit = resolveOrderTakeProfit(rule, { side: position.side, entryPrice: reference, stopLoss, takeProfit, tick: marketRules.priceTick });
+      const error = (value == null || !("triggerPrice" in position) ? "" : entryProtectionError(position.side, reference, stopLoss, takeProfit))
+        || checkOrderRiskReward(rule, { side: position.side, entryPrice: reference, stopLoss, takeProfit, tick: marketRules.priceTick }, hideTaskPrice)?.message;
       if (error) { setRuleNotice(error); return false; }
     }
     if (value != null && !line.orderId && line.kind === "stop-loss") {
@@ -5069,8 +5624,8 @@ export function TrainingWorkbench() {
           timestamp: currentBar.timestamp,
           observedAccountVersion: currentLiveAccount.version,
           ...(line.orderId ? { orderId: position.id } : { positionId: position.id }),
-          stopLoss: line.kind === "stop-loss" ? value : position.stopLoss ?? null,
-          takeProfit: line.kind === "take-profit" ? value : position.takeProfit ?? null,
+          stopLoss: stopLoss ?? null,
+          takeProfit: takeProfit ?? null,
           marketRuleId: marketRules.id,
           marketRuleVersion: marketRules.version,
           executionProfileVersion: appSettingsRef.current.executionProfileVersion,
@@ -5126,13 +5681,32 @@ export function TrainingWorkbench() {
       timestamp: currentBar.timestamp,
       observedAccountVersion: eventSequenceRef.current,
       ...(line.orderId ? { orderId: position.id } : { positionId: position.id }),
-      stopLoss: line.kind === "stop-loss" ? value : position.stopLoss ?? null,
-      takeProfit: line.kind === "take-profit" ? value : position.takeProfit ?? null,
+      stopLoss: stopLoss ?? null,
+      takeProfit: takeProfit ?? null,
       marketRuleId: marketRules.id,
       marketRuleVersion: marketRules.version,
     });
-    if (line.orderId) setPendingOrders(modifyProtectionFromTradingCommand(pendingOrders, protectionCommand, "order"));
-    else setPositions(modifyProtectionFromTradingCommand(positions, protectionCommand));
+    let nextQty: number | undefined;
+    if (line.orderId) {
+      try {
+        const updated = modifyProtectionFromTradingCommand(pendingOrders, protectionCommand, "order").map(order => {
+          if (order.id !== line.orderId || line.kind !== "stop-loss" || order.sizingMode !== "risk-percent") return order;
+          const resized = reserveEditedOrder(order, availableBuyingPower, riskBalance);
+          nextQty = resized.qty;
+          return resized;
+        });
+        setPendingOrders(updated);
+        if (line.kind === "stop-loss" && activeEmaOrder?.id === line.orderId) {
+          setEmaOrderRun(run => run && run.id === line.orderId
+            ? { ...run, entry: { ...run.entry, template: { ...run.entry.template, stopLoss: value ?? undefined,
+              ...(appSettingsRef.current.riskRewardDiscipline.enabled ? { takeProfit: takeProfit ?? undefined } : {}) } } }
+            : run);
+        }
+      } catch (error) {
+        setRuleNotice(error instanceof Error ? error.message : "挂单止损未更新");
+        return false;
+      }
+    } else setPositions(modifyProtectionFromTradingCommand(positions, protectionCommand));
     setRuleNotice("");
     appendEvent(line.kind === "stop-loss" ? "trailing_stop_moved" : "take_profit_moved", {
       positionId: position.id,
@@ -5140,6 +5714,7 @@ export function TrainingWorkbench() {
       nextPrice: value,
       side: position.side,
       initialRisk: "initialRisk" in position ? position.initialRisk : undefined,
+      ...(nextQty == null ? {} : { previousQty: position.qty, nextQty }),
       command: protectionCommand,
     }, currentBar.timestamp);
     setSaveState(value == null ? "保护价已移除 · 将自动保存" : line.kind === "stop-loss" ? "移动止损已更新 · 将自动保存" : "止盈已更新 · 将自动保存");
@@ -5172,19 +5747,7 @@ export function TrainingWorkbench() {
     if (!order || (order.orderType !== "limit" && order.orderType !== "stop")) { setRuleNotice("挂单已成交或撤销，请重新选择"); return false; }
     try {
       const price = Number(protectionPriceText(rawPrice));
-      const portfolio = livePortfoliosRef.current.find(item => item.instrumentId === instrument.id);
-      const account = liveAccountsRef.current.find(item => item.id === portfolio?.accountId);
-      const command = normalizeTradingCommand({ commandId: createUuid(), type: "modify-order", environment: liveMode ? "live" : "training",
-        accountId: liveMode ? account?.id ?? "" : `training:${sessionId}`, market: tradingCommandMarketFor(marketRules.market, instrument.id, instrument.market), instrumentId: instrument.id,
-        timestamp: currentBar.timestamp, observedAccountVersion: account?.version ?? eventSequenceRef.current, orderId: order.id, triggerPrice: price, expectedTriggerPrice: line.price });
-      const changed = modifyPendingOrderFromTradingCommand(pendingOrders, command, sourceQuotePrice(order.side, currentBar.close, executionProfile.spreadBps, instrumentEconomics), marketRules.priceTick);
-      const draft = decisionSubmissions.find(item => item.id === order.decisionSubmissionId)?.decision ?? currentEntryDecision;
-      const gate = evaluateEntryDiscipline(price, order.stopLoss, order.takeProfit, draft);
-      if (!gate.allowed) throw new Error(gate.checks.filter(item => item.status === "blocked").map(item => item.message).join("；") || "改单未通过交易纪律检查");
-      const reservation = calculateOrderReservation(order.side, order.orderType, price, order.qty, executionProfile, order.instrumentEconomics ?? instrumentEconomics);
-      if (marginInstrument && (reservation.requiredOrderMargin == null || !Number.isFinite(reservation.entryFee))) throw new Error("无法换算账户币种，请检查换算设置");
-      const required = marginInstrument ? reservation.reservedMargin : reservation.reservedCash;
-      if (tradingMode === "capital" && required > availableBuyingPower + Number(order.reservedMargin ?? 0) + Number(order.reservedCash ?? 0) + 0.000001) throw new Error("当前可用资金不足以修改挂单价格");
+      const { command, portfolio, account, orders, updatedOrder } = preparePendingOrderPriceChange(pendingOrders, order, price, line.price, cursor, availableBuyingPower, riskBalance);
       if (liveMode) {
         if (!portfolio || !account) throw new Error("账户正在恢复，请重新读取后修改");
         protectionCommandLock.current = true; setProtectionCommandRunning(true); setSaveState("正在修改挂单价格…");
@@ -5193,8 +5756,12 @@ export function TrainingWorkbench() {
         }).catch(error => setRuleNotice(error instanceof Error ? error.message : "挂单价格未修改，请重新读取后重试"))
           .finally(() => { protectionCommandLock.current = false; setProtectionCommandRunning(false); });
       } else {
-        setPendingOrders(changed.map(item => item.id === order.id ? { ...item, reservedCash: reservation.reservedCash, reservedMargin: reservation.reservedMargin || undefined } : item));
-        appendEvent("order_modified", { orderId: order.id, previousPrice: order.triggerPrice, nextPrice: price, command });
+        setPendingOrders(orders);
+        if (activeEmaOrder?.id === order.id) {
+          setEmaOrderRun(null);
+          setEmaOrderStatus("已手动改价，EMA 跟踪已停止。");
+        }
+        appendEvent("order_modified", { orderId: order.id, previousPrice: order.triggerPrice, nextPrice: price, previousQty: order.qty, nextQty: updatedOrder.qty, command });
         setRuleNotice(""); setSaveState("挂单价格已更新 · 将自动保存");
       }
       return true;
@@ -5204,49 +5771,13 @@ export function TrainingWorkbench() {
     }
   };
 
-  const evaluateEntryDiscipline = (expectedEntry: number, stopLoss: number | undefined, takeProfit: number | undefined, entryDraft: Decision) => {
-    const patternFilter = trainingTask?.patternFilter;
-    const currentPatternNames = patternFilter?.matchedPresetIds.length
-      ? patternFilter.matchedPresetIds.map((id) => {
-          const index = patternFilter.presetIds.indexOf(id);
-          return patternFilter.presetNames[index] ?? id;
-        })
-      : patternFilter?.presetNames ?? [];
-    const plannedRisk = stopLoss == null ? 0 : Math.abs(expectedEntry - stopLoss);
-    const plannedReward = takeProfit == null ? 0 : Math.abs(takeProfit - expectedEntry);
-    const sopInstrument = deriveSopInstrumentContext(
-      bars,
-      cursor,
-      instrument.timezone,
-      timeframe,
-      { market: instrument.market, entryPrice: expectedEntry, marketCap: instrument.marketCap },
-    );
-    const entryDecision = decisionForEntry(entryDraft, decisionSubmissions, currentBar!.timestamp);
-    return evaluateDisciplineGate({
-      strictModeEnabled: appSettingsRef.current.strictModeEnabled,
-      requirePretradePlan: appSettingsRef.current.requirePretradePlan,
-      requiredPretradeFields: appSettingsRef.current.requiredPretradeFields,
-      sopCheckEnabled: appSettingsRef.current.sopCheckEnabled,
-      personalSopCheckEnabled: appSettingsRef.current.personalSopCheckEnabled,
-      activePersonalSopRule: appSettingsRef.current.activePersonalSopRule,
-      scope: {
-        market: performanceMarketCode(instrument.market, instrument.id),
-        timeframe,
-        instrumentId: instrument.id,
-      },
-      decision: {
-        ...entryDecision,
-        score: decisionScore(entryDecision),
-      },
-      patterns: currentPatternNames,
-      instrument: sopInstrument,
-      riskReward: plannedRisk > 0 && plannedReward > 0 ? plannedReward / plannedRisk : undefined,
-    });
-  };
-
-  const queueOpenOrder = (side: "buy" | "sell", chartOrder?: { orderType: "limit" | "stop"; triggerPrice: number }) => {
+  const queueOpenOrder = (side: "buy" | "sell", chartOrder?: { orderType: "limit" | "stop"; triggerPrice: number; onQueued?: (order: PendingOrder) => void }) => {
     const entryDraft = currentEntryDecision;
     let qty = orderQty;
+    if (invalidFixedOrderQty) {
+      setRuleNotice("请输入有效的下单数量。");
+      return false;
+    }
     if (!currentBar || (positionSizeMode !== "risk-percent" && qty <= 0)
       || (!liveMode && (cursor >= (trainingTask?.endCursor ?? bars.length - 1) || trainingComplete))) return;
     const selectedOrderType: OrderType = chartOrder?.orderType ?? orderType;
@@ -5259,97 +5790,20 @@ export function TrainingWorkbench() {
       }, { action: "open", side, qty, orderType: selectedOrderType });
       return;
     }
-    const decisionStop = Number(entryDraft.stop);
     const decisionTargetPrice = Number(entryDraft.target);
-    const enteredStop = Number(orderStopLoss);
     const enteredTarget = Number(orderTakeProfit);
-    const stopLoss = Number.isFinite(enteredStop) && enteredStop > 0
-      ? enteredStop
-      : Number.isFinite(decisionStop) && decisionStop > 0 ? decisionStop : undefined;
-    const takeProfit = Number.isFinite(enteredTarget) && enteredTarget > 0
+    const stopLoss = effectiveOrderStop ?? inheritedStopFor(side, triggerPrice ?? currentBar.close, selectedOrderType);
+    const requestedTakeProfit = Number.isFinite(enteredTarget) && enteredTarget > 0
       ? enteredTarget
       : Number.isFinite(decisionTargetPrice) && decisionTargetPrice > 0 ? decisionTargetPrice : undefined;
-    const expectedEntry = triggerPrice ?? currentBar.close;
-    const protectiveError = entryProtectionError(side, expectedEntry, stopLoss, takeProfit);
-    const conditionalError = selectedOrderType === "market" ? "" : pendingPriceError(side, selectedOrderType, expectedEntry, sourceQuotePrice(side, currentBar.close, executionProfile.spreadBps, instrumentEconomics));
-    if (protectiveError || conditionalError) {
-      rejectOrderAttempt({
-        ok: false,
-        code: "invalid_protective_level",
-        message: protectiveError || conditionalError,
-      }, { action: "open", side, qty, stopLoss, takeProfit, expectedEntry });
-      return;
-    }
-    const riskSizing = positionSizeMode === "risk-percent"
-      ? stopLoss == null ? null : riskSizingFor(side, expectedEntry, stopLoss, selectedOrderType)
-      : null;
-    if (positionSizeMode === "risk-percent") {
-      if (stopLoss == null) {
-        rejectOrderAttempt({
-          ok: false,
-          code: "risk_sizing_requires_stop",
-          message: "风险百分比仓位必须先在图表选择止损价",
-        }, { action: "open", side, riskPercent });
-        return;
-      }
-      if (!riskSizing || riskSizing.quantity <= 0) {
-        rejectOrderAttempt({
-          ok: false,
-          code: "risk_budget_too_small",
-          message: "当前风险预算不足以满足最小下单数量，或止损方向无效",
-        }, { action: "open", side, riskPercent, stopLoss, expectedEntry });
-        return;
-      }
-      qty = riskSizing.quantity;
-    }
-    const disciplineGate = evaluateEntryDiscipline(expectedEntry, stopLoss, takeProfit, entryDraft);
-    if (!disciplineGate.allowed) {
-      const blockedMessage = disciplineGate.checks
-        .filter((check) => check.status === "blocked")
-        .map((check) => check.message)
-        .join("；");
-      setRuleNotice(blockedMessage || "当前开仓未通过交易纪律检查");
-      setSaveState("交易纪律已拦截开仓");
-      appendEvent("sop_entry_blocked", {
-        checks: disciplineGate.checks,
-        scope: { market: instrument.market, instrumentId: instrument.id, timeframe },
-        side,
-        expectedEntry,
-      }, currentBar.timestamp);
-      return;
-    }
-    const disciplineWarning = disciplineGate.checks
-      .filter((check) => check.status === "warning")
-      .map((check) => check.message)
-      .join("；");
-    const validation = validateOpenOrder(marketRules, side, qty);
-    if (!validation.ok) {
-      rejectOrderAttempt(validation, { action: "open", side, qty });
-      return;
-    }
-    const activeExecutionProfile = executionProfile;
-    const orderEconomics = marketRules.instrumentEconomics;
-    const marginMode = isMarginEconomics(orderEconomics);
-    const { entryFee, requiredOrderMargin, reservedMargin, reservedCash } = calculateOrderReservation(side, selectedOrderType, expectedEntry, qty, activeExecutionProfile, orderEconomics);
-    if (marginMode && (requiredOrderMargin == null || !Number.isFinite(entryFee))) {
-      rejectOrderAttempt({
-        ok: false,
-        code: "currency_conversion_unavailable",
-        message: "账户币种与交易品种无法自动换算，请在设置中填写报价币到账户币的换算率",
-      }, { action: "open", side, qty, accountCurrency: orderEconomics?.accountCurrency });
-      return;
-    }
-    const requiredBuyingPower = marginMode ? reservedMargin : reservedCash;
-    if (tradingMode === "capital" && requiredBuyingPower > availableBuyingPower + 0.000001) {
-      rejectOrderAttempt({
-        ok: false,
-        code: marginMode ? "insufficient_margin" : "insufficient_cash",
-        message: marginMode
-          ? `预计需要保证金及费用 ${requiredBuyingPower.toFixed(2)}，当前可用保证金仅 ${availableBuyingPower.toFixed(2)}`
-          : `预计需要 ${requiredBuyingPower.toFixed(2)}，当前可用资金仅 ${availableBuyingPower.toFixed(2)}`,
-      }, { action: "open", side, qty, availableBuyingPower });
-      return;
-    }
+    const checked = checkOpeningOrder({
+      side, qty, selectedOrderType, triggerPrice, stopLoss, takeProfit: requestedTakeProfit, entryDraft, barIndex: cursor,
+      positionSizeMode, riskPercent, availableBuyingPower, balanceForRisk: riskBalance,
+      riskProfile: liveMode && currentLiveExecutionAccount ? currentLiveExecutionAccount.executionProfile : executionProfile,
+    });
+    if (!checked) return;
+    qty = checked.qty;
+    const { expectedEntry, takeProfit, riskSizing, disciplineWarning, activeExecutionProfile, orderEconomics, reservedCash, reservedMargin } = checked;
     const protectiveDecisionId = !liveMode
       ? ensureProtectiveDecisionCard(stopLoss, takeProfit, "protective_levels_attached_to_order", entryDraft)
       : undefined;
@@ -5413,6 +5867,15 @@ export function TrainingWorkbench() {
       instrumentEconomics: orderEconomics,
       engineVersion: EXECUTION_ENGINE_VERSION,
     };
+    const consumeAcceptedStop = (accepted: PendingOrder | undefined) => {
+      if (!accepted?.stopLoss || activeOrderInstrumentRef.current !== instrument.id) return;
+      setOrderStopLoss(current => current === orderStopLoss ? consumeOrderStopDraft(current, accepted.stopLoss) : current);
+      const clearPlanStop = (current: Decision | null) =>
+        current && current === entryDraft && consumeOrderStopDraft(current.stop, accepted.stopLoss) !== current.stop
+          ? { ...current, stop: "" } : current;
+      setDecision(current => clearPlanStop(current) ?? current);
+      setDecisionDraftBeforeBackfill(clearPlanStop);
+    };
     if (liveMode) {
       setRuleNotice(disciplineWarning);
       if (currentLivePortfolio?.accountId && currentLiveAccount) {
@@ -5475,6 +5938,7 @@ export function TrainingWorkbench() {
           setPendingOrders(updatedPortfolio.pendingOrders ?? []);
           setExecutions(updatedPortfolio.executions ?? []);
           setOrderRejections(updatedPortfolio.orderRejections ?? []);
+          consumeAcceptedStop(updatedPortfolio.pendingOrders?.find(item => item.id === order.id));
           appendEvent("order_queued", {
             order: updatedPortfolio.pendingOrders?.find((item) => item.id === order.id) ?? order,
             marketRuleId: marketRules.id,
@@ -5562,6 +6026,7 @@ export function TrainingWorkbench() {
           setPendingOrders(updatedPortfolio.pendingOrders ?? []);
           setExecutions(updatedPortfolio.executions ?? []);
           setOrderRejections(updatedPortfolio.orderRejections ?? []);
+          consumeAcceptedStop(updatedPortfolio.pendingOrders?.find(item => item.id === order.id));
           appendEvent("order_queued", {
             order: updatedPortfolio.pendingOrders?.find((item) => item.id === order.id) ?? order,
             marketRuleId: marketRules.id,
@@ -5595,10 +6060,12 @@ export function TrainingWorkbench() {
       return true;
     }
     setPendingOrders((items) => [...items, order]);
+    chartOrder?.onQueued?.(order);
     if (protectiveDecisionId) {
       setDecision(current => current === entryDraft ? draftAfterDecisionSaved(current, entryDraft) : current);
       setDecisionDraftBeforeBackfill(current => current === entryDraft ? draftAfterDecisionSaved(current, entryDraft) : current);
     }
+    consumeAcceptedStop(order);
     setRuleNotice(disciplineWarning);
     appendEvent("order_queued", {
       order,
@@ -5939,7 +6406,7 @@ export function TrainingWorkbench() {
         return;
       }
     }
-    openPositions.forEach((position) => {
+    openPositionsAtCursor.forEach((position) => {
       const validation: RuleValidation = currentBar
         ? validateCloseOrder(marketRules, position, currentBar.timestamp, instrument.timezone)
         : { ok: false };
@@ -5949,7 +6416,7 @@ export function TrainingWorkbench() {
     setOrderPanelTab("pending");
   };
 
-  const cancelPendingOrder = (orderId: string) => {
+  const cancelPendingOrder = (orderId: string, options?: { pauseEma?: boolean }) => {
     const order = pendingOrders.find((item) => item.id === orderId);
     if (!order || protectionCommandLock.current) return false;
     if (liveMode) {
@@ -6024,8 +6491,12 @@ export function TrainingWorkbench() {
       observedAccountVersion: eventSequenceRef.current,
       orderId,
     });
-    setPendingOrders(cancelPendingOrderFromTradingCommand(pendingOrders, cancelCommand));
-    appendEvent("order_cancelled", { orderId, order, command: cancelCommand });
+    setPendingOrders(orders => cancelPendingOrderFromTradingCommand(orders, cancelCommand));
+    if (activeEmaOrder?.id === orderId) {
+      setEmaOrderRun(null);
+      setEmaOrderStatus(options?.pauseEma ? "已暂停，当前挂单已撤销。" : "已停止跟踪并撤单。");
+    }
+    appendEvent("order_cancelled", { orderId, order, command: cancelCommand, ...(options?.pauseEma && { reason: "ema_paused" }) });
     setSaveState("有未保存更改");
     return true;
   };
@@ -6131,7 +6602,6 @@ export function TrainingWorkbench() {
     setInitialCapital(trainingDefaults.initialCapital);
     setCashBalance(trainingDefaults.initialCapital);
     setExecutionProfile(appSettingsRef.current.executionProfile);
-    setOrderQty(configuredDefaultOrderQuantityForRequest(appSettingsRef.current, targetMarket, nextInstrumentId));
     setPositionSizeMode(appSettingsRef.current.positionSizeMode);
     setRiskPercent(appSettingsRef.current.riskPercent);
     setProtectionPriceSelection(null);
@@ -7108,7 +7578,6 @@ export function TrainingWorkbench() {
       setInitialCapital(liveDefaults.initialCapital);
       setCashBalance(liveDefaults.initialCapital);
       setExecutionProfile(appSettingsRef.current.executionProfile);
-      setOrderQty(configuredDefaultOrderQuantityForRequest(appSettingsRef.current, result.market, result.instrumentId));
       setPositionSizeMode("fixed");
       setRiskPercent(appSettingsRef.current.riskPercent);
       setProtectionPriceSelection(null);
@@ -7313,8 +7782,8 @@ export function TrainingWorkbench() {
     openLiveScanResult(results[nextIndex], nextIndex, "scan");
   };
 
-  const resetTraining = () => {
-    if (rewindLocked) return;
+  const startReplacementTraining = () => {
+    if (trainingTask?.randomRun) return;
     saveCompletedTrainingRef.current = false;
     setShowRandomComplete(false);
     setTrainingNavigatorActive(false);
@@ -7345,7 +7814,7 @@ export function TrainingWorkbench() {
     setDecisionTarget(null);
     setEditingDecisionId("");
     setDecisionDraftBeforeBackfill(null);
-    setOrderQty(configuredDefaultOrderQuantity(appSettingsRef.current, instrument.market, instrument.id, marketRules));
+    setFixedOrderQuantity({});
     setPositionSizeMode(appSettingsRef.current.positionSizeMode);
     setRiskPercent(appSettingsRef.current.riskPercent);
     setCashBalance(initialCapital);
@@ -7375,6 +7844,10 @@ export function TrainingWorkbench() {
       initialCapital,
     })]);
     setSaveState("新训练 · 尚未保存");
+  };
+
+  const resetTraining = () => {
+    if (!rewindLocked) startReplacementTraining();
   };
 
   const saveSession = async () => {
@@ -7443,7 +7916,7 @@ export function TrainingWorkbench() {
   const resumeSession = (
     session: TrainingSession,
     preview = false,
-    navigatorSessions?: TrainingSession[],
+    navigatorSessions?: ReviewSessionHeader[],
     previewKind?: RestorePreviewKind,
   ) => {
     try {
@@ -7455,7 +7928,7 @@ export function TrainingWorkbench() {
         setTrainingNavigatorActive(false);
       } else {
         const sessions = navigatorSessions.some((item) => item.id === session.id)
-          ? navigatorSessions
+          ? navigatorSessions.map((item) => item.id === session.id ? session : item)
           : [session, ...navigatorSessions];
         setTrainingNavigatorSessions(sessions);
         setTrainingNavigatorIndex(Math.max(0, sessions.findIndex((item) => item.id === session.id)));
@@ -7463,8 +7936,10 @@ export function TrainingWorkbench() {
       }
       setReviewedSession(null);
       queueRestore({ ...session, state, preview, previewKind: resolvedPreviewKind });
+      return true;
     } catch {
       setImportStatus(preview ? "这条训练记录不完整，无法查看训练。" : "这条训练记录不完整，暂时无法恢复。");
+      return false;
     }
   };
 
@@ -7481,7 +7956,7 @@ export function TrainingWorkbench() {
     const nextIndex = (trainingNavigatorIndex + direction + trainingNavigatorSessions.length) % trainingNavigatorSessions.length;
     const nextSession = trainingNavigatorSessions[nextIndex];
     if (!nextSession) return;
-    resumeSession(nextSession, false, trainingNavigatorSessions);
+    void openReviewHistoryRecord(nextSession, "resume", trainingNavigatorSessions);
   };
 
   const viewCompletedTraining = () => {
@@ -7490,9 +7965,9 @@ export function TrainingWorkbench() {
     setQuickRandomError("");
   };
 
-  const deleteTrainingSessions = async (summaries: TrainingSessionSummary[], emptyOnly = false) => {
+  const deleteTrainingSessions = async (summaries: { session: ReviewSessionHeader; hasMeaningfulActivity?: boolean }[], emptyOnly = false) => {
     if (sessionCleanupRunningRef.current) return;
-    const candidates = summaries.filter((summary) => !emptyOnly || !summary.hasMeaningfulActivity);
+    const candidates = summaries.filter((summary) => !emptyOnly || summary.hasMeaningfulActivity === false);
     if (!candidates.length) return;
     const scope = emptyOnly ? "当前筛选中没有操作和决策的" : "选中的";
     const activeWarning = candidates.some((summary) => summary.session.id === sessionId)
@@ -7500,10 +7975,16 @@ export function TrainingWorkbench() {
     if (!window.confirm(`确定将${scope} ${candidates.length} 场训练移入回收站吗？${activeWarning}移入后仍可在回收站恢复。`)) return;
     sessionCleanupRunningRef.current = true;
     const candidateIds = new Set(candidates.map((summary) => summary.session.id));
+    const removedSummaries = sessionSummaries.filter((summary) => candidateIds.has(summary.session.id));
+    if (reviewDetailStatus && candidateIds.has(reviewDetailStatus.id)) {
+      reviewDetailLoadRef.current?.abort();
+      setReviewDetailStatus(null);
+    }
+    setReviewHistoryHeaders((items) => items.filter((header) => !candidateIds.has(header.id)));
     setEmptySessionCleanupRunning(true);
     setSessionSummaries((items) => items.filter((summary) => !candidateIds.has(summary.session.id)));
     const deletedIds = new Set<string>();
-    const failedSummaries: TrainingSessionSummary[] = [];
+    const failedSummaries: ReviewSessionHeader[] = [];
     for (let index = 0; index < candidates.length; index += 1) {
       const candidate = candidates[index];
       setSessionCleanupStatus(`正在清理训练（${index + 1}/${candidates.length}）…`);
@@ -7511,14 +7992,16 @@ export function TrainingWorkbench() {
         await reviewGateway.deleteSession(candidate.session.id);
         deletedIds.add(candidate.session.id);
       } catch {
-        failedSummaries.push(candidate);
+        failedSummaries.push(candidate.session);
       }
     }
 
     if (failedSummaries.length) {
       setSessionSummaries((items) => (
-        [...items, ...failedSummaries].sort((left, right) => compareTrainingSessionSummariesByCreatedAt(left, right))
+        [...items, ...removedSummaries.filter((summary) => !deletedIds.has(summary.session.id))]
+          .sort(compareTrainingSessionSummariesByCreatedAt)
       ));
+      setReviewHistoryHeaders((items) => [...items, ...failedSummaries].sort(compareTrainingSessionsByCreatedAt));
       setSessionCleanupStatus(`已清理 ${deletedIds.size} 场，另有 ${failedSummaries.length} 场未能移入回收站，请稍后重试。`);
     } else {
       setSessionCleanupStatus(`已将 ${deletedIds.size} 场训练移入回收站。`);
@@ -7529,13 +8012,14 @@ export function TrainingWorkbench() {
     const localDraft = settingsGateway.loadLastDraft<{ id?: string }>();
     if (localDraft?.id && deletedIds.has(localDraft.id)) settingsGateway.removeLastDraft();
     if (deletedIds.has(sessionId)) {
-      resetTraining();
+      startReplacementTraining();
       setSessionCleanupStatus(failedSummaries.length
         ? `原训练已移入回收站；已清理 ${deletedIds.size} 场，另有 ${failedSummaries.length} 场失败。`
         : "原训练已移入回收站，已开始一场新的空白训练");
     }
     sessionCleanupRunningRef.current = false;
     setEmptySessionCleanupRunning(false);
+    setReviewHistoryRevision((revision) => revision + 1);
   };
 
   const updateDecision = (field: keyof Decision, value: string | string[]) => {
@@ -7663,8 +8147,9 @@ export function TrainingWorkbench() {
     setSelectedDecisionId("");
     setPlaying(false);
     setSaveState("正在补写历史 K 线决策");
+    revealDecision();
     if (!options?.preserveChartViewport) requestAnimationFrame(() => decisionPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
-  }, [bars, chartTimeframe, cursor, decision, decisionDraftBeforeBackfill, decisionTarget, editingDecisionId, instrument.id, instrument.market, instrument.timezone, orderStopLoss, orderTakeProfit, showingCanonicalChart]);
+  }, [bars, chartTimeframe, cursor, decision, revealDecision, decisionTarget, editingDecisionId, instrument.id, instrument.market, instrument.timezone, orderStopLoss, orderTakeProfit, showingCanonicalChart]);
 
   const cancelDecisionBackfill = () => {
     if (decisionDraftBeforeBackfill) setDecision(decisionDraftBeforeBackfill);
@@ -7689,6 +8174,7 @@ export function TrainingWorkbench() {
       ...decision,
       reasons: [...decision.reasons],
     });
+    setSelectedTradeId('');
     setEditingDecisionId(submission.id);
     setDecision({ ...submission.decision, reasons: [...submission.decision.reasons] });
     setDecisionTarget({
@@ -7701,12 +8187,32 @@ export function TrainingWorkbench() {
     setDrawingRequest(null);
     setPlaying(false);
     setSaveState("正在编辑事前决策");
+    revealDecision();
     if (!options?.preserveChartViewport) requestAnimationFrame(() => decisionPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
-  }, [bars, cursor, decision, decisionDraftBeforeBackfill]);
+  }, [bars, cursor, decision, decisionDraftBeforeBackfill, revealDecision]);
 
   const deleteDecision = (submission: DecisionSubmission) => {
-    if (!window.confirm("确定删除这份决策吗？删除后会从盘面标记和复盘记录中移除，但删除事件仍会保留在训练审计日志中。")) return;
+    if (!window.confirm("确定删除这份决策吗？关联的多空仓位绘图将一并删除。决策会从盘面标记和复盘记录中移除，但删除事件仍会保留在训练审计日志中。")) return;
+    const prune = (items: PersistedDrawing[]) => withoutDecisionPositions(items, decisionSubmissions, submission.id);
+    const remaining = prune(drawings);
+    setDrawingUndoStack(history => history.map(prune));
+    setDrawingRedoStack(history => history.map(prune));
+    if (remaining.length !== drawings.length) {
+      setDrawings(remaining);
+      setDrawingsRestoreNonce(n => n + 1);
+      if (!remaining.some(item => item.id === selectedDrawingId)) setSelectedDrawingId("");
+      appendEvent("drawings_changed", { action: "change", drawings: remaining });
+    }
     setDecisionSubmissions((items) => removeDecisionRecord(items, submission.id));
+    if (!liveMode && !trashPreview) {
+      const primaryLinks = new Map<string, string>();
+      for (const position of positions) {
+        if (position.decisionSubmissionId !== submission.id) continue;
+        const next = tradeDecisionLinks.get(position.id)?.find(id => id !== submission.id);
+        primaryLinks.set(position.id, next ?? DECISION_TRADE_UNLINKED);
+      }
+      if (primaryLinks.size) updateDecisionTradePrimaryLinks(primaryLinks);
+    }
     if (editingDecisionId === submission.id) {
       cancelDecisionBackfill();
     }
@@ -7722,10 +8228,84 @@ export function TrainingWorkbench() {
   };
 
   const selectDecisionForEditing = (id: string) => {
+    setSelectedTradeId("");
     const submission = decisionSubmissions.find(item => item.id === id);
     if (submission) editDecision(submission, { preserveChartViewport: true });
   };
   const locateDecision = (record: DecisionRecord) => { openReviewEvidence(record.barTimestamp, "计划"); selectDecisionForEditing(record.id); };
+
+  const selectChartTrade = (id: string, event: "entry" | "exit" = "entry", rewind = false) => {
+    const pending = pendingOrders.find(order => order.positionId === id);
+    const position = positions.find(position => position.id === id) ?? (pending ? { entryTimestamp: pending.createdAt, exitTimestamp: undefined } : undefined);
+    if (!position) return;
+    if (editingDecisionId) cancelDecisionBackfill();
+    const timestamp = event === "exit" ? position.exitTimestamp ?? position.entryTimestamp : position.entryTimestamp;
+    setSelectedDecisionId("");
+    setSelectedTradeId(id);
+    setPlaying(false);
+    if (rewind) openReviewEvidence(timestamp, event === "exit" ? "平仓" : "开仓");
+    else setReplayEvidenceFocus(previous => ({ timestamp, sessionId, cursor, tradeId: id, nonce: (previous?.nonce ?? 0) + 1 }));
+  };
+
+  const exitTradeInspection = () => {
+    if (editingDecisionId) cancelDecisionBackfill();
+    setSelectedTradeId('');
+    setSelectedDecisionId('');
+    setReplayEvidenceFocus(null);
+  };
+
+  const linkDecisionPositions = (submissionId: string, positionIds: string[]) => {
+    const ids = new Set(positionIds);
+    setPositions(items => items.map(position => ids.has(position.id) && !position.decisionSubmissionId
+      ? { ...position, decisionSubmissionId: submissionId }
+      : position));
+    setExecutions(items => items.map(execution => ids.has(execution.positionId) && !execution.decisionSubmissionId
+      ? { ...execution, decisionSubmissionId: submissionId }
+      : execution));
+  };
+
+  const updateDecisionTradePrimaryLinks = (primaryLinks: ReadonlyMap<string, string>) => {
+    setPositions(items => items.map(position => {
+      const decisionSubmissionId = primaryLinks.get(position.id);
+      return decisionSubmissionId === undefined ? position : { ...position, decisionSubmissionId };
+    }));
+    setExecutions(items => items.map(execution => {
+      const decisionSubmissionId = primaryLinks.get(execution.positionId);
+      return decisionSubmissionId === undefined ? execution : { ...execution, decisionSubmissionId };
+    }));
+  };
+
+  const changeDecisionTradeLink = (positionId: string, link: boolean) => {
+    if (!canLinkDecisionTrade || !activeDecisionSubmission) return;
+    const previous = tradeDecisionLinks.get(positionId);
+    if (!previous) return;
+    const submissionId = activeDecisionSubmission.id;
+    if (previous.includes(submissionId) === link) {
+      if (link) setSaveState("这笔交易已关联当前计划");
+      return;
+    }
+    const decisionSubmissionIds = link ? [...previous, submissionId] : previous.filter(id => id !== submissionId);
+    if (decisionSubmissionIds[0] !== previous[0]) {
+      updateDecisionTradePrimaryLinks(new Map([[positionId, decisionSubmissionIds[0] ?? DECISION_TRADE_UNLINKED]]));
+    }
+    const event = appendEvent(link ? "decision_trade_linked" : "decision_trade_unlinked", { submissionId, positionId, decisionSubmissionIds });
+    if (link) { setSelectedDecisionId(""); setSelectedTradeId(""); setReplayEvidenceFocus(null); }
+    pendingTradeLinkSaveRef.current = event.id;
+    setSaveState("正在保存交易关联…");
+  };
+
+  const prepareTradeSelection = () => {
+    setPlaying(false);
+    setDrawingRequest(null);
+    setDrawingTextTool(null);
+    setProtectionPriceSelection(null);
+    chartAreaRef.current?.scrollIntoView({ block: "nearest" });
+  };
+
+  const beginDecisionTradeSelection = () => {
+    prepareTradeSelection();
+    setTradeLinkTarget(tradeLinkScope);
+  };
 
   const submitDecision = () => {
     const editingSubmission = editingDecisionId
@@ -7787,15 +8367,7 @@ export function TrainingWorkbench() {
       ? backfillCandidates.map((position) => position.id)
       : [];
     setDecisionSubmissions((items) => commitDecisionRecord(items, submission).records);
-    if (associatedBackfillPositionIds.length) {
-      const associatedIds = new Set(associatedBackfillPositionIds);
-      setPositions((items) => items.map((position) => associatedIds.has(position.id)
-        ? { ...position, decisionSubmissionId: submission.id }
-        : position));
-      setExecutions((items) => items.map((execution) => associatedIds.has(execution.positionId)
-        ? { ...execution, decisionSubmissionId: submission.id }
-        : execution));
-    }
+    if (associatedBackfillPositionIds.length) linkDecisionPositions(submission.id, associatedBackfillPositionIds);
     setSelectedDecisionId("");
     appendEvent("decision_submitted", {
       submissionId: submission.id,
@@ -7826,8 +8398,42 @@ export function TrainingWorkbench() {
       if (!state) throw new Error("invalid session");
       setReviewedSession({ session, state });
       if (openReview) setView("review");
+      return true;
     } catch {
       setImportStatus("这条训练记录不完整，无法查看复盘。");
+      return false;
+    }
+  };
+
+  const openReviewHistoryRecord = async (
+    header: ReviewSessionHeader,
+    action: "review" | "resume",
+    navigatorSessions?: ReviewSessionHeader[],
+  ) => {
+    reviewDetailLoadRef.current?.abort();
+    const controller = new AbortController();
+    reviewDetailLoadRef.current = controller;
+    setReviewDetailStatus({ id: header.id });
+    try {
+      const session = "stateJson" in header && typeof header.stateJson === "string"
+        ? { ...header, stateJson: header.stateJson }
+        : await reviewGateway.loadSessionDetail(header.id, controller.signal);
+      if (controller.signal.aborted) return;
+      const opened = action === "review" ? inspectSession(session, view === "performance") : resumeSession(session, false, navigatorSessions);
+      if (!opened) throw new Error("这条训练记录不完整。");
+      setReviewDetailStatus(null);
+    } catch {
+      if (!controller.signal.aborted) {
+        setReviewDetailStatus({
+          id: header.id,
+          error: action === "review" ? "复盘记录读取失败，请重新选择这场训练。" : "训练记录读取失败，请再次点击继续训练。",
+        });
+      }
+    } finally {
+      if (reviewDetailLoadRef.current === controller) {
+        reviewDetailLoadRef.current = null;
+        if (controller.signal.aborted) setReviewDetailStatus(null);
+      }
     }
   };
 
@@ -7872,26 +8478,36 @@ export function TrainingWorkbench() {
     }
     setPlaying(false);
     setSelectedDecisionId("");
-    setCursor(targetCursor);
+    if (!liveMode && rewindLocked && targetCursor < cursor) {
+      setReplayEvidenceFocus((previous) => ({ timestamp, sessionId, cursor, nonce: (previous?.nonce ?? 0) + 1 }));
+    } else {
+      setCursor(targetCursor);
+    }
     setView("replay");
-    setSaveState(`已跳到${label} K 线`);
+    setSaveState(`已定位${label} K 线`);
   };
 
 
   const syncDrawingProtection = (nextDrawings: PersistedDrawing[]) => {
     const protection = decisionProtectionFromDrawings(drawings, nextDrawings);
-    if (!protection) return;
+    if (!protection) return nextDrawings;
+    const linkDrawing = (decisionSubmissionId?: string) => {
+      const position = nextDrawings.findLast(item => item.name === 'trainingPosition' && item.points.length >= 3);
+      return decisionSubmissionId && position ? nextDrawings.map(item => item === position
+        ? { ...item, extendData: { ...item.extendData as object, decisionSubmissionId } } : item) : nextDrawings;
+    };
     const stop = protection.stop?.toFixed(instrument.pricePrecision) ?? '', target = protection.target?.toFixed(instrument.pricePrecision) ?? '';
-    if (decisionTarget) { setDecision(current => ({ ...current, stop, target })); setSaveState('计划保护价已更新 · 保存后生效'); return; }
+    if (decisionTarget) { setDecision(current => ({ ...current, stop, target })); setSaveState('计划保护价已更新 · 保存后生效'); return linkDrawing(editingDecisionId); }
     setOrderStopLoss(stop); setOrderTakeProfit(target);
     setDecision(current => ({ ...current, stop, target }));
-    if (protection.stop != null || protection.target != null) ensureProtectiveDecisionCard(protection.stop, protection.target, 'protective_levels_drawn_on_chart');
+    const linkedId = protection.stop != null || protection.target != null ? ensureProtectiveDecisionCard(protection.stop, protection.target, 'protective_levels_drawn_on_chart') : undefined;
     setSaveState(protection.stop != null || protection.target != null ? '图表仓位目标与止损已同步' : '图表仓位已删除，目标与止损已清空');
+    return linkDrawing(linkedId);
   };
 
   const handleDrawingsChange = (nextDrawings: PersistedDrawing[]) => {
     if (drawingsEqual(drawings, nextDrawings)) return;
-    syncDrawingProtection(nextDrawings);
+    nextDrawings = syncDrawingProtection(nextDrawings);
     setDrawingUndoStack((history) => [...history, drawings].slice(-60));
     setDrawingRedoStack([]);
     setDrawings(nextDrawings);
@@ -7903,52 +8519,30 @@ export function TrainingWorkbench() {
 
   const handleChartDrawingsChange = (nextDrawings: PersistedDrawing[]) => {
     if (showingCanonicalChart) { handleDrawingsChange(nextDrawings); return; }
-    handleDrawingsChange(nextDrawings.map(drawing => {
-      const previous = drawings.find(item => item.id === drawing.id);
-      const previousView = chartDrawings.find(item => item.id === drawing.id);
-      const mapped = remapReplayDrawingPoints(drawing, chartBars, bars, 0, snapshotDataIndexOffset);
-      return { ...mapped, points: mapped.points.map((point, index) => {
-        const before = previousView?.points[index], after = drawing.points[index];
-        return before && previous?.points[index] && before.timestamp === after.timestamp
-          && before.dataIndex === after.dataIndex && before.value === after.value ? previous.points[index] : point;
-      }) };
-    }));
+    handleDrawingsChange(remapReplayDrawingEdits(nextDrawings, drawings, chartDrawings, chartBars, bars, snapshotDataIndexOffset));
   };
 
   const beginDrawing = (tool: DrawingTool) => {
+    drawingPicker.selection?.cancel();
     setProtectionPriceSelection(null);
     setDrawingGroupOpen("");
     setSelectedDrawingId("");
-    if (tool.name === "trainingTextBox") {
+    if (drawingRequiresContentBeforePlacement(tool.name)) {
+      setDrawingText("");
       setDrawingRequest(null);
-      setDrawingTextOpen(true);
+      setDrawingTextTool(tool);
       return;
     }
-    setDrawingTextOpen(false);
-    setDrawingRequest((request) => ({
-      name: tool.name,
-      nonce: (request?.nonce ?? 0) + 1,
-      mode: drawingMagnetMode,
-      styles: drawingVisualStyles(undefined, drawingColor, drawingLineWidth),
-      extendData: { toolLabel: tool.label, toolKind: tool.kind ?? "drawing" },
-    }));
+    setDrawingTextTool(null);
+    setDrawingRequest(request => createDrawingRequest(tool, (request?.nonce ?? 0) + 1, drawingMagnetMode, drawingColor, drawingLineWidth));
   };
 
   const beginTextDrawing = () => {
     const text = drawingText.trim();
-    if (!text) return;
-    setDrawingTextOpen(false);
+    if (!text || !drawingTextTool) return;
+    setDrawingTextTool(null);
     setSelectedDrawingId("");
-    setDrawingRequest((request) => ({
-      name: "trainingTextBox",
-      nonce: (request?.nonce ?? 0) + 1,
-      mode: "normal",
-      styles: {
-        ...drawingVisualStyles(undefined, drawingColor, drawingLineWidth),
-        text: { color: drawingColor, size: 18 },
-      },
-      extendData: { toolLabel: "文字标记", toolKind: "text", text },
-    }));
+    setDrawingRequest(request => createDrawingRequest(drawingTextTool, (request?.nonce ?? 0) + 1, drawingMagnetMode, drawingColor, drawingLineWidth, text));
   };
 
   const updateDrawing = (drawingId: string, updates: Partial<PersistedDrawing>) => {
@@ -7961,41 +8555,6 @@ export function TrainingWorkbench() {
     handleDrawingsChange(drawings.filter((drawing) => drawing.id !== drawingId));
     setSelectedDrawingId("");
     setDrawingsRestoreNonce((nonce) => nonce + 1);
-  };
-
-  const updateDrawingVisualStyle = (drawingId: string, color: string, size: number) => {
-    const selected = drawings.find((drawing) => drawing.id === drawingId);
-    if (!selected) return;
-    const styles = drawingVisualStyles(selected.styles, color, size);
-    updateDrawing(drawingId, { styles });
-    setDrawingRequest(request => request?.name === selected.name ? { ...request, styles } : request);
-  };
-
-  const updateDrawingTextSize = (drawingId: string, size: number) => {
-    const selected = drawings.find((drawing) => drawing.id === drawingId);
-    if (!selected) return;
-    const existing = selected.styles && typeof selected.styles === "object"
-      ? selected.styles as Record<string, unknown>
-      : {};
-    const existingText = existing.text && typeof existing.text === "object"
-      ? existing.text as Record<string, unknown>
-      : {};
-    const existingData = selected.extendData && typeof selected.extendData === "object"
-      ? selected.extendData as Record<string, unknown>
-      : {};
-    updateDrawing(drawingId, {
-      styles: { ...existing, text: { ...existingText, size } },
-      extendData: { ...existingData, textBaseSize: size },
-    });
-  };
-
-  const updateDrawingTextContent = (drawingId: string, text: string) => {
-    const selected = drawings.find((drawing) => drawing.id === drawingId);
-    if (!selected) return;
-    const existing = selected.extendData && typeof selected.extendData === "object"
-      ? selected.extendData as Record<string, unknown>
-      : {};
-    updateDrawing(drawingId, { extendData: { ...existing, text } });
   };
 
   const undoDrawing = () => {
@@ -8021,51 +8580,37 @@ export function TrainingWorkbench() {
   };
 
   const selectedDrawing = drawings.find((drawing) => drawing.id === selectedDrawingId) ?? null;
-  const selectedDrawingStyles = selectedDrawing?.styles && typeof selectedDrawing.styles === "object"
-    ? selectedDrawing.styles as {
-      line?: { color?: string; size?: number };
-      rect?: { borderColor?: string; borderSize?: number };
-      text?: { color?: string; size?: number };
-    }
-    : {};
-  const selectedDrawingColor = selectedDrawing?.name === "trainingTextBox"
-    ? selectedDrawingStyles.text?.color ?? selectedDrawingStyles.line?.color ?? drawingColor
-    : selectedDrawingStyles.line?.color ?? selectedDrawingStyles.rect?.borderColor ?? drawingColor;
-  const selectedDrawingWidth = selectedDrawing?.name === "trainingRectangle"
-    ? selectedDrawingStyles.rect?.borderSize ?? selectedDrawingStyles.line?.size ?? drawingLineWidth
-    : selectedDrawingStyles.line?.size ?? drawingLineWidth;
-  const selectedDrawingTextSize = selectedDrawingStyles.text?.size ?? 18;
-  const selectedDrawingText = selectedDrawing?.extendData && typeof selectedDrawing.extendData === "object"
-    ? String((selectedDrawing.extendData as { text?: unknown }).text ?? "")
-    : "";
-  const selectedDrawingInputColor = /^#[0-9a-f]{6}$/i.test(selectedDrawingColor) ? selectedDrawingColor : drawingColor;
+  const drawingScope = view === "replay" && chartTrainingInteractive && !liveMode && !trashPreview && !loading && !pickingDecisionTrade
+    ? JSON.stringify([sessionId, instrument.id, chartTimeframe]) : "";
+  const drawingPicker = useDrawingTradePicker(drawingScope, drawings, (id, extendData) => {
+    updateDrawing(id, { extendData });
+    setSelectedDrawingId("");
+    setSelectedTradeId("");
+    setReplayEvidenceFocus(null);
+    return true;
+  });
 
   const loadCoverage = useCallback(async () => {
-    const requestId = ++coverageLoadRef.current;
-    setCoverageLoading(true);
+    const request = activeCoverageRef.current;
+    coverageLoadRef.current?.abort();
+    const controller = new AbortController();
+    coverageLoadRef.current = controller;
+    setCoverageError("");
     try {
-      const data = await marketDataGateway.loadCoverage<{
-        coverage: Coverage[];
-        total: number;
-        summary: { barCount: number; timeframeCount: number; hasNonSampleData?: boolean };
-      }>(coveragePage, coveragePageSize, coverageQuery, dataMarket);
-      if (requestId !== coverageLoadRef.current || activeDataMarketRef.current !== dataMarket) return;
-      setCoverage(data.coverage);
-      setSelectedCoverageKeys([]);
-      setCoverageTotal(data.total);
-      setCoverageSummary({
-        barCount: Number(data.summary.barCount ?? 0),
-        timeframeCount: Number(data.summary.timeframeCount ?? 0),
-        hasNonSampleData: Boolean(data.summary.hasNonSampleData),
-      });
+      const data = await marketDataGateway.loadCoverage<CoverageResponse>(
+        request.page, coveragePageSize, request.query, request.market, controller.signal,
+      );
+      if (controller.signal.aborted || activeCoverageRef.current !== request) return;
+      setCoverageResult({ ...data, scope: request.scope, page: request.page });
+      const keys = new Set(data.coverage.map(coverageKey));
+      setSelectedCoverageKeys(current => current.filter(key => keys.has(key)));
     } catch {
-      // The database page keeps its current rows while the data service recovers.
-    } finally {
-      if (requestId === coverageLoadRef.current && activeDataMarketRef.current === dataMarket) setCoverageLoading(false);
+      if (!controller.signal.aborted && activeCoverageRef.current === request) setCoverageError(request.scope);
     }
-  }, [coveragePage, coverageQuery, dataMarket, marketDataGateway]);
+  }, [marketDataGateway]);
 
   const deleteSelectedCoverage = async () => {
+    if (coverageDeleting) return;
     const selected = coverage.filter((item) => selectedCoverageKeys.includes(coverageKey(item)));
     if (!selected.length) return;
     const localCount = new Set(
@@ -8075,7 +8620,7 @@ export function TrainingWorkbench() {
       ? `\n\n其中包含 ${localCount} 个本机 A 股品种。本机周线/月线由日线生成，删除任一周期会同时删除该品种的日线和聚合周期。`
       : "";
     if (!window.confirm(`确定删除选中的 ${selected.length} 条数据记录？训练快照会保留，但当前行情库数据将被删除。${explanation}`)) return;
-    setCoverageLoading(true);
+    setCoverageDeleting(true);
     try {
       const result = await marketDataGateway.deleteCoverage<{
         deletedRows?: number;
@@ -8093,7 +8638,7 @@ export function TrainingWorkbench() {
     } catch (error) {
       setImportStatus(error instanceof Error ? error.message : "删除失败");
     } finally {
-      setCoverageLoading(false);
+      setCoverageDeleting(false);
     }
   };
 
@@ -8198,7 +8743,7 @@ export function TrainingWorkbench() {
     }
   };
 
-  const buildSessionSummary = useCallback((session: TrainingSession): TrainingSessionSummary | null => {
+  const buildSessionSummary = useCallback((session: TrainingSession, hasRecordedActivity = false): TrainingSessionSummary | null => {
     try {
       const state = parseTrainingState(JSON.parse(session.stateJson));
       if (!state) return null;
@@ -8235,7 +8780,7 @@ export function TrainingWorkbench() {
         const explicitlyLinkedDecision = position.decisionSubmissionId
           ? decisionsById.get(position.decisionSubmissionId)
           : undefined;
-        const attributedDecision = explicitlyLinkedDecision
+        const attributedDecision = position.decisionSubmissionId === DECISION_TRADE_UNLINKED ? undefined : explicitlyLinkedDecision
           ?? decisionsBeforeEntry
             .filter((submission) => !submission.backfilled)
             .at(-1)
@@ -8283,7 +8828,7 @@ export function TrainingWorkbench() {
       const summary: TrainingSessionSummary = {
         session,
         state,
-        hasMeaningfulActivity: hasMeaningfulTrainingActivity({
+        hasMeaningfulActivity: hasRecordedActivity || hasMeaningfulTrainingActivity({
           positions: state.positions,
           pendingOrders: state.pendingOrders,
           executions: state.executions,
@@ -8327,23 +8872,19 @@ export function TrainingWorkbench() {
     const requestId = sessionSummaryLoadRef.current.id + 1;
     const controller = new AbortController();
     sessionSummaryLoadRef.current = { id: requestId, controller };
+    const isCurrent = () => !controller.signal.aborted && sessionSummaryLoadRef.current.id === requestId;
     try {
       const sessions = await reviewGateway.loadSessions<TrainingSession>(includeAll, controller.signal);
       const result = await buildReviewSessionSummariesInBatches(
         [...sessions].sort(compareTrainingSessionsByCreatedAt),
         buildSessionSummary,
-        {
-          batchSize: REVIEW_SESSION_SUMMARY_BATCH_SIZE,
-          shouldCancel: () => controller.signal.aborted,
-        },
+        { batchSize: REVIEW_SESSION_SUMMARY_BATCH_SIZE, shouldCancel: () => !isCurrent() },
       );
-      if (controller.signal.aborted || result.status !== "completed" || sessionSummaryLoadRef.current.id !== requestId) return;
+      if (!isCurrent() || result.status !== "completed") return;
       setSessionSummaries(result.summaries);
       sessionSummariesReadyRef.current = includeAll ? "all" : "recent";
     } catch {
-      if (!controller.signal.aborted) {
-        // Review data is optional for the replay shell; retain the current list on a transient failure.
-      }
+      // Performance and training setup retain their cached records on transient failures.
     } finally {
       if (sessionSummaryLoadRef.current.id === requestId) {
         sessionSummaryLoadRef.current.controller = null;
@@ -8351,12 +8892,82 @@ export function TrainingWorkbench() {
     }
   }, [buildSessionSummary, reviewGateway]);
 
-  const needsSnapshotTradeContexts = view === "performance"
-    && (performanceSection === "training" || performanceSection === "sop");
+  const loadReviewHistory = useCallback(async () => {
+    if (sessionCleanupRunningRef.current) return;
+    reviewHistoryLoadRef.current?.abort();
+    const controller = new AbortController();
+    reviewHistoryLoadRef.current = controller;
+    const { signal } = controller;
+    setReviewHistoryStatus("loading");
+    try {
+      let headers = await reviewGateway.loadHistoryHeaders(signal);
+      if (signal.aborted || sessionCleanupRunningRef.current) return;
+      setReviewHistoryHeaders(headers);
+      const checkpoint = await reviewGateway.loadHistoryCheckpoint(headers, signal).catch(() => null);
+      if (signal.aborted) return;
+      const cached = reviewHistorySummariesRef.current;
+      const summaries = new Map<string, TrainingSessionSummary>();
+      for (const header of headers) {
+        const summary = cached.get(header.id);
+        if (summary?.session.updatedAt === header.updatedAt) summaries.set(header.id, summary);
+      }
+      if (checkpoint && !sessionCleanupRunningRef.current) {
+        const { header, overview } = checkpoint;
+        const summary = buildSessionSummary({ ...header, stateJson: overview.stateJson }, overview.hasRecordedActivity);
+        if (summary) {
+          headers = [...headers.filter(item => item.id !== header.id), header].sort(compareTrainingSessionsByCreatedAt);
+          summaries.set(header.id, summary);
+          setReviewHistoryHeaders(headers);
+        }
+      }
+      const publishSummaries = () => {
+        const snapshot = new Map(summaries);
+        reviewHistorySummariesRef.current = snapshot;
+        setReviewHistorySummaries(snapshot);
+      };
+      publishSummaries();
+      const pending = headers.filter(header => !summaries.has(header.id));
+      let incomplete = false;
+      for (let offset = 0; offset < pending.length;) {
+        const batch = pending.slice(offset, offset + (offset === 0 ? 1 : REVIEW_OVERVIEW_BATCH_SIZE));
+        offset += batch.length;
+        const overviews = await reviewGateway.loadHistoryOverviews(batch.map(header => header.id), signal).catch(() => null);
+        if (signal.aborted) return;
+        if (!overviews) {
+          incomplete = true;
+          break;
+        }
+        const byId = new Map(batch.map(header => [header.id, header]));
+        for (const overview of overviews) {
+          const header = byId.get(overview.id);
+          if (!header || header.updatedAt !== overview.updatedAt) continue;
+          const summary = buildSessionSummary({ ...header, stateJson: overview.stateJson }, overview.hasRecordedActivity);
+          if (summary) summaries.set(header.id, summary);
+        }
+        incomplete ||= batch.some(header => !summaries.has(header.id));
+        publishSummaries();
+      }
+      setReviewHistoryStatus(incomplete ? "error" : "ready");
+    } catch {
+      if (!signal.aborted) setReviewHistoryStatus("error");
+    }
+  }, [buildSessionSummary, reviewGateway]);
+
+  const trainingHistoryRows = useMemo(() => reviewHistoryHeaders.map((session) => {
+    const cached = reviewHistorySummaries.get(session.id);
+    return { session, summary: cached?.session.updatedAt === session.updatedAt ? cached : undefined };
+  }), [reviewHistoryHeaders, reviewHistorySummaries]);
+  const showTrainingPerformance = view === "performance" && (performanceSection === "training" || performanceSection === "sop");
+  const performanceSessionSummaries = useMemo(
+    () => showTrainingPerformance && reviewHistoryStatus === "ready"
+      ? trainingHistoryRows.flatMap(({ summary }) => summary ? [summary] : [])
+      : [],
+    [reviewHistoryStatus, showTrainingPerformance, trainingHistoryRows],
+  );
   useEffect(() => {
-    if (!needsSnapshotTradeContexts || !sessionSummaries.length) return;
+    if (!performanceSessionSummaries.length) return;
     const groupedEntries = new Map<string, number[]>();
-    sessionSummaries.forEach((summary) => {
+    performanceSessionSummaries.forEach((summary) => {
       const snapshotId = summary.state.dataSnapshotId ?? summary.session.dataSnapshotId;
       if (!snapshotId || !summary.habitTrades.length) return;
       groupedEntries.set(snapshotId, [
@@ -8376,16 +8987,11 @@ export function TrainingWorkbench() {
       })
       .catch(() => undefined);
     return () => controller.abort();
-  }, [needsSnapshotTradeContexts, reviewGateway, sessionSummaries]);
-
-  const performanceSessionSummaries = useMemo(
-    () => view === "performance" ? sessionSummaries : [],
-    [sessionSummaries, view],
-  );
+  }, [performanceSessionSummaries, reviewGateway]);
 
   const performanceModeOptions = useMemo(
-    () => [...new Set(performanceSessionSummaries.map((summary) => summary.modeLabel))],
-    [performanceSessionSummaries],
+    () => [...new Set(trainingHistoryRows.flatMap(({ summary }) => summary ? [summary.modeLabel] : []))],
+    [trainingHistoryRows],
   );
 
   const performanceMarketByInstrument = useMemo(
@@ -8398,45 +9004,50 @@ export function TrainingWorkbench() {
 
   const performanceMarketOptions = useMemo(() => {
     const markets = new Set<string>();
-    performanceSessionSummaries.forEach((summary) => {
+    trainingHistoryRows.forEach(({ session }) => {
       markets.add(
-        performanceMarketByInstrument.get(summary.session.instrumentId)
-          ?? performanceMarketCode(undefined, summary.session.instrumentId),
+        performanceMarketByInstrument.get(session.instrumentId)
+          ?? performanceMarketCode(undefined, session.instrumentId),
       );
     });
     return [...markets].sort((left, right) => performanceMarketLabel(left).localeCompare(performanceMarketLabel(right), "zh-CN"));
-  }, [performanceMarketByInstrument, performanceSessionSummaries]);
+  }, [performanceMarketByInstrument, trainingHistoryRows]);
 
   const performancePatternOptions = useMemo(() => {
     const labels = new Map<string, string>();
-    performanceSessionSummaries.forEach((summary) => {
-      const filter = summary.task?.patternFilter;
+    trainingHistoryRows.forEach(({ summary }) => {
+      const filter = summary?.task?.patternFilter;
       filter?.presetIds.forEach((id, index) => labels.set(id, filter.presetNames[index] ?? id));
     });
     return [...labels.entries()].map(([id, name]) => ({ id, name }));
-  }, [performanceSessionSummaries]);
+  }, [trainingHistoryRows]);
 
-  const filteredSessionSummaries = useMemo(() => {
+  const filteredPerformanceRows = useMemo(() => {
+    if (!showTrainingPerformance) return [];
     const dateFrom = performanceFilters.dateFrom
       ? Date.parse(`${performanceFilters.dateFrom}T00:00:00`)
       : Number.NEGATIVE_INFINITY;
     const dateTo = performanceFilters.dateTo
       ? Date.parse(`${performanceFilters.dateTo}T23:59:59.999`)
       : Number.POSITIVE_INFINITY;
-    return performanceSessionSummaries.filter((summary) => {
-      const updatedAt = Date.parse(summary.session.updatedAt);
-      const market = performanceMarketByInstrument.get(summary.session.instrumentId)
-        ?? performanceMarketCode(undefined, summary.session.instrumentId);
+    return trainingHistoryRows.filter(({ session, summary }) => {
+      const updatedAt = Date.parse(session.updatedAt);
+      const market = performanceMarketByInstrument.get(session.instrumentId)
+        ?? performanceMarketCode(undefined, session.instrumentId);
+      if ((performanceFilters.instrumentId !== "all" && session.instrumentId !== performanceFilters.instrumentId)
+        || (performanceFilters.market !== "all" && market !== performanceFilters.market)
+        || (performanceFilters.timeframe !== "all" && session.timeframe !== performanceFilters.timeframe)
+        || !(updatedAt >= dateFrom && updatedAt <= dateTo)) return false;
+      if (!summary) return performanceFilters.accountingMode === "all"
+        && performanceFilters.modeLabel === "all" && performanceFilters.patternPresetId === "all"
+        && performanceFilters.status === "all" && performanceFilters.outcome === "all";
       const totalResult = summary.state.tradingMode === "capital" ? summary.pnl.total : summary.returnPct;
       const outcomeMatches = performanceFilters.outcome === "all"
         || (performanceFilters.outcome === "profit" && totalResult > 0.000001)
         || (performanceFilters.outcome === "loss" && totalResult < -0.000001)
         || (performanceFilters.outcome === "flat" && Math.abs(totalResult) <= 0.000001);
       return (
-        (performanceFilters.instrumentId === "all" || summary.session.instrumentId === performanceFilters.instrumentId)
-        && (performanceFilters.market === "all" || market === performanceFilters.market)
-        && (performanceFilters.timeframe === "all" || summary.session.timeframe === performanceFilters.timeframe)
-        && (performanceFilters.accountingMode === "all" || summary.state.tradingMode === performanceFilters.accountingMode)
+        (performanceFilters.accountingMode === "all" || summary.state.tradingMode === performanceFilters.accountingMode)
         && (performanceFilters.modeLabel === "all" || summary.modeLabel === performanceFilters.modeLabel)
         && (
           performanceFilters.patternPresetId === "all"
@@ -8449,11 +9060,15 @@ export function TrainingWorkbench() {
           || (performanceFilters.status === "completed" ? summary.task?.status === "completed" : summary.task?.status !== "completed")
         )
         && outcomeMatches
-        && updatedAt >= dateFrom
-        && updatedAt <= dateTo
       );
     }).sort(compareTrainingSessionSummariesByCreatedAt);
-  }, [performanceFilters, performanceMarketByInstrument, performanceSessionSummaries]);
+  }, [performanceFilters, performanceMarketByInstrument, showTrainingPerformance, trainingHistoryRows]);
+  const filteredSessionSummaries = useMemo(
+    () => reviewHistoryStatus === "ready"
+      ? filteredPerformanceRows.flatMap(({ summary }) => summary ? [summary] : [])
+      : [],
+    [filteredPerformanceRows, reviewHistoryStatus],
+  );
 
   const performanceUsesCapital = performanceFilters.accountingMode === "capital";
 
@@ -8744,25 +9359,27 @@ export function TrainingWorkbench() {
     return selectLiveNavigatorIndex(liveNavigatorResults, activeInstrumentId, liveScanIndex);
   }, [liveContext, liveNavigatorResults, liveNavigatorResume, liveNavigatorSource, liveScanIndex]);
 
-  const reviewModeOptions = useMemo(
-    () => [...new Set(sessionSummaries.map((summary) => summary.modeLabel))],
-    [sessionSummaries],
-  );
+  const reviewModeOptions = performanceModeOptions;
   const filteredReviewSessionSummaries = useMemo(() => {
+    if (view !== "review") return [];
     return filterReviewSessions(
-      sessionSummaries.map((summary) => ({
-        ...summary,
-        instrumentId: summary.session.instrumentId,
-        timeframe: summary.session.timeframe,
-        completed: summary.task?.status === "completed",
-        hasPlan: summary.state.decisionSubmissions.length > 0,
-        patternNames: summary.task?.patternFilter?.presetNames ?? [],
-      })),
+      trainingHistoryRows.flatMap(({ session, summary }) => {
+        if (!summary && reviewSessionFilters.status !== "all") return [];
+        return [{
+          session, summary,
+          hasMeaningfulActivity: summary?.hasMeaningfulActivity,
+          instrumentId: session.instrumentId,
+          timeframe: session.timeframe,
+          completed: summary?.task?.status === "completed",
+          modeLabel: summary?.modeLabel ?? "",
+          patternNames: summary?.task?.patternFilter?.presetNames ?? [],
+        }];
+      }),
       reviewSessionFilters,
-    ).sort(compareTrainingSessionSummariesByCreatedAt);
-  }, [reviewSessionFilters, sessionSummaries]);
+    ).sort((left, right) => compareReviewSessions(left.session, right.session, reviewSessionSort));
+  }, [reviewSessionFilters, reviewSessionSort, trainingHistoryRows, view]);
   const emptyReviewSessionSummaries = useMemo(
-    () => filteredReviewSessionSummaries.filter((summary) => !summary.hasMeaningfulActivity),
+    () => filteredReviewSessionSummaries.filter((summary) => summary.hasMeaningfulActivity === false),
     [filteredReviewSessionSummaries],
   );
   const performanceHabitTrades = useMemo<HabitTrade[]>(() => filteredSessionSummaries.flatMap((summary) => (
@@ -8799,7 +9416,7 @@ export function TrainingWorkbench() {
   );
   const personalSopTrades = useMemo<HabitTrade[]>(() => {
     if (view !== "performance" || performanceSection !== "sop") return [];
-    return sessionSummaries.flatMap((summary) => (
+    return performanceSessionSummaries.flatMap((summary) => (
       summary.habitTrades.map((trade) => {
         const snapshotId = summary.state.dataSnapshotId ?? summary.session.dataSnapshotId ?? "";
         const context = snapshotTradeContexts[snapshotId]?.[String(trade.entryTimestamp)];
@@ -8827,7 +9444,7 @@ export function TrainingWorkbench() {
         };
       })
     ));
-  }, [performanceSection, sessionSummaries, snapshotTradeContexts, view]);
+  }, [performanceSection, performanceSessionSummaries, snapshotTradeContexts, view]);
   const personalSopRecommendations = useMemo<PersonalSopRecommendation[]>(() => (
     personalSopTemplateScopes.flatMap((scope) => generatePersonalSopRecommendations(personalSopTrades, { scope, limit: 3 }))
   ), [personalSopTrades]);
@@ -8848,9 +9465,9 @@ export function TrainingWorkbench() {
     settingsGateway.saveAppSettings(nextSettings);
     setRuleNotice(`已采用个人 SOP：${recommendation.title} · ${recommendation.stats.samples} 笔样本`);
   };
-  const selectedPerformanceSession = filteredSessionSummaries.find(
-    (summary) => summary.session.id === selectedPerformanceSessionId,
-  );
+  const performancePageScope = JSON.stringify(performanceFilters);
+  const performanceVisibleCount = performancePage.scope === performancePageScope ? performancePage.count : REVIEW_SESSION_PAGE_SIZE;
+  const visiblePerformanceRows = filteredPerformanceRows.slice(0, performanceVisibleCount);
   const formatPerformanceValue = (value: number) => performanceUsesCapital ? money(value) : percent(value);
   const performanceHeroUsesAmount = performanceHeroDisplayMode === "amount";
   const performanceHeroValue = performanceHeroUsesAmount
@@ -8858,33 +9475,35 @@ export function TrainingWorkbench() {
     : filteredPerformanceTotals.totalReturnPct;
   const reviewHeroTone: "up" | "down" = reviewRealizedPnl >= 0 ? "up" : "down";
   const reviewResultTone: "up" | "down" = reviewTotalResult >= 0 ? "up" : "down";
-  const reviewHistoryItems = useMemo<SessionHistoryItem[]>(() => filteredReviewSessionSummaries.map((summary) => ({
-    id: summary.session.id,
-    instrumentId: summary.session.instrumentId,
-    timeframe: summary.session.timeframe,
-    completed: summary.task?.status === "completed",
-    modeLabel: summary.modeLabel,
-    rangeLabel: summary.rangeLabel,
-    patternLabel: summary.task?.patternFilter
-      ? summary.task.patternFilter.presetNames.join("、") || summary.task.patternFilter.presetIds.join("、")
-      : undefined,
-    progressLabel: summary.task ? `${summary.progressSummary.revealed}/${summary.progressSummary.total}` : undefined,
-    tradingMode: summary.state.tradingMode,
-    totalValue: summary.state.tradingMode === "capital" ? money(summary.pnl.total) : percent(summary.returnPct),
-    realizedValue: summary.state.tradingMode === "capital" ? money(summary.pnl.realized) : percent(summary.realizedReturnPct),
-    floatingValue: summary.state.tradingMode === "capital" ? money(summary.pnl.floating) : percent(summary.floatingReturnPct),
-    totalTone: (summary.state.tradingMode === "capital" ? summary.pnl.total : summary.returnPct) >= 0 ? "up" : "down",
-    openPositions: summary.pnl.openPositions,
-    closedPositions: summary.pnl.closedPositions,
-    winningTrades: summary.winningTrades,
-    losingTrades: summary.losingTrades,
-    flatTrades: summary.flatTrades,
-    createdAtLabel: new Date(summary.session.createdAt).toLocaleString("zh-CN"),
-    selected: reviewedSession?.session.id === summary.session.id,
+  const reviewHistoryItems = useMemo<SessionHistoryItem[]>(() => filteredReviewSessionSummaries.map(({ session, summary }) => ({
+    id: session.id,
+    instrumentId: session.instrumentId,
+    timeframe: session.timeframe,
+    details: summary ? {
+      completed: summary.task?.status === "completed",
+      modeLabel: summary.modeLabel,
+      rangeLabel: summary.rangeLabel,
+      patternLabel: summary.task?.patternFilter
+        ? summary.task.patternFilter.presetNames.join("、") || summary.task.patternFilter.presetIds.join("、")
+        : undefined,
+      progressLabel: summary.task ? `${summary.progressSummary.revealed}/${summary.progressSummary.total}` : undefined,
+      tradingMode: summary.state.tradingMode,
+      totalValue: summary.state.tradingMode === "capital" ? money(summary.pnl.total) : percent(summary.returnPct),
+      realizedValue: summary.state.tradingMode === "capital" ? money(summary.pnl.realized) : percent(summary.realizedReturnPct),
+      floatingValue: summary.state.tradingMode === "capital" ? money(summary.pnl.floating) : percent(summary.floatingReturnPct),
+      totalTone: (summary.state.tradingMode === "capital" ? summary.pnl.total : summary.returnPct) >= 0 ? "up" : "down",
+      openPositions: summary.pnl.openPositions,
+      closedPositions: summary.pnl.closedPositions,
+      winningTrades: summary.winningTrades,
+      losingTrades: summary.losingTrades,
+      flatTrades: summary.flatTrades,
+    } : undefined,
+    createdAtLabel: formatReviewSessionTimestamp(reviewSessionTimestamp(session, "createdAt")),
+    lastOperationAtLabel: formatReviewSessionTimestamp(reviewSessionTimestamp(session, "updatedAt")),
+    selected: reviewedSession?.session.id === session.id,
   })), [filteredReviewSessionSummaries, reviewedSession]);
-  const reviewAuditEvents = useMemo<AuditEventItem[]>(() => [...reviewState.events]
+  const reviewAuditEvents = useMemo<AuditEventItem[]>(() => reviewState.events.slice(-80)
     .reverse()
-    .slice(0, 80)
     .map((event) => ({
       id: event.id,
       sequence: event.sequence,
@@ -8961,7 +9580,6 @@ export function TrainingWorkbench() {
     if (!nextSettings.mt4Enabled) setView(current => current === "mt4" ? "replay" : current);
     setSettingsDraft(nextSettings);
     setSpeed(nextSettings.defaultSpeed);
-    setOrderQty(configuredDefaultOrderQuantity(nextSettings, instrument.market, instrument.id, marketRules));
     setShowSettings(false);
   };
 
@@ -9351,8 +9969,6 @@ export function TrainingWorkbench() {
     const executionTimeframe = draft.randomRun
       ? replaySourceTimeframe(availableInstruments, requestInstrumentId, requestTimeframe)
       : requestTimeframe;
-    const targetMarket = availableInstruments.find((item) => item.id === requestInstrumentId)?.market
-      ?? (/\.FX$/i.test(requestInstrumentId) ? "FX" : undefined);
     setLoading(true);
     setChartLoadError("");
     setTrainingReady(false);
@@ -9369,7 +9985,6 @@ export function TrainingWorkbench() {
     setTimeframe(executionTimeframe);
     setReviewedSession(null);
     setShowRandomComplete(false);
-    setOrderQty(configuredDefaultOrderQuantityForRequest(appSettingsRef.current, targetMarket, requestInstrumentId));
     setView("replay");
     setShowTaskSetup(false);
     setLoadNonce((value) => value + 1);
@@ -9701,15 +10316,25 @@ export function TrainingWorkbench() {
   };
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (view === "database") loadCoverage();
-      if (view === "review" || view === "performance") loadSessions(true);
-    }, 0);
+    if (view !== "database") return;
+    const timer = window.setTimeout(() => void loadCoverage(), 0);
     return () => {
       window.clearTimeout(timer);
-      sessionSummaryLoadRef.current.controller?.abort();
+      coverageLoadRef.current?.abort();
     };
-  }, [loadCoverage, loadSessions, view]);
+  }, [coveragePage, coverageScope, loadCoverage, view]);
+
+  const showTrainingHistory = view === "review" || showTrainingPerformance;
+  useEffect(() => {
+    if (!showTrainingHistory) return;
+    const timer = window.setTimeout(() => void loadReviewHistory(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      reviewHistoryLoadRef.current?.abort();
+    };
+  }, [loadReviewHistory, reviewHistoryRevision, showTrainingHistory]);
+
+  useEffect(() => () => reviewDetailLoadRef.current?.abort(), [view]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -9727,15 +10352,35 @@ export function TrainingWorkbench() {
     ) return;
     startupRandomStartedRef.current = true;
     let cancelled = false;
-    void resolveRandomRequest({
+    const controller = new AbortController();
+    let settled = false;
+    const start = async () => {
+      try {
+        const previous = await reviewGateway.loadLastTraining(settingsGateway.loadLastDraft(), controller.signal);
+        if (cancelled || startupRandomCancelledRef.current) return;
+        if (previous) {
+          const state = parseTrainingState(JSON.parse(previous.stateJson));
+          if (state) {
+            queueRestore({ ...previous, state });
+            return;
+          }
+        }
+      } catch {
+        if (cancelled || startupRandomCancelledRef.current) return;
+        setImportStatus("上次训练暂时无法恢复，可在训练记录中重试。");
+      }
+      return resolveRandomRequest({
         ...defaultTrainingTaskDraft,
         mode: "free",
         startMode: "random",
         length: appSettingsRef.current.randomLength,
         randomRun: true,
-      })
+      });
+    };
+    void start()
       .then((request) => {
         if (cancelled || startupRandomCancelledRef.current) return;
+        settled = true;
         if (!request) {
           setChartLoadError("没有找到满足随机规则的训练片段，请在设置中调整市场范围或美股流动性门槛。");
           setStartupReady(true);
@@ -9757,11 +10402,16 @@ export function TrainingWorkbench() {
       })
       .catch(() => {
         if (cancelled || startupRandomCancelledRef.current) return;
+        settled = true;
         setChartLoadError("训练行情准备失败，请重试随机训练。");
         setStartupReady(true);
       });
-    return () => { cancelled = true; };
-  }, [instrumentCatalogReady, resolveRandomRequest, settingsReady]);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (!settled && !startupRandomCancelledRef.current) startupRandomStartedRef.current = false;
+    };
+  }, [instrumentCatalogReady, resolveRandomRequest, settingsReady, reviewGateway, settingsGateway, parseTrainingState, queueRestore]);
 
   const currentSettingsMarket = selectedCatalogInstrument?.market ?? instrument.market;
   const settingsRandomIncludesCn = randomScopeIncludesMarket(
@@ -9794,11 +10444,64 @@ export function TrainingWorkbench() {
   const replayNextAvailable = shortcutReplayAvailable && !playbackDisabled && cursor < (trainingTask?.endCursor ?? bars.length - 1);
   const shortcutTradeAvailable = view === "replay" && !loading && !trashPreview && Boolean(currentBar) && (liveMode || !trainingComplete);
   const chartTradingScope = `${sessionId}:${instrument.id}:${chartTimeframe}:${liveMode ? currentLiveExecutionAccount?.id ?? "live" : "training"}`;
+  const emaPreviewPrice = emaSettings ? emaOrderPrice(previewEma, emaSettings.priceOffset, emaPriceTick, instrument.pricePrecision) : null;
+  const emaChoice = emaSettings && currentBar ? emaOrderChoice(emaSettings, emaPreviewPrice,
+    sourceQuotePrice("buy", currentBar.close, executionProfile.spreadBps, instrumentEconomics),
+    sourceQuotePrice("sell", currentBar.close, executionProfile.spreadBps, instrumentEconomics)) : undefined;
+  const emaStartBlocked = loading || chartViewLoading ? "正在准备图表行情…"
+    : hideTaskPrice ? "隐藏价格的训练中暂不可使用。"
+      : !chartTrainingInteractive ? "请切换到可回放的图表周期。"
+        : !marketRules.tradingEnabled ? tradingDisabledReason
+          : !emaOffsetSpec ? "当前品种的报价精度尚未就绪。"
+            : emaDraft.draft.side === "sell" && !marketRules.allowShort ? `${marketRules.name}禁止卖出开仓。`
+              : !movingAverageSettings.ema.enabled ? "先开启 EMA，再选择要跟踪的均线。"
+                : trainingComplete || cursor >= (trainingTask?.endCursor ?? bars.length - 1) ? "当前训练没有后续 K 线。"
+                  : !emaSettings ? emaReentryDraftError(emaDraft.draft) || "请输入有效的偏移。" : "";
+  const emaMenu = {
+    draft: activeEmaOrder ? emaDraftWithRunMode(emaDraft.draft, activeEmaOrder) : emaDraft.draft, onDraft: emaDraft.change, draftError: emaDraft.error, offsetUnit: emaOffsetUnit, indicator: movingAverageSettings.ema,
+    active: Boolean(activeEmaOrder), stopDisabled: protectionCommandRunning,
+    preview: activeEmaOrder && trackedEmaOrder ? `${chartOrderLabel({ side: trackedEmaOrder.side, orderType: trackedEmaOrder.orderType as "limit" | "stop" })} · ${trackedEmaOrder.triggerPrice?.toFixed(instrument.pricePrecision)}`
+      : emaPreviewPrice != null && !hideTaskPrice ? `${marketRules.tradingEnabled && emaChoice ? chartOrderLabel(emaChoice) : "目标价"} · ${emaPreviewPrice.toFixed(instrument.pricePrecision)}` : undefined,
+    status: activeEmaOrder ? activeEmaOrder.status ?? `跟踪 EMA ${activeEmaOrder.period} · ${timeframeLabel(chartTimeframe)}` : emaOrderStatus,
+    blocked: activeEmaOrder ? "" : emaStartBlocked || (previewEma == null
+      ? `当前周期需要至少 ${emaSettings?.period} 根已揭示 K 线。`
+      : !emaChoice ? "当前目标价无法挂单，请调整偏移。" : ""),
+    consequence: emaDraft.draft.mode === "continuous"
+      ? "挂单全部成交后自动补一笔。已有持仓会继续保留。"
+      : "启动后提交一笔挂单。离开训练时，已有挂单保留最后的价格。",
+    onEnable: () => setMovingAverageSettings(previous => ({ ...previous, ema: { ...previous.ema, enabled: true } })),
+    onStart: () => {
+      if (!emaTrainingScope || activeEmaOrder || emaStartBlocked || !emaSettings || !currentBar || protectionCommandLock.current) return false;
+      const ema = previewEma ?? calculateLatestEma(showingCanonicalChart ? visibleBars : closedAlternateChartBarsAt(cursor), emaSettings.period);
+      const price = emaOrderPrice(ema, emaSettings.priceOffset, emaPriceTick, instrument.pricePrecision);
+      const choice = emaChoice ?? emaOrderChoice(emaSettings, price,
+        sourceQuotePrice("buy", currentBar.close, executionProfile.spreadBps, instrumentEconomics),
+        sourceQuotePrice("sell", currentBar.close, executionProfile.spreadBps, instrumentEconomics));
+      if (ema == null || price == null || !choice) return false;
+      const accepted = queueOpenOrder(choice.side, { orderType: choice.orderType, triggerPrice: price,
+        onQueued: order => setEmaOrderRun({ ...emaSettings, scope: emaTrainingScope, id: order.id, ema,
+          entry: { template: order, entryDraft: currentEntryDecision } }) });
+      setEmaOrderStatus(accepted ? "" : "挂单未提交，请核对下单设置后重试。");
+      return accepted === true;
+    },
+    onStop: () => {
+      if (trackedEmaOrder) void cancelPendingOrder(trackedEmaOrder.id, { pauseEma: true });
+      else if (activeEmaOrder?.waitingSince != null) {
+        setEmaOrderRun(null);
+        setEmaOrderStatus("已暂停，补单已停止。");
+      }
+    },
+  };
   const chartPendingCancellation: PendingOrderCancellation = {
     scope: chartTradingScope, drawLines: true, disabled: loading || Boolean(trashPreview) || protectionCommandRunning,
     error: ruleNotice, onCancel: cancelPendingOrder,
-    orders: pendingOrders.flatMap(order => order.action === "open" && (order.orderType === "limit" || order.orderType === "stop") && order.triggerPrice ? [{
-      id: order.id, price: order.triggerPrice, stopLoss: order.stopLoss, takeProfit: order.takeProfit, label: `#${order.id.slice(0, 6)} ${chartOrderLabel({ side: order.side, orderType: order.orderType })} ${order.qty}${marginInstrument ? "手" : "股"} · ${trainingPriceLabel(order.triggerPrice)}`,
+    orders: pendingOrders.flatMap(order => order.action === "open" && (order.triggerPrice || order.stopLoss) ? [{
+      id: order.id, price: order.triggerPrice ?? 0, stopLoss: order.stopLoss, takeProfit: order.takeProfit, label: order.orderType === "limit" || order.orderType === "stop"
+        ? `#${order.id.slice(0, 6)} ${chartOrderLabel({ side: order.side, orderType: order.orderType })} ${order.qty}${marginInstrument ? "手" : "股"} · ${trainingPriceLabel(order.triggerPrice)}`
+        : `#${order.id.slice(0, 6)} 市价${order.side === "buy" ? "买入" : "卖出"}`,
+      estimate: liveMode || order.createdAt <= (currentBar?.timestamp ?? 0) ? accountProtectionEstimate({
+        entryPrice: order.triggerPrice, qty: order.qty, side: order.side === "buy" ? "long" : "short", instrumentEconomics: order.instrumentEconomics,
+      }, protectionValuation) : undefined,
     }] : []),
   };
   const changeShortcutTimeframe = (direction: number) => {
@@ -9815,7 +10518,7 @@ export function TrainingWorkbench() {
     replayPlay: { enabled: shortcutReplayAvailable && !playbackDisabled, run: () => { setPlaying(!playing); appendEvent("playback_toggled", { playing: !playing, speed }); } },
     tradeBuy: { enabled: shortcutTradeAvailable && marketRules.tradingEnabled, run: () => queueOpenOrder("buy") },
     tradeSell: { enabled: shortcutTradeAvailable && marketRules.tradingEnabled && marketRules.allowShort, run: () => queueOpenOrder("sell") },
-    tradeCloseAll: { enabled: shortcutTradeAvailable && openPositions.some(position => !pendingOrders.some(order => order.action === "close" && order.positionId === position.id)), run: queueCloseAll },
+    tradeCloseAll: { enabled: shortcutTradeAvailable && canQueueCloseAll, run: queueCloseAll },
     tradeStopLoss: { enabled: shortcutTradeAvailable, run: () => setProtectionPriceSelection(current => current === "stop-loss" ? null : "stop-loss") },
     tradeTakeProfit: { enabled: shortcutTradeAvailable, run: () => setProtectionPriceSelection(current => current === "take-profit" ? null : "take-profit") },
     timeframePrevious: { enabled: view === "replay" && !loading && !chartViewLoading && currentAvailableTimeframes.length > 1, run: () => changeShortcutTimeframe(-1) },
@@ -9823,18 +10526,18 @@ export function TrainingWorkbench() {
     indicators: { enabled: view === "replay" && !loading, run: () => setIndicatorMenuOpen(open => !open) },
     drawingTrend: { enabled: view === "replay" && chartTrainingInteractive && !loading && !trashPreview, run: () => beginDrawing(allDrawingTools.find(tool => tool.name === "segment")!) },
     drawingPosition: { enabled: view === "replay" && chartTrainingInteractive && !loading && !trashPreview, run: () => beginDrawing(trainingPositionTool) },
-    drawingCursor: { enabled: view === "replay", run: () => { setDrawingRequest(null); setDrawingTextOpen(false); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); } },
+    drawingCursor: { enabled: view === "replay", run: () => { setDrawingRequest(null); setDrawingTextTool(null); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); } },
     drawingUndo: { enabled: view === "replay" && !trashPreview && drawingUndoStack.length > 0, run: undoDrawing },
     drawingRedo: { enabled: view === "replay" && !trashPreview && drawingRedoStack.length > 0, run: redoDrawing },
   };
   useKeyboardShortcuts({ settings: appSettings.shortcuts, enabled: shortcutsEnabled,
-    contextKey: `${view}:${sessionId}:${instrumentId}:${timeframe}:${chartTimeframe}:${liveMode}`,
+    contextKey: `${view}:${sessionId}:${instrumentId}:${timeframe}:${chartTimeframe}:${liveMode}:${desktopLayout}`,
     isAvailable: action => Boolean(shortcutHandlers[action]?.enabled),
     onAction: action => { const handler = shortcutHandlers[action]; if (!handler?.enabled) return false; handler.run(); return true; },
   });
   usePointerRepeat({ targetRef: nextBarButtonRef,
     enabled: shortcutsEnabled && replayNextAvailable,
-    contextKey: `${view}:${sessionId}:${instrumentId}:${timeframe}:${chartTimeframe}:${liveMode}`,
+    contextKey: `${view}:${sessionId}:${instrumentId}:${timeframe}:${chartTimeframe}:${liveMode}:${desktopLayout}`,
     repeatIntervalMs: appSettings.shortcuts.repeatIntervalMs,
     isAvailable: () => Boolean(shortcutHandlers.replayNext?.enabled),
     onAction: () => { const handler = shortcutHandlers.replayNext; if (!handler?.enabled) return false; handler.run(); return true; },
@@ -9843,7 +10546,69 @@ export function TrainingWorkbench() {
   const reasonTagsState = syncedPreferencesReady ? "ready" : syncedPreferencesLoadError ? "error" : "loading";
   const retryReasonTags = () => { setSyncedPreferencesLoadError(false); setSyncedPreferencesRetryNonce(value => value + 1); };
 
+  const replayControls = !liveMode && <div className="replay-controls" data-docked={desktopLayout && replayDocked || undefined}
+    data-locked={floatingReplay && Boolean(replayLocked) || undefined}
+    title={floatingReplay ? lockHint : undefined}
+    ref={floatingReplay ? replayBarRef : undefined} style={desktopLayout ? { width: replayDocked ? "100%" : replayWidth } : undefined}>
+    <div className="progress-meta" tabIndex={floatingReplay ? 0 : undefined}
+      role={floatingReplay ? "button" : undefined} aria-pressed={floatingReplay ? Boolean(replayLocked) : undefined}
+      aria-label={floatingReplay ? "固定回放条位置" : undefined}
+      onKeyDown={event => {
+        if (floatingReplay && !event.repeat && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleReplayLock();
+        }
+      }}>
+      <span>{currentBar ? (hideTaskDate ? `训练第 ${currentTaskProgress.revealed} 根` : formatDate(currentBar.timestamp, timeframe, activeChartTimeZone)) : "--"}</span>
+      <span title={`进度按当前 ${timeframeLabel(chartTimeframe)} 图表周期计数；切换周期不会改变训练结束时间`} aria-label={`训练范围进度，按当前 ${timeframeLabel(chartTimeframe)} 图表周期计数`}>{loading ? "正在加载…" : trainingTask ? `${currentTaskProgress.revealed} / ${currentTaskProgress.total} 根` : `${cursor + 1} / ${bars.length} 根`}</span>
+    </div>
+    <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
+    <div className="transport">
+      <button aria-label={rewindLocked ? `${rewindLockReason}不可重置` : "重置"} title={rewindLocked ? `${rewindLockReason}不可重置` : undefined} disabled={playbackDisabled || rewindLocked} onClick={resetTraining}><RotateCcw size={17} /></button>
+      <button aria-label={rewindLocked ? `${rewindLockReason}不可回退` : "上一根"} title={rewindLocked ? `${rewindLockReason}不可回退` : `按当前 ${timeframeLabel(chartTimeframe)} 周期回看一根`} disabled={rewindLocked || playbackDisabled || cursor <= (trainingTask?.startCursor ?? 0)} onClick={revealPrevious}><ChevronLeft size={19} /></button>
+      <button className="play-button" disabled={playbackDisabled} aria-label={playing ? "暂停" : "播放"} onClick={() => {
+        const nextPlaying = !playing;
+        setPlaying(nextPlaying);
+        appendEvent("playback_toggled", { playing: nextPlaying, speed });
+      }}>
+        {playing ? <Pause size={20} /> : <Play size={20} fill="currentColor" />}
+      </button>
+      <button ref={nextBarButtonRef} className="replay-next-button" aria-label="下一根" title={`按当前 ${timeframeLabel(chartTimeframe)} 周期前进一根；长按连续前进，松手停止`} aria-describedby="replay-next-hold-help" disabled={playbackDisabled} onClick={revealNext}><ChevronRight size={19} /></button>
+      <span id="replay-next-hold-help" className="live-sr-only">轻点前进一根，长按连续前进，松手或滑出按钮停止</span>
+      <button aria-label="前进五根" title={`按当前 ${timeframeLabel(chartTimeframe)} 周期前进五根`} disabled={playbackDisabled} onClick={() => revealMany(5)}><FastForward size={18} /></button>
+    </div>
+    <div className="speed-control">
+      {[0.5, 1, 2, 5].map((value) => <button key={value} className={speed === value ? "active" : ""} onClick={() => {
+        setSpeed(value);
+        if (desktopLayout) rememberOrderEntryPreference({ defaultSpeed: value });
+        appendEvent("playback_speed_changed", { speed: value });
+      }}>{value}x</button>)}
+    </div>
+    {desktopLayout && <span className="replay-length" role="slider" tabIndex={0} aria-label="回放条长度" title={replayDocked ? "双击恢复浮动" : lockHint + "，拖动调整长度，双击吸附到底部"}
+      aria-valuetext={replayDocked ? "已吸附，按回车恢复浮动" : `${replayWidth} 像素，按回车吸附到底部`}
+      onDoubleClick={toggleReplayDock}
+      aria-valuemin={480} aria-valuemax={960} aria-valuenow={replayWidth}
+      onPointerDown={event => {
+        if (replayDocked || event.button !== 0 || !event.isPrimary) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        replayResize.current = { x: event.clientX, width: event.currentTarget.parentElement!.offsetWidth };
+      }}
+      onLostPointerCapture={() => { replayResize.current = null; }}
+      onPointerMove={event => {
+        const start = replayResize.current;
+        if (start && Math.abs(event.clientX - start.x) >= 5) setReplayWidth(Math.max(480, Math.min(960, start.width + 2 * (event.clientX - start.x))));
+      }}
+      onKeyDown={event => {
+        if (event.key === "Enter") { event.preventDefault(); toggleReplayDock(); return; }
+        if (replayDocked || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+        event.preventDefault();
+        setReplayWidth(Math.max(480, Math.min(960, replayWidth + (event.key === "ArrowRight" ? 20 : -20))));
+      }} />}
+  </div>;
+
   return (
+    <EconomicProvider filter={appSettings.economicFilter}>
     <div className="app-shell">
       <aside className="main-rail">
         <button className="brand-mark" aria-label="K线训练营">K</button>
@@ -9866,7 +10631,7 @@ export function TrainingWorkbench() {
             <BookOpenCheck size={20} /><span>复盘</span>
           </button>
           {desktopLayout && appSettings.mt4Enabled && (
-          <button className={view === "mt4" ? "active" : ""} onClick={() => { preemptStartupRandom(); setView("mt4"); }}>
+          <button className={view === "mt4" ? "active" : ""} onClick={openMt4}>
             <TrendingUp size={20} /><span>MT4</span>
           </button>
           )}
@@ -9905,15 +10670,14 @@ export function TrainingWorkbench() {
             <span className="rule-pill">{tradingMode === "capital" ? "资金账户" : "收益率"}</span>
             {trashPreview && <span className="rule-pill read-only">{duplicateTrainingPreview ? "重复训练预览 · 未恢复" : "回收站查看 · 未恢复"}</span>}
             {!marketRules.tradingEnabled && <span className="rule-pill read-only">只看盘</span>}
-            {trainingTask?.patternFilter && (
-              <span className="rule-pill" title={`命中：${trainingTask.patternFilter.matchedPresetIds.join("、")}`}>
-                形态 · {trainingTask.patternFilter.presetNames.join(" / ")}
-              </span>
+            {matchedPatternNames.length > 0 && (
+              <span className="rule-pill">形态 · {matchedPatternNames.join(" / ")}</span>
             )}
             <ChartTimeframePicker value={chartTimeframe} available={currentAvailableTimeframes} disabled={chartViewLoading} onChange={handleTimeframeChange} />
             {chartViewLoading && <span className="chart-view-status">正在切换周期…</span>}
             {chartViewError && <span className="chart-view-status error" role="alert">{chartViewError}</span>}
-            <ChartIndicatorMenu settings={movingAverageSettings} onChange={setMovingAverageSettings} macdSettings={macdSettings} onMacdChange={setMacdSettings} open={indicatorMenuOpen} onOpenChange={setIndicatorMenuOpen} />
+            <ChartIndicatorMenu settings={movingAverageSettings} onChange={setMovingAverageSettings} macdSettings={macdSettings} onMacdChange={setMacdSettings} atrSettings={atrSettings} onAtrChange={setAtrSettings} open={indicatorMenuOpen} onOpenChange={setIndicatorMenuOpen} />
+            {emaTrainingScope && <EmaOrderMenu {...emaMenu} open={emaOrderOpen} onOpen={setEmaOrderOpen} />}
           </div>
           <div className="top-actions">
             <span className={`save-state ${/重试|未完成|其他页面/.test(saveState) ? "error" : saveState.includes("已") ? "saved" : ""}`} role="status">{saveState}</span>
@@ -9969,12 +10733,13 @@ export function TrainingWorkbench() {
                 <span>{tradingMode === "capital" ? "资金账户" : "收益率"}</span>
               </div>
               <ChartTimeframePicker className="mobile-timeframes" value={chartTimeframe} available={currentAvailableTimeframes} disabled={chartViewLoading} onChange={item => { setMobileToolbarOpen(false); handleTimeframeChange(item); }} />
-              <ChartMarkerToggle checked={showChartMarkers} onChange={setShowChartMarkers} />
+              <ChartMarkerFilter hidden={hiddenChartMarkers} onChange={setHiddenChartMarkers} />
               {chartViewLoading && <div className="mobile-random-status"><Activity size={12} />正在切换周期…</div>}
               {chartViewError && <div className="mobile-random-error" role="alert">{chartViewError}</div>}
               <div className="mobile-indicator-settings">
                 <strong><LineChart size={13} />图表指标</strong>
-                <ChartIndicatorEditor compact settings={movingAverageSettings} onChange={setMovingAverageSettings} macdSettings={macdSettings} onMacdChange={setMacdSettings} />
+                <ChartIndicatorEditor compact settings={movingAverageSettings} onChange={setMovingAverageSettings} macdSettings={macdSettings} onMacdChange={setMacdSettings} atrSettings={atrSettings} onAtrChange={setAtrSettings} />
+                {emaTrainingScope && <EmaOrderMenu {...emaMenu} compact open={mobileEmaOrderOpen} onOpen={setMobileEmaOrderOpen} />}
               </div>
               <div className="mobile-random-mode" aria-label="随机训练方式">
                 <span>随机方式</span>
@@ -9999,6 +10764,20 @@ export function TrainingWorkbench() {
             </div>
           )}
           </header>
+        )}
+
+        {showReplaySessionReminder && (
+          <div className="replay-session-reminder" ref={floatingBars["replay-session-reminder"]}>
+            <div id="replay-session-reminder-status" role="status">
+              <strong>当前在训练时段外</strong>
+              {!canSkipReplaySession && <span>后续没有时段内的 K 线</span>}
+              {skipConsequences && <span>跳过会{skipConsequences}。</span>}
+            </div>
+            <button type="button" className="ghost-button" disabled={!canSkipReplaySession || playbackDisabled}
+              aria-describedby="replay-session-reminder-status" onClick={() => revealMany(1, true)}>
+              跳到下一训练时段
+            </button>
+          </div>
         )}
 
         {showSettings && (
@@ -10636,7 +11415,7 @@ export function TrainingWorkbench() {
                 }}
               />
             )}
-            <section className={`chart-stage${chartHeightAdjusted ? " chart-height-adjusted" : ""}`} style={{ "--chart-height": `${visibleChartHeight}px` } as CSSProperties}>
+            <section className={`chart-stage${chartHeight ? " chart-height-adjusted" : ""}${dockCollapsed ? " dock-collapsed" : ""}`} style={{ "--chart-height": `${chartHeight || 520}px` } as CSSProperties}>
               <div className="chart-heading">
                 <div>
                   <button
@@ -10653,7 +11432,7 @@ export function TrainingWorkbench() {
                     : liveMode
                       ? `${instrument.name} · ${timeframeLabel(chartTimeframe)} · 最新行情`
                       : `${instrument.name} · ${timeframeLabel(chartTimeframe)} · 历史训练`}</span>
-                  {desktopLayout && <ChartMarkerToggle checked={showChartMarkers} onChange={setShowChartMarkers} />}
+                  {desktopLayout && <ChartMarkerFilter hidden={hiddenChartMarkers} onChange={setHiddenChartMarkers} />}
                 </div>
                 {currentBar && (
                   <div className="ohlc-line">
@@ -10670,7 +11449,7 @@ export function TrainingWorkbench() {
               </div>
 
               {duplicateTrainingPreview && (
-                <div className="duplicate-training-preview" role="status" aria-live="polite">
+                <div className="duplicate-training-preview" role="status" aria-live="polite" ref={floatingBars["duplicate-training-preview"]}>
                   <BookOpenCheck size={17} />
                   <div>
                     <strong>重复训练预览</strong>
@@ -10690,7 +11469,7 @@ export function TrainingWorkbench() {
               )}
 
               {duplicateMarketWarning && trainingTask?.randomRun && (
-                <div className="duplicate-market-warning" role="status" aria-live="polite">
+                <div className="duplicate-market-warning" role="status" aria-live="polite" ref={floatingBars["duplicate-market-warning"]}>
                   <BookOpenCheck size={17} />
                   <div>
                     <strong>可能是重复行情 · {Math.round(duplicateMarketWarning.overlapRatio * 100)}%</strong>
@@ -10704,23 +11483,34 @@ export function TrainingWorkbench() {
               )}
 
               <div className="chart-area" ref={chartAreaRef}>
-                <ChartDrawingRail observing={!chartTrainingInteractive} cursorActive={!drawingRequest && !drawingTextOpen && !protectionPriceSelection}
-                  onCursor={() => { setDrawingRequest(null); setDrawingTextOpen(false); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); }}
+                {desktopLayout && ruleNotice && !protectionPriceSelection && <div className="price-selection-hint chart-rule-notice" role="status" ref={floatingBars["rule-notice"]}>
+                  <span>{ruleNotice}</span><button type="button" aria-label="关闭交易提示" onClick={() => setRuleNotice("")}>×</button>
+                </div>}
+                {dockCollapsed && <div className="quick-order-host" ref={setQuickOrderHost} />}
+                {desktopLayout && replayControls}
+                <ChartDrawingRail observing={!chartTrainingInteractive} cursorActive={!drawingRequest && !drawingTextTool && !protectionPriceSelection}
+                  onCursor={() => { setDrawingRequest(null); setDrawingTextTool(null); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); }}
                   activeTool={drawingRequest?.name} groupTools={groupDrawingTools} openGroup={drawingGroupOpen} onOpenGroup={setDrawingGroupOpen}
                   onSelectTool={beginDrawing} onGroupTool={(group, tool) => setGroupDrawingTools(current => ({ ...current, [group]: tool }))}
-                  magnetMode={drawingMagnetMode} onMagnetMode={setDrawingMagnetMode} canUndo={!!drawingUndoStack.length} canRedo={!!drawingRedoStack.length}
+                  magnetMode={drawingMagnetMode} onMagnetMode={setDrawingMagnetMode} keepDrawing={keepDrawing} onKeepDrawing={setKeepDrawing} canUndo={!!drawingUndoStack.length} canRedo={!!drawingRedoStack.length}
                   onUndo={undoDrawing} onRedo={redoDrawing} objectsOpen={drawingObjectsOpen} onObjects={() => setDrawingObjectsOpen(open => !open)}
                   onClear={() => { handleDrawingsChange([]); setSelectedDrawingId(""); setClearNonce(Date.now()); }} />
 
-                {drawingTextOpen && <ChartDrawingTextEditor value={drawingText} onChange={setDrawingText} onPlace={beginTextDrawing} onCancel={() => setDrawingTextOpen(false)} />}
+                {drawingTextTool && <ChartDrawingTextEditor tool={drawingTextTool} value={drawingText} onChange={setDrawingText} onPlace={beginTextDrawing} onCancel={() => setDrawingTextTool(null)} />}
 
-                {selectedDrawing && <DrawingPropertyBar drawing={selectedDrawing} text={selectedDrawingText} color={selectedDrawingInputColor}
-                  lineWidth={selectedDrawingWidth} textSize={selectedDrawingTextSize}
-                  onText={value => updateDrawingTextContent(selectedDrawing.id, value)}
-                  onColor={value => { setDrawingColor(value); updateDrawingVisualStyle(selectedDrawing.id, value, selectedDrawingWidth); }}
-                  onWidth={value => { if (value > 0) setDrawingLineWidth(value); updateDrawingVisualStyle(selectedDrawing.id, selectedDrawingInputColor, value); }}
-                  onTextSize={value => updateDrawingTextSize(selectedDrawing.id, value)} onLock={() => updateDrawing(selectedDrawing.id, { lock: !selectedDrawing.lock })}
-                  onVisible={() => updateDrawing(selectedDrawing.id, { visible: !selectedDrawing.visible })} onDelete={() => removeDrawing(selectedDrawing.id)} onClose={() => setSelectedDrawingId("")} />}
+                {selectedDrawing && !hiddenChartMarkers.includes(drawingMarkerCategory(selectedDrawing.name)) && <DrawingPropertyBar key={selectedDrawing.id} drawing={selectedDrawing} defaultColor={drawingColor} defaultWidth={drawingLineWidth}
+                  onLinkTrades={drawingScope ? () => {
+                    prepareTradeSelection();
+                    drawingPicker.start(selectedDrawing);
+                    setSelectedDrawingId("");
+                  } : undefined}
+                  onUpdate={changes => updateDrawing(selectedDrawing.id, changes)}
+                  onVisual={(styles, color, width) => {
+                    setDrawingColor(color);
+                    if (width > 0) setDrawingLineWidth(width);
+                    setDrawingRequest(request => request?.name === selectedDrawing.name ? { ...request, styles } : request);
+                  }}
+                  onDelete={() => removeDrawing(selectedDrawing.id)} onClose={() => setSelectedDrawingId("")} />}
                 {drawingObjectsOpen && <DrawingObjectPanel drawings={drawings} selectedId={selectedDrawingId} onSelect={setSelectedDrawingId}
                   onUpdate={updateDrawing} onDelete={removeDrawing} onClose={() => setDrawingObjectsOpen(false)} />}
                 <div className="chart-wrap">
@@ -10733,7 +11523,15 @@ export function TrainingWorkbench() {
                   ) : (
                     <KLineReplayChart
                       keyboardShortcuts={appSettings.shortcuts} shortcutsEnabled={shortcutsEnabled}
+                      calendarClock={liveMode ? null : currentBar?.timestamp}
                       bars={liveMode ? observationHistory.bars : renderedChartBars}
+                      volumeSourceBars={!liveMode && canAggregateTimeframe(timeframe, chartTimeframe) ? visibleBars : undefined}
+                      focusTimestamp={chartEvidenceFocus?.timestamp}
+                      focusNonce={chartEvidenceFocus?.nonce}
+                      focusTradeId={chartEvidenceFocus?.tradeId}
+                      inspectedTradeId={selectedTradeId || undefined}
+                      onTradeInspectionClose={exitTradeInspection}
+                      tradeInspectionReturnLabel="回到训练"
                       onHistoryRange={observationHistory.onRange}
                       dataIndexOffset={showingCanonicalChart ? chartDataIndexOffset : 0}
                       symbol={hideTaskInstrument ? "BLIND" : instrument.symbol}
@@ -10741,27 +11539,53 @@ export function TrainingWorkbench() {
                       timeframe={chartTimeframe}
                       pricePrecision={instrument.pricePrecision}
                       movingAverageSettings={movingAverageSettings}
+                      emaOrderBand={emaTrainingScope ? emaOrderBand : undefined}
                       macdSettings={macdSettings}
-                      drawingRequest={chartTrainingInteractive ? drawingRequest : null}
+                      atrLegend={atrLegend}
+                      drawingRequest={chartTrainingInteractive ? drawingRequest : null} keepDrawing={keepDrawing}
+                      replayViewportKey={sessionId && !liveMode && !trashPreview ? JSON.stringify([sessionId, instrument.id, chartTimeframe]) : undefined}
                       onDrawingCancel={() => setDrawingRequest(null)}
+                      onDrawingPreparationCancel={chartTrainingInteractive && drawingTextTool ? () => setDrawingTextTool(null) : undefined}
                       clearNonce={clearNonce}
-                      tradeMarkers={showChartMarkers ? tradeMarkers : []}
+                      tradeMarkers={tradeMarkers}
+                      drawingTradeSelection={drawingPicker.selection}
+                      tradeSelectionMode={pickingDecisionTrade}
+                      onTradeSelect={pickingDecisionTrade ? id => {
+                        changeDecisionTradeLink(id, true);
+                        setTradeLinkTarget("");
+                      } : (id, event) => selectChartTrade(id, event)}
                       decisionMarkers={decisionMarkers}
+                      decisionContext={{ records: decisionSubmissions, tradePlans: tradeDecisionLinks, selectedTradeKey: selectedTradeId, selectedIds: hideTaskPrice ? [] : selectedPlanIds }}
+                      decisionCards={visiblePlanRecords.map(record => ({ id: record.id, content: <DecisionDetails record={record} planLabel={decisionMarkers.find(marker => marker.id === record.id)?.label}
+                        dateLabel={timestamp => hideTaskDate ? 'K线 #' + (record.cursor + 1) : formatDate(timestamp, timeframe, activeChartTimeZone)}
+                        priceLabel={value => value.toFixed(instrument.pricePrecision)} hidePrice={hideTaskPrice}
+                        onClose={exitTradeInspection} onLocate={() => locateDecision(record)}
+                        linkedTradeCount={positions.filter(position => tradeDecisionLinks.get(position.id)?.includes(record.id)).length}
+                      /> }))}
                       corporateActionMarkers={corporateActionMarkers}
                       protectionLines={protectionLines}
+                      hiddenChartMarkers={pickingDecisionTrade ? hiddenChartMarkers.filter(category => category !== "trades") : hiddenChartMarkers}
+                      enableCandleContextMenu={chartTrainingInteractive && !pickingDecisionTrade}
                       priceSelectionMode={chartTrainingInteractive ? protectionPriceSelection : null}
                       drawings={chartTrainingInteractive ? chartDrawings : []}
                       selectedDrawingId={chartTrainingInteractive ? selectedDrawingId : ""}
                       drawingsRestoreNonce={chartTrainingInteractive ? drawingsRestoreNonce : 0}
                       hideDate={hideTaskDate}
                       hidePrice={hideTaskPrice}
-                      onDecisionSelect={trashPreview ? setSelectedDecisionId : selectDecisionForEditing}
+                      onDecisionSelect={id => {
+                        if (pickingDecisionTrade) return;
+                        if (selectedTradeId) exitTradeInspection();
+                        setSelectedTradeId('');
+                        if (trashPreview) setSelectedDecisionId(id);
+                        else selectDecisionForEditing(id);
+                      }}
                       onCorporateActionSelect={setSelectedCorporateActionId}
                       onProtectionPriceSelect={chartTrainingInteractive ? applyDraftProtectionPrice : ignoreProtectionPriceSelect}
                       onProtectionLineMove={chartTrainingInteractive ? moveProtectionLine : rejectProtectionLineMove}
                       onCandleContextMenu={chartTrainingInteractive ? openDecisionForCandle : ignoreCandleContextMenu}
                       trading={chartTrainingInteractive && !trashPreview ? {
                         scope: chartTradingScope, cancellation: chartPendingCancellation,
+                        draftStopLossLines: draftStopPreview ? [draftStopPreview] : undefined,
                         onMarkerAction: (line, price) => {
                           if (line.kind === "entry-trigger" && line.orderId && price != null) return movePendingOrderPrice(line, price);
                           if ((line.kind === "stop-loss" || line.kind === "take-profit") && (line.positionId || line.orderId)) return moveProtectionLine(line, price);
@@ -10776,7 +11600,15 @@ export function TrainingWorkbench() {
                         normalizePrice: price => Number(protectionPriceText(price)),
                         positions: openPositions.map((position, index) => ({ id: position.id, label: `#${index + 1} ${position.side === "long" ? "买入" : "卖出"} ${position.qty}${marginInstrument ? "手" : "股"}`, side: position.side, referencePrice: currentBar?.close ?? 0 })),
                         quantity: { value: orderQty, unit: marginInstrument ? "手" : "股" },
-                        previewQuantity: positionSizeMode === "risk-percent" ? (choice, price) => effectiveOrderStop ? riskSizingFor(choice.side, price, effectiveOrderStop, choice.orderType)?.quantity ?? "" : "" : undefined,
+                        previewQuantity: positionSizeMode === "risk-percent" ? (choice, price) => {
+                          const stop = effectiveOrderStop ?? inheritedStopFor(choice.side, price, choice.orderType);
+                          return stop ? riskSizingFor(choice.side, price, stop, choice.orderType)?.quantity ?? "" : "";
+                        } : undefined,
+                        previewInheritedStop: (choice, price) => {
+                          const stop = inheritedStopFor(choice.side, price, choice.orderType);
+                          return stop == null ? undefined : trainingPriceLabel(stop);
+                        },
+                        previewAutomaticTarget: appSettings.riskRewardDiscipline.enabled ? (choice, price) => automaticTakeProfit(choice.side, Number(protectionPriceText(price)), choice.orderType) : undefined,
                         onOrder: (choice, rawPrice) => {
                           const price = Number(protectionPriceText(rawPrice));
                           return queueOpenOrder(choice.side, { orderType: choice.orderType, triggerPrice: price });
@@ -10796,29 +11628,28 @@ export function TrainingWorkbench() {
                       onDrawingSelect={chartTrainingInteractive ? (id) => setSelectedDrawingId(id ?? "") : ignoreDrawingSelect}
                     />
                   )}
-                  {(liveMode) && observationHistory.loading && <div className="price-selection-hint" role="status">正在读取历史 K 线…</div>}
-                  {(liveMode) && observationHistory.error && <div className="price-selection-hint" role="alert">{observationHistory.error}<button type="button" onClick={() => void observationHistory.retry()}>重试读取</button></div>}
-                  {selectedCorporateAction && (
-                    <div className="corporate-action-card" role="status">
+                  {(liveMode) && observationHistory.loading && <div className="price-selection-hint" role="status" ref={floatingBars["history-load"]}>正在读取历史 K 线…</div>}
+                  {(liveMode) && observationHistory.error && <div className="price-selection-hint" role="alert" ref={floatingBars["history-load"]}>{observationHistory.error}<button type="button" onClick={() => void observationHistory.retry()}>重试读取</button></div>}
+                  {!hiddenChartMarkers.includes("corporateActions") && selectedCorporateAction && (
+                    <div className="corporate-action-card" role="status" ref={floatingBars["corporate-action-card"]}>
                       <div><span>权息事件 · {selectedCorporateAction.label}</span>{selectedCorporateAction.date && <strong>{selectedCorporateAction.date}</strong>}</div>
                       <p>{selectedCorporateAction.description}</p>
                     </div>
                   )}
                   {protectionPriceSelection && (
-                    <div className="price-selection-hint">
+                    <div className="price-selection-hint" ref={priceBarRef}>
                       点击图表选择{protectionPriceSelection === "stop-loss" ? "止损" : "止盈"}价格
                       <button type="button" onClick={() => setProtectionPriceSelection(null)}>取消</button>
                     </div>
                   )}
-                  {showChartMarkers && selectedDecision && <DecisionDetails record={selectedDecision}
-                    dateLabel={timestamp => hideTaskDate ? 'K线 #' + (selectedDecision.cursor + 1) : formatDate(timestamp, timeframe, activeChartTimeZone)}
-                    priceLabel={value => value.toFixed(instrument.pricePrecision)} hidePrice={hideTaskPrice}
-                    onClose={() => setSelectedDecisionId('')} onLocate={() => locateDecision(selectedDecision)}
-                    onEdit={() => editDecision(selectedDecision)} onDelete={() => deleteDecision(selectedDecision)}
-                    linkedTradeCount={linkedDecisionPositions.length}
-                  />}
+                  {pickingDecisionTrade && (
+                    <div className="price-selection-hint" role="status" ref={floatingBars["trade-link"]}>
+                      点击买卖标记、平仓标记或交易连线
+                      <button type="button" onClick={() => setTradeLinkTarget("")}>取消关联选择</button>
+                    </div>
+                  )}
                   <div className="replay-watermark">{liveMode ? "WATCH · 最新行情" : `REPLAY · ${trainingComplete ? "未来已揭示" : "未来已隐藏"}`} · {chartTimeZoneLabel(activeChartTimeZone)}</div>
-                  <div className="chart-touch-hint">长按 K 线补写决策</div>
+                  <div className="chart-touch-hint" ref={floatingBars["chart-touch-hint"]}>长按 K 线补写决策</div>
                 </div>
               </div>
 
@@ -10829,21 +11660,20 @@ export function TrainingWorkbench() {
                 aria-label="调整看盘区域高度"
                 aria-orientation="horizontal"
                 aria-valuemin={chartHeightMinimum}
-                aria-valuemax={chartHeightLimit}
                 aria-valuenow={actualChartHeight}
-                title="拖动调整看盘区域高度"
+                title={desktopLayout ? "拖动调整看盘区域高度，双击收起或展开下单区" : "拖动调整看盘区域高度"}
+                aria-valuetext={desktopLayout ? `${actualChartHeight} 像素，双击或按回车切换下单区` : undefined}
+                onDoubleClick={desktopLayout ? toggleDock : undefined}
                 onPointerDown={(event) => {
                   if (event.button !== 0) return;
                   const currentHeight = Math.round(chartAreaRef.current?.getBoundingClientRect().height ?? actualChartHeight);
                   chartResizeStart.current = { y: event.clientY, height: currentHeight };
-                  setChartHeight(currentHeight);
-                  setChartHeightAdjusted(true);
                   event.currentTarget.setPointerCapture(event.pointerId);
                 }}
                 onPointerMove={(event) => {
                   if (!chartResizeStart.current) return;
                   const { y, height } = chartResizeStart.current;
-                  setChartHeight(Math.max(chartHeightMinimum, Math.min(chartHeightLimit, Math.round(height + event.clientY - y))));
+                  if (Math.abs(event.clientY - y) >= 2) resizeChart(height + event.clientY - y);
                 }}
                 onPointerUp={() => { chartResizeStart.current = null; }}
                 onPointerCancel={() => { chartResizeStart.current = null; }}
@@ -10851,40 +11681,15 @@ export function TrainingWorkbench() {
                 onKeyDown={(event) => {
                   if (event.key === "ArrowUp" || event.key === "ArrowDown") {
                     event.preventDefault();
-                    setChartHeightAdjusted(true);
-                    setChartHeight(Math.max(chartHeightMinimum, Math.min(chartHeightLimit, actualChartHeight + (event.key === "ArrowDown" ? 20 : -20))));
+                    resizeChart(actualChartHeight + (event.key === "ArrowDown" ? 20 : -20));
+                  } else if (desktopLayout && event.key === "Enter") {
+                    event.preventDefault();
+                    toggleDock();
                   }
                 }}
               />
 
-              {!liveMode && <div className="replay-controls">
-                <div className="progress-meta">
-                  <span>{currentBar ? (hideTaskDate ? `训练第 ${currentTaskProgress.revealed} 根` : formatDate(currentBar.timestamp, timeframe, activeChartTimeZone)) : "--"}</span>
-                  <span title={`进度按当前 ${timeframeLabel(chartTimeframe)} 图表周期计数；切换周期不会改变训练结束时间`} aria-label={`训练范围进度，按当前 ${timeframeLabel(chartTimeframe)} 图表周期计数`}>{loading ? "正在加载…" : trainingTask ? `${currentTaskProgress.revealed} / ${currentTaskProgress.total} 根` : `${cursor + 1} / ${bars.length} 根`}</span>
-                </div>
-                <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
-                <div className="transport">
-                  <button aria-label={rewindLocked ? "随机训练不可重置" : "重置"} title={rewindLocked ? "随机训练为单向揭示，不允许重置" : undefined} disabled={playbackDisabled || rewindLocked} onClick={resetTraining}><RotateCcw size={17} /></button>
-                  <button aria-label={rewindLocked ? "随机训练不可回退" : "上一根"} title={rewindLocked ? "随机训练为单向揭示，不允许查看上一根" : `按当前 ${timeframeLabel(chartTimeframe)} 周期回看一根`} disabled={rewindLocked || playbackDisabled || cursor <= (trainingTask?.startCursor ?? 0)} onClick={revealPrevious}><ChevronLeft size={19} /></button>
-                  <button className="play-button" disabled={playbackDisabled} aria-label={playing ? "暂停" : "播放"} onClick={() => {
-                    const nextPlaying = !playing;
-                    setPlaying(nextPlaying);
-                    appendEvent("playback_toggled", { playing: nextPlaying, speed });
-                  }}>
-                    {playing ? <Pause size={20} /> : <Play size={20} fill="currentColor" />}
-                  </button>
-                  <button ref={nextBarButtonRef} className="replay-next-button" aria-label="下一根" title={`按当前 ${timeframeLabel(chartTimeframe)} 周期前进一根；长按连续前进，松手停止`} aria-describedby="replay-next-hold-help" disabled={playbackDisabled} onClick={revealNext}><ChevronRight size={19} /></button>
-                  <span id="replay-next-hold-help" className="live-sr-only">轻点前进一根，长按连续前进，松手或滑出按钮停止</span>
-                  <button aria-label="前进五根" title={`按当前 ${timeframeLabel(chartTimeframe)} 周期前进五根`} disabled={playbackDisabled} onClick={() => revealMany(5)}><FastForward size={18} /></button>
-                </div>
-                <div className="speed-control">
-                  {[0.5, 1, 2, 5].map((value) => <button key={value} className={speed === value ? "active" : ""} onClick={() => {
-                    setSpeed(value);
-                    appendEvent("playback_speed_changed", { speed: value });
-                  }}>{value}x</button>)}
-                </div>
-              </div>}
-
+              {!desktopLayout && replayControls}
               {trainingComplete && !trainingTask?.randomRun && (
                 <div className="training-complete-banner">
                   <div>
@@ -10892,7 +11697,7 @@ export function TrainingWorkbench() {
                     <strong>{trainingTask ? `${trainingModeLabels[trainingTask.mode]}已自动结束` : "训练已结束"}</strong>
                     <small>已到达设定边界，所有持仓已按最后一根收盘价自动平仓并保存。</small>
                   </div>
-                  <button className="ghost-button" onClick={resetTraining}><RotateCcw size={15} />按原条件重练</button>
+                  <button className="ghost-button" disabled={rewindLocked} title={rewindLocked ? `${rewindLockReason}不可重置` : undefined} onClick={resetTraining}><RotateCcw size={15} />按原条件重练</button>
                   <button className="primary-button" onClick={() => { preemptStartupRandom(); setView("review"); }}><BookOpenCheck size={15} />查看复盘</button>
                 </div>
               )}
@@ -10927,9 +11732,10 @@ export function TrainingWorkbench() {
                       <span>已实现收益率 <strong className={realizedReturnPct >= 0 ? "up" : "down"}>{percent(realizedReturnPct)}</strong></span>
                     </>
                   )}
+                  {desktopLayout && <button type="button" className="dock-toggle" aria-expanded={!dockCollapsed} title={dockCollapsed ? "展开下单区" : "收起下单区"} onClick={toggleDock}>{dockCollapsed ? "展开" : "收起"}</button>}
                   </div>
                   <OrderEntryControls
-                    sizing={{ value: positionSizeMode, options: [{ value: "fixed", label: "固定数量" }, { value: "risk-percent", label: "按止损风险（余额%）" }], onChange: value => { const mode = value as PositionSizeMode; setPositionSizeMode(mode); rememberOrderEntryPreference({ positionSizeMode: mode }); } }}
+                    sizing={{ market: desktopLayout ? marketRules.name.split("（")[0] : undefined, value: positionSizeMode, options: [{ value: "fixed", label: "固定数量" }, { value: "risk-percent", label: "按止损风险（余额%）" }], onChange: value => { const mode = value as PositionSizeMode; setPositionSizeMode(mode); rememberOrderEntryPreference({ positionSizeMode: mode }); } }}
                     order={{ value: orderType, options: [{ value: "market", label: "市价 · 下一根开盘" }, { value: "limit", label: "限价单（Limit Order）" }, { value: "stop", label: "突破单（Stop Order）" }], onChange: value => { const type = value as OrderType; setOrderType(type); setOrderTriggerPrice(""); rememberOrderEntryPreference({ orderType: type }); } }}
                     gap={{ mode: openingGapMode, title: "按顺序点击：高开不买、低开不买、取消此功能", onChange: () => { const nextMode = nextOpeningGapMode(openingGapMode); setOpeningGapMode(nextMode); rememberOrderEntryPreference({ openingGapMode: nextMode }); } }}
                     riskField={positionSizeMode === "risk-percent" && <label>单笔风险（余额%）
@@ -10996,53 +11802,62 @@ export function TrainingWorkbench() {
                               return;
                             }
                             setProtectionPriceSelection((current) => current === "entry-trigger" ? null : "entry-trigger");
-                            setRuleNotice("请在上方 K 线图点击选择委托触发价");
+                            if (!desktopLayout) setRuleNotice("请在上方 K 线图点击选择委托触发价");
                           }}
                         ><MousePointer2 size={12} />图表</button>
                       </span>
                     </label>
                   )}
-                    stop={{ label: "止损", value: effectiveOrderStop ? trainingPriceLabel(effectiveOrderStop) : "", selected: protectionPriceSelection === "stop-loss", pickLabel: "在图表选择保护止损价", clearLabel: "清除保护止损价", title: chartTrainingInteractive ? "点击 K 线图选择止损价格" : `请先切换到 ${timeframeLabel(timeframe)} 周期`, onPick: () => {
+                    stop={{ label: "止损", value: effectiveOrderStop ? trainingPriceLabel(effectiveOrderStop) : "", inheritedValue: inheritedStopLabel, selected: protectionPriceSelection === "stop-loss", pickLabel: "在图表选择保护止损价", clearLabel: "清除保护止损价", title: chartTrainingInteractive ? inheritedStopLabel ? "同方向加仓沿用持仓止损，点击可另选止损价" : "点击 K 线图选择止损价格" : `请先切换到 ${timeframeLabel(timeframe)} 周期`, onPick: () => {
                       if (!chartTrainingInteractive) { setRuleNotice(`请先切换到 ${timeframeLabel(timeframe)} 周期，再在图表选择止损价格`); return; }
-                      setProtectionPriceSelection(current => current === "stop-loss" ? null : "stop-loss"); setRuleNotice("请在上方 K 线图点击选择止损价格");
+                      setProtectionPriceSelection(current => current === "stop-loss" ? null : "stop-loss"); if (!desktopLayout) setRuleNotice("请在上方 K 线图点击选择止损价格");
                     }, onClear: () => clearDraftProtectionPrice("stop-loss") }}
+                    automaticTarget={appSettings.riskRewardDiscipline.enabled ? { buy: automaticTakeProfit("buy", expectedOrderEntry, orderType), sell: marketRules.allowShort ? automaticTakeProfit("sell", expectedOrderEntry, orderType) : undefined } : undefined}
                     target={{ label: "止盈", value: effectiveOrderTarget ? trainingPriceLabel(effectiveOrderTarget) : "", selected: protectionPriceSelection === "take-profit", pickLabel: "在图表选择保护止盈价", clearLabel: "清除保护止盈价", title: chartTrainingInteractive ? "点击 K 线图选择止盈价格" : `请先切换到 ${timeframeLabel(timeframe)} 周期`, onPick: () => {
                       if (!chartTrainingInteractive) { setRuleNotice(`请先切换到 ${timeframeLabel(timeframe)} 周期，再在图表选择止盈价格`); return; }
-                      setProtectionPriceSelection(current => current === "take-profit" ? null : "take-profit"); setRuleNotice("请在上方 K 线图点击选择止盈价格");
+                      setProtectionPriceSelection(current => current === "take-profit" ? null : "take-profit"); if (!desktopLayout) setRuleNotice("请在上方 K 线图点击选择止盈价格");
                     }, onClear: () => clearDraftProtectionPrice("take-profit") }}
-                    info={(liveMode
+                    info={marketRules.name + " · " + describeBuyQuantity(marketRules) + (marketRules.tPlusOne ? " · T+1" : "") + (marketRules.priceLimitRatio ? " · 涨跌幅 " + (marketRules.priceLimitRatio * 100).toFixed(0) + "%" : "") + " · " + (liveMode
                     ? "实时模拟按下一交易日开盘价处理；市价单直接成交，限价单和突破单不满足触发条件时继续挂单，并按确定性成交引擎设置计算费用。"
                     : marginInstrument
                       ? `成交模型 ${EXECUTION_ENGINE_VERSION} · BID K线 · 买入/回补用 Ask，卖出/平多用 Bid · 1 手 ${Number(instrumentEconomics?.contractSize ?? 100000).toLocaleString()} ${marginContractUnit} · ${marginPipLabel} ${oneLotPipValue == null ? "待换算" : `${oneLotPipValue.toFixed(2)} ${instrumentEconomics?.accountCurrency ?? "USD"}`} · 杠杆 1:${instrumentEconomics?.leverage ?? 100} · 强平线 ${instrumentEconomics?.stopOutLevelPct ?? 50}%`
-                      : `成交模型 ${EXECUTION_ENGINE_VERSION} · 佣金 ${executionProfile.commissionRateBps}bp · 滑点 ${executionProfile.slippageBps}bp · 价差 ${executionProfile.spreadBps}bp · 当根量参与 ${executionProfile.maxVolumeParticipationPct || "不限"}${executionProfile.maxVolumeParticipationPct ? "%" : ""}`) + (positionSizeMode === "risk-percent" && effectiveOrderStop ? `；按账户余额 ${money(riskBalance)} × ${riskPercent}% 风险计算；拖动止损线后风险${marginInstrument ? "手数" : "数量"}会自动更新。` : "")}
-                    footer={<>{positionSizeMode === "risk-percent" && !effectiveOrderStop && <small role="status">请先在图表选择止损</small>}
+                      : `成交模型 ${EXECUTION_ENGINE_VERSION} · 佣金 ${executionProfile.commissionRateBps}bp · 滑点 ${executionProfile.slippageBps}bp · 价差 ${executionProfile.spreadBps}bp · 当根量参与 ${executionProfile.maxVolumeParticipationPct || "不限"}${executionProfile.maxVolumeParticipationPct ? "%" : ""}`) + (positionSizeMode === "risk-percent" && effectiveOrderStop ? `；按账户余额 ${money(riskBalance)} × ${riskPercent}% 风险计算；调整预设止损价后自动重算风险${marginInstrument ? "手数" : "数量"}。` : "")}
+                    footer={<>{positionSizeMode === "risk-percent" && !effectiveOrderStop && !inheritedStopLabel && <small role="status">{orderType !== "market" && !expectedOrderEntry ? "请先填写委托触发价" : "请为新单选择止损"}</small>}
                   {protectionPriceSelection && <div className="mobile-protection-selection-hint" role="status">
                     请在上方 K 线图点击选择{protectionPriceSelection === "stop-loss" ? "止损" : protectionPriceSelection === "take-profit" ? "止盈" : "委托触发价"}{positionSizeMode === "risk-percent" && protectionPriceSelection === "stop-loss" ? "，风险手数/数量会自动更新" : ""}。
                   </div>}</>}
                   />
                 </div>
                 <div className="trade-fixed-dock">
-                  <OrderEntryActions quantity={<label><span className="quantity-label">{marginInstrument ? (positionSizeMode === "risk-percent" ? "风险手数" : "手数") : positionSizeMode === "risk-percent" ? "风险数量" : "数量"}</span><input
+                  <OrderEntryActions floatingHost={dockCollapsed ? quickOrderHost : null} quantity={<label title={dockCollapsed && orderType === "market" ? "市价 · 下一根开盘" : undefined}>
+                    {dockCollapsed && (positionSizeMode === "risk-percent" || orderType !== "market") && <span className="quick-order-kind">{positionSizeMode === "risk-percent" && `风险 ${riskPercent}% · `}{orderType === "market" ? "市价" : orderType === "limit" ? "限价" : "突破"} {orderType !== "market" && (orderTriggerPrice ? hideTaskPrice ? "已设价" : orderTriggerPrice : "未设价")}</span>}<span className="quantity-label">{marginInstrument ? (positionSizeMode === "risk-percent" ? "风险手数" : "手数") : positionSizeMode === "risk-percent" ? "风险数量" : "数量"}</span><input
                     aria-label="下单数量"
                     type="number"
-                    min={minimumBuyQuantity(marketRules)}
-                    value={positionSizeMode === "risk-percent" ? riskSizingPreview?.quantity ?? "" : orderQty}
+                    min={minimumOrderQty}
+                    value={positionSizeMode === "risk-percent" ? riskSizingPreview?.quantity ?? "" : fixedOrderQuantity.input ?? orderQty}
+                    aria-invalid={invalidFixedOrderQty || undefined}
                     readOnly={positionSizeMode === "risk-percent"}
                     placeholder={positionSizeMode === "risk-percent" ? "先选止损" : undefined}
                     title={positionSizeMode === "risk-percent" && riskSizingPreview
                       ? `风险预算 ${riskSizingPreview.riskBudget.toFixed(2)}，预计风险 ${riskSizingPreview.estimatedRisk.toFixed(2)}${riskSizingPreview.limitedByMargin ? "，已受可用保证金限制" : riskSizingPreview.limitedByCash ? "，已受可用资金限制" : ""}`
                       : undefined}
                     onChange={(event) => {
-                      const quantity = Math.max(minimumBuyQuantity(marketRules), Number(event.target.value));
-                      setOrderQty(quantity);
-                      appendEvent("order_quantity_changed", { quantity });
+                      const input = event.target.value;
+                      const quantity = event.target.valueAsNumber;
+                      if (!Number.isFinite(quantity) || quantity < minimumOrderQty) {
+                        setFixedOrderQuantity({ ...fixedOrderQuantity, input });
+                        return;
+                      }
+                      setFixedOrderQuantity({ quantity, input });
+                      if (desktopLayout && !liveMode && event.target.validity.valid) rememberQuantity(quantity);
+                      if (quantity !== fixedOrderQuantity.quantity) appendEvent("order_quantity_changed", { quantity });
                     }}
                     step={buyQuantityStep(marketRules)}
                   /></label>}
-                    sell={{ disabled: (!liveMode && trainingComplete) || !marketRules.tradingEnabled || !marketRules.allowShort, title: !marketRules.tradingEnabled ? tradingDisabledReason : !marketRules.allowShort ? `${marketRules.name}禁止卖出开仓` : "", label: !marketRules.tradingEnabled ? currentAssetType === "index" ? "指数不可交易" : "暂不可交易" : marketRules.allowShort ? "卖出开仓" : "A股禁做空", mobileLabel: !marketRules.tradingEnabled ? "不可交易" : marketRules.allowShort ? "卖出" : "禁做空", onClick: () => queueOpenOrder("sell") }}
-                    buy={{ disabled: (!liveMode && trainingComplete) || !marketRules.tradingEnabled, title: !marketRules.tradingEnabled ? tradingDisabledReason : "", label: marketRules.tradingEnabled ? "买入开仓" : currentAssetType === "index" ? "指数不可交易" : "暂不可交易", mobileLabel: marketRules.tradingEnabled ? "买入" : "不可交易", onClick: () => queueOpenOrder("buy") }}>
-                    <button className="flat-button" disabled={(!liveMode && trainingComplete) || !openPositions.some((position) => !pendingOrders.some((order) => order.action === "close" && order.positionId === position.id))} onClick={queueCloseAll}>
-                    <CircleStop size={16} /><span className="desktop-order-label">{openPositions.length && !closablePositions.length ? "次日开盘全平" : "全部平仓"}</span><span className="mobile-order-label">{openPositions.length && !closablePositions.length ? "次日全平" : "全平"}</span>
+                    sell={{ disabled: (!liveMode && trainingComplete) || !marketRules.tradingEnabled || !marketRules.allowShort, title: !marketRules.tradingEnabled ? tradingDisabledReason : !marketRules.allowShort ? `${marketRules.name}禁止卖出开仓` : "", label: dockCollapsed ? "SELL" : !marketRules.tradingEnabled ? currentAssetType === "index" ? "指数不可交易" : "暂不可交易" : marketRules.allowShort ? "卖出开仓" : "A股禁做空", mobileLabel: !marketRules.tradingEnabled ? "不可交易" : marketRules.allowShort ? "卖出" : "禁做空", onClick: () => queueOpenOrder("sell") }}
+                    buy={{ disabled: (!liveMode && trainingComplete) || !marketRules.tradingEnabled, title: !marketRules.tradingEnabled ? tradingDisabledReason : "", label: dockCollapsed ? "BUY" : marketRules.tradingEnabled ? "买入开仓" : currentAssetType === "index" ? "指数不可交易" : "暂不可交易", mobileLabel: marketRules.tradingEnabled ? "买入" : "不可交易", onClick: () => queueOpenOrder("buy") }}>
+                    <button className="flat-button" disabled={(!liveMode && trainingComplete) || !canQueueCloseAll} onClick={queueCloseAll}>
+                    <CircleStop size={16} /><span className="desktop-order-label">{openPositionsAtCursor.length && !closablePositions.length ? "次日开盘全平" : "全部平仓"}</span><span className="mobile-order-label">{openPositionsAtCursor.length && !closablePositions.length ? "次日全平" : "全平"}</span>
                   </button>
                   {liveMode && (
                   <button className={`live-watch-button${liveWatchExists ? " active" : ""}`} disabled={liveWatchExists || !currentBar} onClick={addLiveWatch} title="加入实时观望，不计入实时模拟交易表现">
@@ -11050,13 +11865,13 @@ export function TrainingWorkbench() {
                     </button>
                   )}
                   </OrderEntryActions>
-                <div className={`pending-note ${ruleNotice || !marketRules.tradingEnabled ? "rule-warning" : ""} ${ruleNotice || pendingOrders.length || !marketRules.tradingEnabled ? "has-message" : ""}`}>
-                  {ruleNotice || (!marketRules.tradingEnabled
+                {!desktopLayout && ruleNotice ? <div className="pending-note rule-warning has-message">{ruleNotice}</div> : (!marketRules.tradingEnabled || pendingOrders.length > 0) && <div className={`pending-note has-message${marketRules.tradingEnabled ? "" : " rule-warning"}`}>
+                  {!marketRules.tradingEnabled
                     ? tradingDisabledReason
                     : pendingOrders.length
                      ? `${pendingOrders.length} 笔委托等待成交；${liveMode ? "市价单下一交易日开盘成交，限价/突破单按开盘价触发" : "触价后按当根成交量参与率部分成交，余量继续挂单"}${tradingMode === "capital" ? marginInstrument ? ` · 已预留保证金/费用 ${reservedMarginTotal.toFixed(2)}` : ` · 已预留 ${(cashBalance - availableBuyingPower).toFixed(2)}` : ""}`
-                    : `${marketRules.name}：${describeBuyQuantity(marketRules)}${marginInstrument ? ` · ${instrumentEconomics?.accountCurrency ?? "USD"} 账户 · 1:${instrumentEconomics?.leverage ?? 100}` : ""}${marketRules.tPlusOne ? " · T+1" : ""}${marketRules.priceLimitRatio ? ` · 涨跌幅 ${(marketRules.priceLimitRatio * 100).toFixed(0)}%` : ""}`)}
-                </div>
+                    : null}
+                </div>}
 
                 <div className={`orders-board ${mobileOrdersExpanded ? "mobile-expanded" : ""}`}>
                   <div className="orders-board-head">
@@ -11098,11 +11913,11 @@ export function TrainingWorkbench() {
                             ? evaluatePersonalSopManagement(activeRule, holdingAge)
                             : null;
                           return (
-                            <tr key={position.id}>
-                              <td data-label="仓位"><span className="position-id">#{position.id.slice(0, 6)}</span></td>
+                            <tr key={position.id} onClick={event => { if (!(event.target as HTMLElement).closest('button,input,a')) selectChartTrade(position.id); }}>
+                              <td data-label="仓位"><button type="button" className="position-id evidence-link" title="定位交易并显示关联计划" onClick={() => selectChartTrade(position.id)}>#{position.id.slice(0, 6)}</button></td>
                               <td data-label="方向"><span className={position.side === "long" ? "side-long" : "side-short"}>{position.side === "long" ? "多 / 买" : "空 / 卖"}</span></td>
                               <td data-label="数量">{marginInstrument ? `${position.qty.toFixed(2)} 手` : position.qty}</td>
-                              <td data-label="开仓时间"><span>{trainingDateLabel(position.entryTimestamp)}</span>{holdingStatus?.overMax && <small className="position-sop-warning">超出 SOP {holdingAge} / {activeRule?.management.holdingBarsMax} 根</small>}</td>
+                              <td data-label="开仓时间"><button type="button" className="evidence-link" title="回溯到开仓 K 线" onClick={() => selectChartTrade(position.id, 'entry', true)}>{trainingDateLabel(position.entryTimestamp)}</button>{holdingStatus?.overMax && <small className="position-sop-warning">超出 SOP {holdingAge} / {activeRule?.management.holdingBarsMax} 根</small>}</td>
                               <td data-label="成本价">{trainingPriceLabel(position.entryPrice)}</td>
                               <td data-label="保护价"><OrderProtectionPrice prefix="损" label={`持仓 ${position.id.slice(0, 6)} 止损`} value={position.stopLoss ? trainingPriceLabel(position.stopLoss) : undefined} disabled={loading || protectionCommandRunning || (!liveMode && trainingComplete)} onClear={() => removeProtectionPrice(position.id, "position", "stop-loss")} /><OrderProtectionPrice prefix="盈" label={`持仓 ${position.id.slice(0, 6)} 止盈`} value={position.takeProfit ? trainingPriceLabel(position.takeProfit) : undefined} disabled={loading || protectionCommandRunning || (!liveMode && trainingComplete)} onClear={() => removeProtectionPrice(position.id, "position", "take-profit")} /></td>
                               <td data-label="现价">{trainingPriceLabel(currentBar?.close)}</td>
@@ -11112,7 +11927,7 @@ export function TrainingWorkbench() {
                                 disabled={(!liveMode && trainingComplete) || closeQueued || (!closeValidation.ok && closeValidation.code !== "t_plus_one_locked")}
                                 title={closeValidation.code === "t_plus_one_locked" ? "预约到下一交易日第一根K线开盘平仓" : closeValidation.message}
                                 onClick={() => closeValidation.ok ? queueClosePosition(position.id) : queueCloseNextSession(position.id)}
-                              >{closeQueued ? "已委托" : closeValidation.ok ? "平仓" : closeValidation.code === "t_plus_one_locked" ? "次日开盘平仓" : "不可平仓"}</button></td>
+                              >{closeQueued ? "已委托" : closeValidation.ok ? "平仓" : closeValidation.code === "t_plus_one_locked" ? "次日开盘平仓" : closeValidation.code === "position_not_open_at_bar" ? "尚未开仓" : "不可平仓"}</button></td>
                             </tr>
                           );
                         }) : <tr><td className="orders-empty" colSpan={9}>暂无持仓。市价单在下一根开盘成交，限价单（Limit Order）与突破单（Stop Order）会等待价格触发。</td></tr>}</tbody>
@@ -11123,8 +11938,8 @@ export function TrainingWorkbench() {
                       <table className="orders-table">
                         <thead><tr><th>委托</th><th>动作</th><th>方向</th><th>数量</th><th>提交时间</th><th>关联仓位</th><th>成交规则</th><th>止损</th><th>止盈</th><th>操作</th></tr></thead>
                         <tbody>{pendingOrders.length ? pendingOrders.map((order) => (
-                          <tr key={order.id}>
-                            <td data-label="委托"><span className="position-id">#{order.id.slice(0, 6)}</span></td>
+                          <tr key={order.id} onClick={event => { if (!(event.target as HTMLElement).closest('button,input,a')) selectChartTrade(order.positionId); }}>
+                            <td data-label="委托"><button type="button" className="position-id evidence-link" title="定位委托并显示关联计划" onClick={() => selectChartTrade(order.positionId)}>#{order.id.slice(0, 6)}</button></td>
                             <td data-label="动作">{order.action === "open" ? "开仓" : "平仓"}</td>
                             <td data-label="方向"><span className={order.side === "buy" ? "side-long" : "side-short"}>{order.side === "buy" ? "买入" : "卖出"}</span></td>
                             <td data-label="数量">{order.filledQty
@@ -11151,13 +11966,14 @@ export function TrainingWorkbench() {
                             key={position.id}
                             onMouseEnter={() => setHoveredClosedPositionId(position.id)}
                             onMouseLeave={() => setHoveredClosedPositionId((current) => current === position.id ? null : current)}
+                            onClick={event => { if (!(event.target as HTMLElement).closest('button,input,a')) selectChartTrade(position.id); }}
                           >
-                            <td data-label="仓位"><span className="position-id">#{position.id.slice(0, 6)}</span></td>
+                            <td data-label="仓位"><button type="button" className="position-id evidence-link" title="定位交易并显示关联计划" onClick={() => selectChartTrade(position.id)}>#{position.id.slice(0, 6)}</button></td>
                             <td data-label="方向"><span className={position.side === "long" ? "side-long" : "side-short"}>{position.side === "long" ? "多 / 买" : "空 / 卖"}</span></td>
                             <td data-label="数量">{marginInstrument ? `${position.qty.toFixed(2)} 手` : position.qty}</td>
-                            <td data-label="开仓时间">{trainingDateLabel(position.entryTimestamp)}</td>
+                            <td data-label="开仓时间"><button type="button" className="evidence-link" title="回溯到开仓 K 线" onClick={() => selectChartTrade(position.id, 'entry', true)}>{trainingDateLabel(position.entryTimestamp)}</button></td>
                             <td data-label="成本价">{trainingPriceLabel(position.entryPrice)}</td>
-                            <td data-label="平仓时间">{position.exitTimestamp ? trainingDateLabel(position.exitTimestamp) : "--"}</td>
+                            <td data-label="平仓时间">{position.exitTimestamp ? <button type="button" className="evidence-link" title="回溯到平仓 K 线" onClick={() => selectChartTrade(position.id, 'exit', true)}>{trainingDateLabel(position.exitTimestamp)}</button> : "--"}</td>
                             <td data-label="平仓价">{trainingPriceLabel(position.exitPrice)}</td>
                             <td data-label="费用 / 原因">{(position.totalFees ?? 0).toFixed(2)} · {exitReasonLabel(position.exitReason)}{position.intrabarAmbiguous ? " · 同根冲突" : ""}</td>
                             <td data-label="净盈亏"><strong className={(position.realizedPnl ?? 0) >= 0 ? "up" : "down"}>{tradingMode === "capital" ? money(position.realizedPnl ?? 0) : percent(positionReturnPct(position, position.exitPrice ?? position.entryPrice))}</strong></td>
@@ -11167,19 +11983,11 @@ export function TrainingWorkbench() {
                     )}
                   </div>
                 </div>
-                {orderRejections.length > 0 && (
-                  <div className="rule-rejections">
-                    <strong>最近规则拒单</strong>
-                    {[...orderRejections].reverse().slice(0, 3).map((rejection) => (
-                      <span key={rejection.id}>{trainingDateLabel(rejection.timestamp)} · {rejection.message}</span>
-                    ))}
-                  </div>
-                )}
                 </div>
               </div>
             </section>
 
-            <DecisionPlanCard reasonTagsState={reasonTagsState} onRetryReasonTags={retryReasonTags} panelRef={decisionPanelRef} value={decision} reasonTags={reasonTags}
+            <DecisionPlanCard collapsed={decisionCollapsed} onCollapsedChange={rememberDecisionCollapsed} reasonTagsState={reasonTagsState} onRetryReasonTags={retryReasonTags} panelRef={decisionPanelRef} value={decision} reasonTags={reasonTags}
               onChange={changes => { for (const key of Object.keys(changes) as (keyof Decision)[]) { const value = changes[key]; if (value != null) updateDecision(key, value); } }}
               title={editingDecisionId ? "编辑事前决策" : decisionTarget ? "补写事前决策" : "事前决策卡"}
               hint="先写计划，再揭示下一根" notice={editingDecisionId ? "修改后会替换原记录，并保留原 K 线绑定" : decisionTarget ? "仅补充记录，不回退行情，也不改变持仓" : undefined}
@@ -11240,6 +12048,10 @@ export function TrainingWorkbench() {
                   dateLabel={trainingDateLabel}
                   priceLabel={trainingPriceLabel}
                   onEvidence={openReviewEvidence}
+                  onUnlink={canLinkDecisionTrade ? id => changeDecisionTradeLink(id, false) : undefined}
+                  action={canLinkDecisionTrade && <DecisionTradePicker picking={pickingDecisionTrade} hasTrades={!!tradeMarkers.length}
+                    disabled={!tradeLinkScope || !tradeMarkers.length}
+                    onClick={pickingDecisionTrade ? () => setTradeLinkTarget("") : beginDecisionTradeSelection} />}
                 />
               )}
               </>}
@@ -11250,23 +12062,9 @@ export function TrainingWorkbench() {
         {view === "replay" && liveMode && liveNavigatorResults.length ? (
           <div
             className="live-scan-navigator"
-            style={{ transform: `translate(calc(-50% + ${liveBarOffset.x}px), ${liveBarOffset.y}px)` }}
-            onPointerDown={(event) => {
-              if (event.button !== 0) return;
-              liveBarDragRef.current = {
-                pointerId: event.pointerId,
-                startX: event.clientX,
-                startY: event.clientY,
-                offsetX: liveBarOffset.x,
-                offsetY: liveBarOffset.y,
-              };
-              event.currentTarget.setPointerCapture?.(event.pointerId);
-            }}
-            onPointerUp={(event) => {
-              if (liveBarDragRef.current?.pointerId === event.pointerId) liveBarDragRef.current = null;
-            }}
             role="region"
             aria-label="实时筛选结果导航"
+            ref={liveBarRef}
           >
             <button type="button" aria-label="上一个筛选结果" title="上一个" onPointerDown={(event) => event.stopPropagation()} onClick={() => moveLiveScanResult(-1)}><ChevronLeft size={16} /></button>
             <div className="live-scan-navigator-label">
@@ -11305,29 +12103,16 @@ export function TrainingWorkbench() {
         {view === "replay" && !liveMode && trainingNavigatorActive && trainingNavigatorSessions.length > 1 ? (
           <div
             className="live-scan-navigator training-session-navigator"
-            style={{ transform: `translate(calc(-50% + ${trainingNavigatorOffset.x}px), ${trainingNavigatorOffset.y}px)` }}
-            onPointerDown={(event) => {
-              if (event.button !== 0) return;
-              trainingBarDragRef.current = {
-                pointerId: event.pointerId,
-                startX: event.clientX,
-                startY: event.clientY,
-                offsetX: trainingNavigatorOffset.x,
-                offsetY: trainingNavigatorOffset.y,
-              };
-              event.currentTarget.setPointerCapture?.(event.pointerId);
-            }}
-            onPointerUp={(event) => {
-              if (trainingBarDragRef.current?.pointerId === event.pointerId) trainingBarDragRef.current = null;
-            }}
             role="region"
             aria-label="训练记录导航"
+            ref={historyBarRef}
           >
             <button type="button" aria-label="上一场训练" title="上一场训练" onPointerDown={(event) => event.stopPropagation()} onClick={() => moveTrainingSession(-1)}><ChevronLeft size={16} /></button>
             <div className="live-scan-navigator-label">
               <span>训练切换</span>
               <strong>{trainingNavigatorSessions[trainingNavigatorIndex]?.instrumentId ?? "--"} · {timeframeLabel(trainingNavigatorSessions[trainingNavigatorIndex]?.timeframe ?? "--")}</strong>
               <small>{trainingNavigatorIndex + 1} / {trainingNavigatorSessions.length}</small>
+              {reviewDetailStatus?.error && <small role="alert">读取失败，请再次切换</small>}
             </div>
             <button type="button" aria-label="下一场训练" title="下一场训练" onPointerDown={(event) => event.stopPropagation()} onClick={() => moveTrainingSession(1)}><ChevronRight size={16} /></button>
             <button
@@ -11337,7 +12122,8 @@ export function TrainingWorkbench() {
               title="关闭训练导航"
               onPointerDown={(event) => event.stopPropagation()}
               onClick={() => {
-                trainingBarDragRef.current = null;
+                reviewDetailLoadRef.current?.abort();
+                setReviewDetailStatus(null);
                 setTrainingNavigatorActive(false);
               }}
             ><X size={14} /></button>
@@ -11361,17 +12147,18 @@ export function TrainingWorkbench() {
                 <button type="button" role="tab" aria-selected={performanceSection === "watch"} className={performanceSection === "watch" ? "active" : ""} onClick={() => setPerformanceSection("watch")}>实时观望 <span>{liveStateReady ? liveWatchlist.length : "—"}</span></button>
               </div>
               {performanceSection === "sop" && <button type="button" className="ghost-button performance-discipline-button" onClick={() => openSettingsPanel("discipline")}><Settings2 size={14} aria-hidden="true" />交易纪律设置</button>}
+              {showTrainingPerformance && reviewHistoryStatus === "error" && <button type="button" className="ghost-button" onClick={() => void loadReviewHistory()}>重试读取训练记录</button>}
             </div>
 
             {performanceSection === "sop" ? (
               <section className="performance-sop-panel">
-                <PersonalSopRecommendations
+                {reviewHistoryStatus === "ready" && <PersonalSopRecommendations
                   recommendations={personalSopRecommendations}
                   scopeSummaries={personalSopScopeSummaries}
                   activeRule={appSettings.activePersonalSopRule}
                   formatResult={(value) => percent(value)}
                   onApply={applyPersonalSopRule}
-                />
+                />}
                 <section className="sop-logic-card">
                   <div><span className="section-label">RULE LOGIC</span><h2>它会管理什么</h2></div>
                   <div className="sop-logic-grid">
@@ -11625,7 +12412,7 @@ export function TrainingWorkbench() {
                 <label>品种
                   <select value={performanceFilters.instrumentId} onChange={(event) => setPerformanceFilters((filters) => ({ ...filters, instrumentId: event.target.value }))}>
                     <option value="all">全部品种</option>
-                    {[...new Set(performanceSessionSummaries.map((summary) => summary.session.instrumentId))].map((value) => <option key={value} value={value}>{value}</option>)}
+                    {[...new Set(trainingHistoryRows.map(({ session }) => session.instrumentId))].map((value) => <option key={value} value={value}>{value}</option>)}
                   </select>
                 </label>
                 <label>市场
@@ -11690,6 +12477,7 @@ export function TrainingWorkbench() {
               </div>
             </article>
 
+            {reviewHistoryStatus === "ready" && <>
             <div className="filtered-performance-head">
               <div>
                 <span className="section-label">当前训练集</span>
@@ -11782,61 +12570,71 @@ export function TrainingWorkbench() {
               </div>
             </div>
 
+            </>}
             <article className="performance-sessions">
               <div className="performance-section-head">
                 <div><span className="section-label">训练明细</span><h2>选择具体训练</h2></div>
                 <small>训练结果统一按上方主卡显示{performanceHeroUsesAmount ? "资金" : "收益率"}；选中一场后，可以查看完整复盘或继续训练。</small>
               </div>
-              {filteredSessionSummaries.length ? (
+              {visiblePerformanceRows.length ? (
                 <div className="performance-session-list">
                   <div className="performance-session-header">
                     <span>训练</span><span>模式 / 区间</span><span>状态</span><span>结果（{performanceHeroUsesAmount ? "资金" : "收益率"}）</span><span>创建时间</span><span>操作</span>
                   </div>
-                  {filteredSessionSummaries.map((summary) => (
+                  {visiblePerformanceRows.map(({ session, summary }) => (
                     <div
-                      className={`performance-session-row ${selectedPerformanceSession?.session.id === summary.session.id ? "selected" : ""}`}
-                      key={summary.session.id}
+                      className={`performance-session-row ${selectedPerformanceSessionId === session.id ? "selected" : ""}`}
+                      key={session.id}
                       role="button"
                       tabIndex={0}
-                      aria-label={`选择训练 ${summary.session.instrumentId} ${timeframeLabel(summary.session.timeframe)}`}
-                      onClick={() => setSelectedPerformanceSessionId(summary.session.id)}
+                      aria-label={`选择训练 ${session.instrumentId} ${timeframeLabel(session.timeframe)}`}
+                      onClick={() => setSelectedPerformanceSessionId(session.id)}
                       onKeyDown={(event) => {
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
-                          setSelectedPerformanceSessionId(summary.session.id);
+                          setSelectedPerformanceSessionId(session.id);
                         }
                       }}
                     >
-                      <span><strong>{summary.session.instrumentId}</strong><small>{timeframeLabel(summary.session.timeframe)}</small></span>
-                      <span><strong>{summary.modeLabel}</strong><small>{summary.rangeLabel}{summary.task?.patternFilter ? ` · 形态：${summary.task.patternFilter.presetNames.join("、") || summary.task.patternFilter.presetIds.join("、")}` : ""}</small></span>
-                      <span className={summary.task?.status === "completed" ? "session-status completed" : "session-status"}>{summary.task?.status === "completed" ? "已完成" : "可继续"}</span>
-                      <span className="performance-session-result">
+                      <span><strong>{session.instrumentId}</strong><small>{timeframeLabel(session.timeframe)}</small></span>
+                      <span><strong>{summary?.modeLabel ?? "—"}</strong>{summary && <small>{summary.rangeLabel}{summary.task?.patternFilter ? ` · 形态：${summary.task.patternFilter.presetNames.join("、") || summary.task.patternFilter.presetIds.join("、")}` : ""}</small>}</span>
+                      <span className={summary?.task?.status === "completed" ? "session-status completed" : "session-status"}>{summary ? (summary.task?.status === "completed" ? "已完成" : "可继续") : "—"}</span>
+                      {summary ? <span className="performance-session-result">
                         <strong className={(performanceHeroUsesAmount ? summary.pnl.total : summary.returnPct) >= 0 ? "up" : "down"}>{performanceHeroUsesAmount ? money(summary.pnl.total) : percent(summary.returnPct)}</strong>
                         <small>{summary.closedTradePnls.length} 笔已平仓 · {summary.winningTrades}胜/{summary.losingTrades}负/{summary.flatTrades}平</small>
-                      </span>
-                      <time>{new Date(summary.session.createdAt).toLocaleString("zh-CN")}</time>
+                      </span> : <span className="performance-session-result">—</span>}
+                      <time>{formatReviewSessionTimestamp(reviewSessionTimestamp(session, "createdAt"))}</time>
                       <span className="performance-row-actions">
                         <button
                           className="review-session"
+                          disabled={reviewDetailStatus?.id === session.id && !reviewDetailStatus.error}
                           onClick={(event) => {
                             event.stopPropagation();
-                            inspectSession(summary.session, true);
+                            void openReviewHistoryRecord(session, "review");
                           }}
                         ><BookOpenCheck size={14} />查看复盘</button>
                         <button
                           className="resume-session"
+                          disabled={reviewDetailStatus?.id === session.id && !reviewDetailStatus.error}
                           onClick={(event) => {
                             event.stopPropagation();
-                            resumeSession(summary.session, false, filteredSessionSummaries.map((item) => item.session));
+                            void openReviewHistoryRecord(session, "resume", filteredPerformanceRows.map((item) => item.session));
                           }}
-                        ><RotateCcw size={14} />{summary.task?.status === "completed" ? "查看训练" : "继续训练"}</button>
+                        ><RotateCcw size={14} />{summary?.task?.status === "completed" ? "查看训练" : "继续训练"}</button>
+                        {reviewDetailStatus?.id === session.id && reviewDetailStatus.error && <small role="alert">{reviewDetailStatus.error}</small>}
                       </span>
                     </div>
                   ))}
+                  {performanceVisibleCount < filteredPerformanceRows.length && (
+                    <button type="button" className="review-session-load-more" onClick={() => setPerformancePage({
+                      scope: performancePageScope,
+                      count: nextReviewSessionVisibleCount(performanceVisibleCount, filteredPerformanceRows.length),
+                    })}>加载更多</button>
+                  )}
                 </div>
-              ) : (
+              ) : reviewHistoryStatus === "ready" ? (
                 <div className="empty-state">没有符合当前筛选条件的训练，可以清除筛选后重新选择。</div>
-              )}
+              ) : null}
 
             </article>
               </>
@@ -11871,16 +12669,16 @@ export function TrainingWorkbench() {
             </div>
             <div className="database-summary">
               <div><strong>{dataMarketInstrumentCount.toLocaleString()}</strong><span>品种</span></div>
-              <div><strong>{coverageSummary.barCount.toLocaleString()}</strong><span>K 线总数</span></div>
-              <div><strong>{coverageSummary.timeframeCount}</strong><span>周期</span></div>
+              <div><strong>{coverageForScope?.summary.barCount.toLocaleString() ?? "—"}</strong><span>K 线总数</span></div>
+              <div><strong>{coverageForScope?.summary.timeframeCount ?? "—"}</strong><span>周期</span></div>
               <div><strong>0</strong><span>已知异常</span></div>
             </div>
             <DataSourceManager
               market={dataMarket}
-              hasData={coverageSummary.hasNonSampleData}
+              hasData={Boolean(coverageForScope?.summary.hasNonSampleData)}
               onOpenSettings={() => openSettingsPanel("data")}
               onDataChanged={async (changedMarket) => {
-                if (changedMarket !== activeDataMarketRef.current) return;
+                if (changedMarket !== activeCoverageRef.current.market) return;
                 await Promise.all([loadCoverage(), loadInstrumentCatalog()]);
                 // Keep live-observation marks in sync when the database page
                 // finishes an import, incremental update, or repair.
@@ -11906,22 +12704,21 @@ export function TrainingWorkbench() {
                   setCoveragePage(1);
                 }}>清除</button>}
               </form>
-              <span>
-                {coverageLoading ? "正在读取…" : `共 ${coverageTotal.toLocaleString()} 条，仅渲染当前 ${coverage.length} 条`}
-              </span>
+              {coverageTotal !== undefined && <span>共 {coverageTotal.toLocaleString()} 条</span>}
+              {coverageError === coverageScope && <button type="button" className="ghost-button" onClick={() => void loadCoverage()}>重试读取数据</button>}
               <button
                 type="button"
                 className="coverage-delete-button"
-                disabled={!selectedCoverageKeys.length || coverageLoading}
+                disabled={coverageDeleting || !coverage.some(item => selectedCoverageKeys.includes(coverageKey(item)))}
                 onClick={() => void deleteSelectedCoverage()}
               >
                 <Trash2 size={13} />删除所选数据
                 {selectedCoverageKeys.length > 0 && ` (${selectedCoverageKeys.length})`}
               </button>
               <div>
-                <button disabled={coveragePage <= 1 || coverageLoading} onClick={() => setCoveragePage((value) => Math.max(1, value - 1))}><ChevronLeft size={14} />上一页</button>
-                <strong>{coveragePage} / {Math.max(1, Math.ceil(coverageTotal / coveragePageSize))}</strong>
-                <button disabled={coveragePage >= Math.ceil(coverageTotal / coveragePageSize) || coverageLoading} onClick={() => setCoveragePage((value) => value + 1)}>下一页<ChevronRight size={14} /></button>
+                <button disabled={coveragePage <= 1} onClick={() => setCoveragePage((value) => Math.max(1, value - 1))}><ChevronLeft size={14} />上一页</button>
+                {coverageTotal !== undefined && <strong>{coveragePage} / {Math.max(1, Math.ceil(coverageTotal / coveragePageSize))}</strong>}
+                <button disabled={coverageTotal === undefined || coveragePage >= Math.ceil(coverageTotal / coveragePageSize)} onClick={() => setCoveragePage((value) => value + 1)}>下一页<ChevronRight size={14} /></button>
               </div>
             </div>
             <div className="coverage-table-wrap">
@@ -12019,13 +12816,14 @@ export function TrainingWorkbench() {
               hasReviewedSession={Boolean(reviewedSession)}
               resultWarning={reviewQuantityWarning}
               reviewMetrics={reviewMetrics}
+              metricsLoading={showCurrentReview && !currentReviewMetrics}
               timeframe={reviewedSession?.session.timeframe ?? timeframe}
               onOpenPatternFilters={openPatternFiltersPanel}
               onOpenSettings={() => openSettingsPanel()}
-              linkedDecisionLabel={(id) => {
-                const linked = id ? reviewDecisionById.get(id) : undefined;
-                return linked ? linked.decision.marketState || linked.decision.location || "已关联" : undefined;
-              }}
+              linkedDecisionLabel={positionId => reviewTradeDecisionLinks.get(positionId)?.map(id => {
+                const linked = reviewDecisionById.get(id);
+                return linked?.decision.marketState || linked?.decision.location || "已关联";
+              }).join("、")}
               onBack={() => duplicateTrainingPreview ? returnFromDuplicateTrainingPreview() : setReviewedSession(null)}
               onEvidence={openReviewEvidence}
               formatDate={(timestamp, targetTimeframe) => formatDate(timestamp, targetTimeframe, reviewChartTimeZone)}
@@ -12037,21 +12835,23 @@ export function TrainingWorkbench() {
             <div className="review-columns">
               <div className="review-module-stack">
               <ReviewChartPreview
-                key={reviewedSession ? `${reviewedSession.session.id}:${reviewPreviewSnapshot?.snapshotId ?? "loading"}` : "current-training"}
+                key={reviewedSession ? `${reviewedSession.session.id}:${reviewPreviewSnapshot?.snapshotId ?? "loading"}` : `${sessionId}:${instrument.id}:${timeframe}`}
                 bars={reviewPreviewBars}
                 instrument={reviewPreviewInstrument}
                 displayTimezone={reviewChartTimeZone}
                 displayTimezoneLabel={chartTimeZoneLabel(reviewChartTimeZone)}
-                timeframe={timeframeLabel(reviewPreviewTimeframe)}
+                sourceTimeframe={reviewPreviewTimeframe}
                 dataIndexOffset={reviewPreviewDataIndexOffset}
                 movingAverageSettings={movingAverageSettings}
                 macdSettings={macdSettings}
+                atrSettings={atrSettings}
                 initialDrawings={reviewState.drawings}
                 tradeMarkers={reviewPreviewTradeMarkers}
                 decisionMarkers={reviewPreviewDecisionMarkers}
                 decisionRecords={reviewState.decisionSubmissions} selectedDecisionId={reviewDecisionFocus.id} focusNonce={reviewDecisionFocus.nonce}
+                decisionTradeLinks={reviewTradeDecisionLinks}
                 onDecisionSelect={id => setReviewDecisionFocus(previous => ({ id, nonce: previous.nonce + 1 }))}
-                showChartMarkers={showChartMarkers} onChartMarkersChange={setShowChartMarkers}
+                hiddenChartMarkers={hiddenChartMarkers} onChartMarkersChange={setHiddenChartMarkers}
                 corporateActionMarkers={reviewPreviewCorporateActionMarkers}
                 corporateActionsError={reviewedSession ? reviewChartStateForSession?.corporateActionsError : corporateActionsError}
                 onCorporateActionSelect={setSelectedCorporateActionId}
@@ -12062,21 +12862,29 @@ export function TrainingWorkbench() {
                 dateLabel={timestamp => formatDate(timestamp, reviewedSession?.session.timeframe ?? timeframe, reviewChartTimeZone)}
                 priceLabel={value => value.toFixed(instrument.pricePrecision)}
                 onLocate={record => setReviewDecisionFocus(previous => ({ id: record.id, nonce: previous.nonce + 1 }))}
-                linkedTrades={record => <span className="decision-history-linked">{reviewState.positions.filter(position => position.decisionSubmissionId === record.id).length ? '已关联 ' + reviewState.positions.filter(position => position.decisionSubmissionId === record.id).length + ' 笔交易' : '尚未关联交易'}</span>}
+                linkedTrades={record => {
+                  const count = reviewTradeCountByPlan.get(record.id);
+                  return <span className="decision-history-linked">{count ? `已关联 ${count} 笔交易` : '尚未关联交易'}</span>;
+                }}
               />
               </div>
               <div className="review-module-stack">
               <SessionHistoryPanel
                 items={reviewHistoryItems}
-                totalCount={sessionSummaries.length}
+                totalCount={reviewHistoryHeaders.length}
+                historyStatus={reviewHistoryStatus}
+                detailStatus={reviewDetailStatus}
+                onRetryHistory={() => void loadReviewHistory()}
                 filters={reviewSessionFilters}
+                sort={reviewSessionSort}
                 timeframes={timeframes}
                 modeOptions={reviewModeOptions}
                 auditEvents={reviewAuditEvents}
-                emptyText={sessionSummaries.length
+                emptyText={reviewHistoryHeaders.length
                   ? "没有符合当前筛选条件的训练。"
                   : "这里还没有保存记录。点击“保存训练”，或完成一场有结束边界的训练后，才会出现在这里。"}
                 onFilterChange={(update) => setReviewSessionFilters((filters) => ({ ...filters, ...update }))}
+                onSortChange={setReviewSessionSort}
                 onResetFilters={() => setReviewSessionFilters(defaultReviewSessionFilters)}
                 emptyActivityCount={emptyReviewSessionSummaries.length}
                 batchDeleteRunning={emptySessionCleanupRunning}
@@ -12085,11 +12893,11 @@ export function TrainingWorkbench() {
                 onDeleteSelected={(ids) => void deleteTrainingSessions(filteredReviewSessionSummaries.filter((summary) => ids.includes(summary.session.id)))}
                 onReview={(id) => {
                   const summary = filteredReviewSessionSummaries.find((item) => item.session.id === id);
-                  if (summary) inspectSession(summary.session);
+                  if (summary) void openReviewHistoryRecord(summary.session, "review");
                 }}
                 onResume={(id) => {
                   const summary = filteredReviewSessionSummaries.find((item) => item.session.id === id);
-                  if (summary) resumeSession(summary.session, false, filteredReviewSessionSummaries.map((item) => item.session));
+                  if (summary) void openReviewHistoryRecord(summary.session, "resume", filteredReviewSessionSummaries.map((item) => item.session));
                 }}
                 onDelete={(id) => {
                   const summary = filteredReviewSessionSummaries.find((item) => item.session.id === id);
@@ -12102,5 +12910,6 @@ export function TrainingWorkbench() {
         )}
       </main>
     </div>
+    </EconomicProvider>
   );
 }

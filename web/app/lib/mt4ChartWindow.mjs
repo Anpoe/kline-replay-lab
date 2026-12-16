@@ -1,11 +1,11 @@
 import { mt4ServerTime } from './mt4Clock.mjs';
 import { mt4CandleCloseTime } from './mt4CandleCountdown.mjs';
 
-export const DEFAULT_MT4_CHART_MOTION = Object.freeze({ enabled: false, startSeconds: 10, endSeconds: 10, soundEnabled: false });
+export const DEFAULT_MT4_CHART_MOTION = Object.freeze({ enabled: false, startSeconds: 10, endSeconds: 10, soundEnabled: false, autoReturn: false });
 export function normalizeMt4ChartMotion(value) {
   const input = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const seconds = (value, fallback) => typeof value === 'number' && Number.isFinite(value) ? Math.max(1, Math.min(86400, Math.round(value))) : fallback;
-  return { enabled: input.enabled === true, startSeconds: seconds(input.startSeconds, 10), endSeconds: seconds(input.endSeconds, 10), soundEnabled: input.soundEnabled === true };
+  return { enabled: input.enabled === true, startSeconds: seconds(input.startSeconds, 10), endSeconds: seconds(input.endSeconds, 10), soundEnabled: input.soundEnabled === true, autoReturn: input.autoReturn === true };
 }
 
 export function shouldPlayMt4WindowSound(previous, next) {
@@ -14,8 +14,11 @@ export function shouldPlayMt4WindowSound(previous, next) {
     && ['enabled', 'soundEnabled', 'startSeconds', 'endSeconds'].every(key => previous.settings[key] === next.settings[key]);
 }
 
-export function mt4ChartWindow({ settings, openTime, timeframe, serverTime, receivedAt, now, connected, anchor, monotonicNow }) {
-  if (!settings.enabled) return 'live';
+export function mt4ChartWindow(input) {
+  return input.settings.enabled ? mt4MotionWindow(input) : 'live';
+}
+
+export function mt4MotionWindow({ settings, openTime, timeframe, serverTime, receivedAt, now, connected, anchor, monotonicNow }) {
   if (!connected || !(receivedAt > 0) || now - receivedAt > 15000) return 'paused';
   if (!(serverTime > 0) || !Number.isFinite(serverTime)) return 'clock';
   const closeTime = mt4CandleCloseTime(openTime, timeframe);
@@ -23,6 +26,15 @@ export function mt4ChartWindow({ settings, openTime, timeframe, serverTime, rece
   const time = mt4ServerTime({ serverTime, receivedAt, now, anchor, monotonicNow });
   if (time < openTime || time >= closeTime) return 'waiting';
   return time < openTime + settings.startSeconds * 1000 || time >= closeTime - settings.endSeconds * 1000 ? 'live' : 'frozen';
+}
+
+export function shouldReturnToMt4Window(previous, next) {
+  if (!previous || previous.scope !== next.scope || next.window !== 'live') return false;
+  if (previous.window === 'frozen') return true;
+  if (previous.window !== 'live' && previous.window !== 'waiting') return false;
+  const previousClose = mt4CandleCloseTime(previous.openTime, next.timeframe);
+  // A genuine session gap breaks an otherwise continuous close-to-open window.
+  return previousClose != null && next.openTime > previousClose;
 }
 
 /** A new scope/bar takes one genuine snapshot; ticks outside the window retain it. */

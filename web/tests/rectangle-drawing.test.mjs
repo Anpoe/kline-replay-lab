@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { rectangleOverlay, rectangleControlPoints } from '../app/lib/rectangleDrawing.ts';
 import { drawingVisualStyles } from '../app/lib/drawingStyles.ts';
+import { drawingMarkerCategory } from '../app/lib/chartMarkerVisibility.mjs';
+import { normalizePositionDrawing } from '../app/lib/positionDrawing.ts';
 
 const anchors = [{ timestamp: 1000, dataIndex: 1, value: 100 }, { timestamp: 4000, dataIndex: 4, value: 80 }];
 test('two saved diagonal anchors expose four native resize handles without changing the saved format', () => {
@@ -16,6 +18,19 @@ test('two saved diagonal anchors expose four native resize handles without chang
   const fn = new Function(ts.transpileModule(serialize+'\nreturn serializeDrawing;', {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText)();
   const saved = fn({name:'trainingRectangle',points,styles:{},extendData:{}},10);
   assert.deepEqual(saved.points, anchors.map(p=>({...p,dataIndex:p.dataIndex+10})));
+});
+
+test('the chart can mutate its drawing properties without rewriting the saved snapshot', () => {
+  const path = '../app/components/KLineReplayChart.tsx';
+  const parsed = ts.createSourceFile(path,readFileSync(new URL(path,import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+  const serialize = parsed.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='serializeDrawing').getText(parsed);
+  const fn = new Function(ts.transpileModule(serialize+'\nreturn serializeDrawing;', {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText)();
+  const overlay = {name:'trainingText',points:[anchors[0]],styles:{text:{size:18}},extendData:{text:'第一次标注'}};
+  const saved = fn(overlay,0);
+  overlay.styles.text.size = 24;
+  overlay.extendData.text = '回改';
+  assert.deepEqual(saved.styles,{text:{size:18}});
+  assert.deepEqual(saved.extendData,{text:'第一次标注'});
 });
 
 for (const index of [0,1,2,3]) test(`corner ${index} moves both axes and leaves its opposite corner fixed even when crossing`, () => {
@@ -41,6 +56,43 @@ test('initial placement builds all corners and borderless rectangles retain fill
 
 const chartSource=readFileSync(new URL('../app/components/KLineReplayChart.tsx',import.meta.url),'utf8');
 const ast=ts.createSourceFile('chart.tsx',chartSource,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+
+import { drawingTradeKeys } from '../app/lib/drawingTradeLinks.ts';
+
+test('hiding the drawing layer preserves object visibility when saving, restoring, or showing it again', () => {
+  const names = ['temporarilyHiddenDrawings', 'syncDrawingVisibility', 'serializeDrawing', 'getPersistedDrawings'];
+  const source = ast.statements.filter(node => names.includes(node.name?.text ?? node.declarationList?.declarations[0]?.name.getText(ast)))
+    .map(node => node.getText(ast)).join('\n');
+  const code = ts.transpileModule(source + '\nreturn { syncDrawingVisibility, getPersistedDrawings };',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const { syncDrawingVisibility, getPersistedDrawings } = new Function('USER_DRAWING_GROUP', 'drawingMarkerCategory', 'uncommittedAnnotations', 'drawingTradeKeys', code)('user-drawings', drawingMarkerCategory, new WeakSet(), drawingTradeKeys);
+  const makeOverlay = (id, visible, currentStep = -1) => ({ id, name: 'trainingRectangle', points: anchors, visible, currentStep });
+  const note = { ...makeOverlay('note', true), name: 'trainingTextBox' };
+  let overlays = [makeOverlay('shown', true), makeOverlay('hidden', false), makeOverlay('unfinished', true, 1), note];
+  const chart = {
+    getOverlays({ groupId }) { assert.equal(groupId, 'user-drawings'); return overlays; },
+    overrideOverlay({ id, visible }) { overlays.find(overlay => overlay.id === id).visible = visible; },
+  };
+
+  syncDrawingVisibility(chart, ['shapes']);
+  assert.deepEqual(overlays.map(overlay => overlay.visible), [false, false, true, true]);
+  const saved = getPersistedDrawings(chart, 0);
+  assert.deepEqual(saved.map(({ id, visible }) => [id, visible]), [['shown', true], ['hidden', false], ['note', true]]);
+  overlays = saved.map(drawing => ({ ...drawing, currentStep: -1 }));
+  syncDrawingVisibility(chart, ['shapes']);
+  assert.deepEqual(overlays.map(overlay => overlay.visible), [false, false, true]);
+  syncDrawingVisibility(chart, ['notes']);
+  assert.deepEqual(overlays.map(overlay => overlay.visible), [true, false, false]);
+  syncDrawingVisibility(chart, []);
+  assert.deepEqual(overlays.map(overlay => overlay.visible), [true, false, true]);
+  overlays[0].extendData = { linkedTradeKeys: ['one', 'two'] };
+  for (const selectedTradeKey of [undefined, 'one', 'other', 'two', undefined]) {
+    syncDrawingVisibility(chart, [], undefined, { selectedTradeKey, records: [], selectedIds: [] });
+    assert.equal(overlays[0].visible, ['one', 'two'].includes(selectedTradeKey));
+    assert.equal(getPersistedDrawings(chart, 0)[0].visible, true);
+  }
+});
+
 let effect;
 const visit=node=>{if(ts.isCallExpression(node)&&node.expression.getText(ast)==='useEffect'&&node.arguments[0]?.getText(ast).includes('const createNext ='))effect=node.arguments[0].getText(ast);ts.forEachChild(node,visit);};visit(ast);
 function drawingSession() {
@@ -51,8 +103,13 @@ function drawingSession() {
     removeOverlay({id}){const o=overlays.find(o=>o.id===id&&!o.removed);if(o){o.removed=true;o.onRemoved({chart,overlay:o});}},
   };
   const context={USER_DRAWING_GROUP:'drawings',drawingKey:'trainingRectangle:1',chartRef:{current:chart},drawingRequestRef:{current:{name:'trainingRectangle',nonce:1}},
+    normalizePositionDrawing, syncDrawingVisibility(){}, hiddenChartMarkersRef:{current:[]}, timeframe:'1m', decisionContextRef:{current:undefined},
     setDrawingInteraction:value=>context.active=value,onDrawingCancelRef:{current:()=>cancelled++},rememberDrawingContext(){},
-    enableTextBoxFreeMovement(){},syncTrainingTextBoxScale(){},selectedTrainingTextId:'',suppressDrawingEventsRef:{current:false},dataIndexOffsetRef:{current:0},
+    enableFreeAnnotationMovement(){},usesFreeAnnotationPosition:()=>false,syncTrainingTextBoxScale(){},primaryDrawingRef:{current:''},suppressDrawingEventsRef:{current:false},dataIndexOffsetRef:{current:0},
+    completedDrawingPoints: overlay => overlay.points, anchorDrawingNote(){}, keepDrawingRef:{current:true},
+    startUserDrawingDrag(){}, finishUserDrawingDrag(){}, moveDrawing(){},
+    clickAnnotation(){}, doubleClickDrawing(){}, closeAnnotationEditor(){}, openAnnotationEditor(){}, isArrowAnnotation: () => false, editDrawingTextOnChart: () => false, uncommittedAnnotations: new WeakSet(),
+    drawingPointerDown: {current: null}, isDirectionPosition: () => false, isVariableDrawing: () => false, setCanFinishPath(){},
     onDrawingsChangeRef:{current:value=>saved.push(value)},onDrawingSelectRef:{current:value=>selected.push(value)},
     getPersistedDrawings:chart=>chart.getOverlays().filter(o=>o.currentStep===-1).map(o=>o.id),queueMicrotask:fn=>microtasks.push(fn)};
   const cleanup=new Function('context',`with(context){return (${ts.transpileModule(effect,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText.trim().replace(/;$/,'')})();}`)(context);

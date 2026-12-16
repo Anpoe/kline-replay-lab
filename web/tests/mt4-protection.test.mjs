@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { prepareMt4Protection } from '../app/features/mt4/mt4Protection.mjs';
 import * as protection from '../app/features/mt4/mt4Protection.mjs';
+import { protectionLineText } from '../app/lib/tradeProtection.ts';
 const order={ticket:42,symbol:'XAUUSD',type:0,openTime:100,closeTime:0,stopLoss:1990,takeProfit:2030};
 const state={accountKey:'account-a',connection:'connected',enabled:true,unresolved:0,snapshot:{account:{connected:true,tradeAllowed:true},orders:[order]}};
 const edit={accountKey:'account-a',order:{...order},field:'stopLoss'};
@@ -10,6 +11,37 @@ const input={state,edit,id:'protection-1',values:{stopLoss:'1992.50',takeProfit:
 const dragOrder={...order,openPrice:2000,lots:.1};
 const dragState={...state,selection:{symbol:'XAUUSD',timeframe:15},snapshot:{...state.snapshot,executionVersion:3,capturedAt:1000,chart:{symbol:'XAUUSD'},symbols:[{symbol:'XAUUSD',digits:2,bid:2001,ask:2002,quoteTime:1000}],orders:[dragOrder]}};
 const lines=(current=dragState,options={})=>protection.deriveMt4OrderProtectionLines({state:current,symbol:'XAUUSD',timestamp:1000000,digits:2,movable:true,...options});
+
+test('MT4 pending edits carry automatic take profit with the revised entry or stop', () => {
+  const pending = { ...dragOrder, type: 2 };
+  const current = { ...dragState, snapshot: { ...dragState.snapshot, orders: [pending], symbols: [{ ...dragState.snapshot.symbols[0], tickSize: .01 }] } };
+  const riskRewardDiscipline = { enabled: true, ratio: 2 };
+  const move = (state, field, price) => protection.prepareMt4ProtectionDrag({ state, line: lines(state).find(line => line.field === field), price, riskRewardDiscipline, id: 'move' });
+  assert.equal(move(current, 'entry', 1998).takeProfit, 2014);
+  const changed = move(current, 'stopLoss', 1995);
+  assert.equal(changed.stopLoss, 1995);
+  assert.equal(changed.takeProfit, 2010);
+  assert.equal(move(dragState, 'stopLoss', 1995).takeProfit, 2030);
+});
+
+test('protective chart labels show signed account-currency estimates at confirmed and dragged prices', () => {
+  const order = { ...dragOrder, swap: -3, commission: -5 };
+  const short = { ...order, ticket: 43, type: 1, stopLoss: 2010, takeProfit: 1970 };
+  const pending = { ...order, ticket: 44, type: 2 };
+  const snapshot = { ...dragState.snapshot, account: { ...dragState.snapshot.account, currency: 'GBP' },
+    symbols: [{ ...dragState.snapshot.symbols[0], tickSize: .05, tickValue: 2 }], orders: [order, short, pending] };
+  const chartLines = lines({ ...dragState, snapshot });
+  const text = (ticket, field, price) => protectionLineText(chartLines.find(line => line.order.ticket === ticket && line.field === field), price);
+  assert.deepEqual(text(42, 'entry'), { label: '#42 买入 · 2000.00' });
+  assert.deepEqual(text(42, 'stopLoss'), { label: '#42 止损 · 1990.00', estimate: '预计 -40.00 GBP' });
+  assert.deepEqual(text(42, 'stopLoss', 2001.001), { label: '#42 止损 · 2001.00', estimate: '预计 +4.00 GBP' });
+  assert.equal(text(42, 'takeProfit').estimate, '预计 +120.00 GBP');
+  assert.equal(text(43, 'stopLoss').estimate, '预计 -40.00 GBP');
+  assert.equal(text(43, 'takeProfit').estimate, '预计 +120.00 GBP');
+  const waiting = lines({ ...dragState, snapshot }, { pending: { type: 'protect', accountKey: 'account-a', symbol: 'XAUUSD', ticket: 44, price: 1995 } });
+  assert.equal(protectionLineText(waiting.find(line => line.order.ticket === 44 && line.field === 'stopLoss')).estimate, '预计 -20.00 GBP');
+  assert.deepEqual(protectionLineText(lines()[1]), { label: '#42 止损 · 1990.00' });
+});
 
 test('active orders have bound entry and protection lines independent from historical markers',()=>{
   const others=[dragOrder,{...dragOrder,ticket:43,type:3},{...dragOrder,ticket:44,symbol:'EURUSD'},{...dragOrder,ticket:45,closeTime:200}];
@@ -20,6 +52,17 @@ test('active orders have bound entry and protection lines independent from histo
   assert.equal(result[0].price,2000);assert.match(result[0].label,/#42/);
   assert.notEqual(result[0].id,result[3].id);
   assert.deepEqual(lines(null),[]);
+});
+
+test('MT4 order lines use thin, distinct colors and show the full order type', () => {
+  const orders = Array.from({ length: 6 }, (_, type) => ({ ...dragOrder, type, ticket: 42 + type, stopLoss: type === 0 ? 1990 : 0, takeProfit: type === 0 ? 2030 : 0 }));
+  const result = lines({ ...dragState, snapshot: { ...dragState.snapshot, orders } });
+  assert.equal(result.length, 8);
+  assert.ok(result.every(line => line.stroke.width === 1 && line.movable));
+  assert.equal(new Set(result.map(line => line.stroke.colorVariable)).size, 8);
+  assert.deepEqual(result.filter(line => line.field === 'entry').map(line => line.label.split(' · ')[0]), [
+    '#42 买入', '#43 卖出', '#44 买入限价', '#45 卖出限价', '#46 买入突破', '#47 卖出突破',
+  ]);
 });
 
 test('dragging an existing protection line changes only that order/field and preserves the latest opposite side',()=>{

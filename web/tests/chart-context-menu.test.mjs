@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { pendingOrderIdsAtPrice } from '../app/lib/chartTrading.ts';
-import { entryProtectionError, pendingPriceError } from '../app/lib/orderPriceValidation.ts';
+import { entryProtectionError, pendingPriceError, resolveOrderTakeProfit } from '../app/lib/orderPriceValidation.ts';
 import { createEmptyDecisionPlan, hasDecisionPlanContent, validateDecisionPlan, updateDecisionRecord, commitDecisionRecord, draftAfterDecisionSaved } from '../app/lib/decisionWorkflow.ts';
 import { decisionValue, mt4Draft } from '../app/features/mt4/mt4Analysis.ts';
 
@@ -16,32 +16,39 @@ function callbacks(path, names) {
 }
 const code=callbacks('../app/components/KLineReplayChart.tsx',['rememberDrawingContext','rememberMarkerContext','triggerCandleContext','handleContextMouseDown','handleContextMenu']);
 function fixture(overrides={}) {
-  const decisions=[],menus=[],candle={dataIndex:7,timestamp:1000,referencePrice:2000};
-  const context={useCallback:fn=>fn,enableCandleContextMenu:true,drawingActive:false,priceSelectionMode:null,trading:{scope:'chart-a',normalizePrice:price=>price,onOpen(){}},
+  const decisions=[],menus=[],drawMenus=[],candle={dataIndex:7,timestamp:1000,referencePrice:2000};
+  const context={useCallback:fn=>fn,enableCandleContextMenu:true,showPendingOrderLines:true,drawingActive:false,priceSelectionMode:null,trading:{scope:'chart-a',normalizePrice:price=>price,onOpen(){}},
     resolvePriceAt:(_x,y)=>y,resolveCandleAt:()=>candle,pricePrecision:2,pendingOrderIdsAtPrice,
     cancelLongPress(){},setTradingTarget:target=>{if(target)menus.push(target);else context.closed=true;},lastContextTriggerRef:{current:null},contextOperationRef:{current:null},
+    chartRef:{current:null},annotationEditorRef:{current:null},onDrawingPreparationCancel:undefined,unfinishedDrawing:()=>null,keepDistantChartClicksIndependent(){},copyModifier:{current:false},drawingSelection:[],setDrawingSelection(){},setDrawingMenu:target=>drawMenus.push(target),onDrawingSelectRef:{current(){}},
     onCandleContextMenuRef:{current:(...args)=>decisions.push(args)},...overrides};
   const runtime=new Function('context',`with(context){${code}}`)(context);
-  return {context,decisions,menus,candle,runtime,right(){runtime.handleContextMenu({clientX:120,clientY:1990,preventDefault(){}});}};
+  return {context,decisions,menus,drawMenus,candle,runtime,right(){runtime.handleContextMenu({clientX:120,clientY:1990,preventDefault(){},stopPropagation(){}});}};
 }
 
-test('one right-click opens trading at the pointer price and the original candle decision simultaneously',()=>{
+test('right-click offers the original candle without opening the decision editor',()=>{
   const f=fixture();f.right();
   assert.equal(f.menus.length,1);assert.equal(f.menus[0].price,1990);
-  assert.deepEqual(f.decisions,[[f.candle,{preserveChartViewport:true}]]);
+  assert.deepEqual(f.decisions,[]);
   assert.equal(f.menus[0].candle.referencePrice,2000,'decision reference remains the candle close');
 });
 test('pending order interaction replaces general trading and decision backfill',()=>{
   const f=fixture({trading:{scope:'chart-a',cancellation:{orders:[{id:'pending',price:1990}]}}});f.right();
   assert.deepEqual(f.menus[0].cancelIds,['pending']);assert.equal(f.decisions.length,0);
 });
+test('a hidden order line does not capture a chart right-click',()=>{
+  const f=fixture({showPendingOrderLines:false,trading:{scope:'chart-a',cancellation:{orders:[{id:'pending',price:1990}]}}});
+  f.right();
+  assert.equal(f.menus[0].cancelIds,undefined);
+  assert.equal(f.decisions.length,0);
+});
 test('native label hits take priority even when the text is far above the line price',()=>{
   const line={id:'pending',kind:'entry-trigger',price:2000,orderId:'order-one',label:'Buy Limit'};
   const f=fixture({contextOperationRef:{current:{kind:'marker',line}}});f.right();
   assert.equal(f.menus[0].marker,line);assert.equal(f.menus[0].price,2000);assert.equal(f.decisions.length,0);
 });
-test('reopening a trading menu on the same candle immediately retriggers its decision card',()=>{
-  const f=fixture();f.right();f.right();assert.equal(f.menus.length,2);assert.equal(f.decisions.length,2);
+test('reopening a trading menu on the same candle keeps its decision card closed',()=>{
+  const f=fixture();f.right();f.right();assert.equal(f.menus.length,2);assert.equal(f.decisions.length,0);
 });
 test('blank chart space opens trading alone, and unavailable panes or drawing do not start backfill',()=>{
   const blank=fixture({resolveCandleAt:()=>null});blank.right();assert.equal(blank.menus.length,1);assert.deepEqual(blank.decisions,[]);
@@ -57,7 +64,7 @@ test('native drawing deletion remains exclusive after cancellation has already e
   assert.deepEqual(f.menus,[]);assert.deepEqual(f.decisions,[]);assert.equal(f.context.closed,true);
   assert.equal(f.context.contextOperationRef.current,null);
   f.runtime.handleContextMouseDown({button:2});f.right();
-  assert.equal(f.menus.length,1);assert.equal(f.decisions.length,1,'the next background gesture works normally');
+  assert.equal(f.menus.length,1);assert.equal(f.decisions.length,0,'the next background gesture works normally');
 });
 
 test('each right gesture resets ownership, while a held marker gesture does not expire',()=>{
@@ -78,21 +85,71 @@ test('object right-clicks never fall through to backfill in decision-only charts
   assert.deepEqual(f.decisions,[]);assert.deepEqual(f.menus,[]);
 });
 
-test('restored drawings preserve their native right-click action and claim the gesture before deletion',()=>{
+test('an active text editor owns the right click before blur, and cancels without opening any chart menu',()=>{
+  for (const drawingActive of [false,true]) {
+    let prevented=false, stopped=false;
+    const completed=[];
+    const f=fixture({drawingActive,annotationEditorRef:{current:{complete:value=>completed.push(value)}}});
+    f.runtime.handleContextMouseDown({button:2,preventDefault(){prevented=true;},stopPropagation(){stopped=true;}});
+    assert.equal(prevented,true);
+    assert.equal(stopped,true);
+    f.runtime.rememberMarkerContext({id:'old-marker',price:2000});
+    f.right();
+    assert.deepEqual(completed,[null]);
+    assert.deepEqual(f.menus,[]);assert.deepEqual(f.drawMenus,[]);assert.deepEqual(f.decisions,[]);
+  }
+});
+
+test('right-click on the chart dismisses a tool preparing its content, then normal chart right-click resumes',()=>{
+  let dismissed=0;
+  const f=fixture({onDrawingPreparationCancel:()=>{dismissed++;f.context.onDrawingPreparationCancel=undefined;}});
+  f.runtime.handleContextMouseDown({button:2,preventDefault(){},stopPropagation(){}});
+  f.right();
+  assert.equal(dismissed,1);
+  assert.deepEqual(f.drawMenus,[]);assert.deepEqual(f.menus,[]);assert.deepEqual(f.decisions,[]);
+  f.runtime.handleContextMouseDown({button:2});f.right();
+  assert.equal(f.menus.length,1);
+  assert.equal(f.decisions.length,0);
+});
+
+test('restored drawings open the object menu without falling through to trading or deleting the object',()=>{
   const f=fixture();let created;
   const chart={createOverlay:value=>{created=value;return value.id;},getOverlays:()=>[]};
-  const context={useCallback:fn=>fn,USER_DRAWING_GROUP:'user-drawings',selectedTrainingTextId:'',dataIndexOffsetRef:{current:0},enableTextBoxFreeMovement(){},rememberDrawingContext:f.runtime.rememberDrawingContext};
+  const context={useCallback:fn=>fn,USER_DRAWING_GROUP:'user-drawings',primaryDrawingRef:{current:''},dataIndexOffsetRef:{current:0},usesFreeAnnotationPosition:()=>false,enableFreeAnnotationMovement(){},startUserDrawingDrag(){},finishUserDrawingDrag(){},moveDrawing(){},clickAnnotation(){},doubleClickDrawing(){},rememberDrawingContext:f.runtime.rememberDrawingContext};
   const drawingCode=callbacks('../app/components/KLineReplayChart.tsx',['createPersistedDrawing']);
   const {createPersistedDrawing}=new Function('context',`with(context){${drawingCode}}`)(context);
   createPersistedDrawing(chart,{id:'line',name:'segment',points:[],visible:true});
-  created.onRightClick({preventDefault(){throw Error('native deletion must remain enabled');}});
+  let prevented=false;
+  created.onRightClick({chart,overlay:{id:'line',currentStep:-1},preventDefault(){prevented=true;}});
   f.right();assert.deepEqual(f.menus,[]);assert.deepEqual(f.decisions,[]);
+  assert.equal(prevented,true);
+  assert.deepEqual(f.drawMenus,[{id:'line',x:120,y:1990}]);
 });
-test('the original decision-only path and duplicate-context suppression remain intact',()=>{
-  const f=fixture({trading:undefined});f.right();f.right();assert.deepEqual(f.menus,[]);assert.deepEqual(f.decisions,[[f.candle,undefined]]);
+test('decision-only charts also wait for explicit menu selection',()=>{
+  const f=fixture({trading:undefined});f.right();f.right();assert.equal(f.menus.at(-1).candle,f.candle);assert.deepEqual(f.decisions,[]);
 });
 
-const queueCode=callbacks('../app/components/TrainingWorkbench.tsx',['queueOpenOrder']);
+const queueCode=callbacks('../app/components/TrainingWorkbench.tsx',['checkOpeningOrder','queueOpenOrder']);
+
+const evidenceCode = callbacks('../app/components/TrainingWorkbench.tsx', ['openReviewEvidence']);
+test('locating earlier evidence in a locked replay moves the chart without rewinding training', () => {
+  let cursor = 2, focus = null;
+  const context = {
+    reviewedSession: null, bars: [{ timestamp: 1000 }, { timestamp: 2000 }, { timestamp: 3000 }],
+    cursor, sessionId: 'training', liveMode: false, rewindLocked: true,
+    setPlaying() {}, setSelectedDecisionId() {}, setView() {}, setSaveState() {},
+    setCursor: value => { cursor = value; },
+    setReplayEvidenceFocus: update => { focus = update(focus); },
+  };
+  const { openReviewEvidence } = new Function('context', `with(context){${evidenceCode}}`)(context);
+  openReviewEvidence(1000, '计划');
+  openReviewEvidence(1000, '计划');
+  assert.equal(cursor, 2);
+  assert.deepEqual(focus, { timestamp: 1000, sessionId: 'training', cursor: 2, nonce: 2 });
+  context.rewindLocked = false;
+  openReviewEvidence(1000, '计划');
+  assert.equal(cursor, 0);
+});
 
 const submitCode=callbacks('../app/components/TrainingWorkbench.tsx',['submitDecision']);
 for (const mode of ['new','edit','backfill']) test(`saving a ${mode} decision clears its form instead of restoring an earlier draft`,()=>{
@@ -132,18 +189,41 @@ test('MT4 clears only after the saved record is acknowledged, retaining failures
 });
 
 const editCode=callbacks('../app/components/TrainingWorkbench.tsx',['editDecision','selectDecisionForEditing','cancelDecisionBackfill']);
+
+const selectChartTradeCode=callbacks('../app/components/TrainingWorkbench.tsx',['selectChartTrade']);
+const exitTradeInspectionCode=callbacks('../app/components/TrainingWorkbench.tsx',['exitTradeInspection']);
+test('returning to training clears temporary inspection and focus without resetting the replay cursor',()=>{
+  const context={editingDecisionId:'',selectedTradeId:'one',selectedDecisionId:'plan',focus:{timestamp:1000},
+    setSelectedTradeId:value=>context.selectedTradeId=value,setSelectedDecisionId:value=>context.selectedDecisionId=value,
+    setReplayEvidenceFocus:value=>context.focus=value,setCursor(){throw Error('return reset replay progress');}};
+  new Function('context',`with(context){${exitTradeInspectionCode}}`)(context).exitTradeInspection();
+  assert.equal(context.selectedTradeId,'');assert.equal(context.selectedDecisionId,'');assert.equal(context.focus,null);
+});
+test('trade selection only focuses the viewport; entry and exit time actions explicitly request rewind',()=>{
+  const evidence=[];
+  const context={positions:[{id:'one',entryTimestamp:1000,exitTimestamp:2000}],pendingOrders:[],editingDecisionId:'',sessionId:'session',cursor:9,
+    setSelectedDecisionId:value=>context.selectedDecisionId=value,setSelectedTradeId:value=>context.selectedTradeId=value,setPlaying(){},
+    setReplayEvidenceFocus:update=>context.focus=update(context.focus),openReviewEvidence:(...args)=>evidence.push(args),
+    setCursor(){throw Error('trade selection changed replay cursor');}};
+  const {selectChartTrade}=new Function('context',`with(context){${selectChartTradeCode}}`)(context);
+  selectChartTrade('one');assert.equal(context.focus.timestamp,1000);assert.equal(context.focus.tradeId,'one');assert.equal(context.focus.cursor,9);assert.equal(context.selectedTradeId,'one');assert.deepEqual(evidence,[]);
+  selectChartTrade('one','exit');assert.equal(context.focus.timestamp,2000);assert.deepEqual(evidence,[]);
+  selectChartTrade('one','entry',true);selectChartTrade('one','exit',true);assert.deepEqual(evidence,[[1000,'开仓'],[2000,'平仓']]);
+});
 test('selecting a saved plan loads its prices and fields; switching then cancelling restores the original draft',()=>{
   const original={marketState:'趋势',location:'回调位置',stop:'70',target:'150',reasons:['当前理由'],note:'当前草稿'};
   const one={id:'one',barTimestamp:1000,cursor:99,decision:{...original,stop:'90',target:'120',note:'计划一'}};
   const two={id:'two',barTimestamp:2000,cursor:0,decision:{...original,stop:'80',target:'130',note:'计划二'}};
   const context={useCallback:fn=>fn,bars:[{timestamp:1000,close:100},{timestamp:2000,close:110}],cursor:1,
     decision:original,decisionSubmissions:[one,two],decisionDraftBeforeBackfill:null,
+    setSelectedTradeId:value=>context.selectedTradeId=value,
     setDecision:value=>context.decision=typeof value==='function'?value(context.decision):value,
-    setDecisionDraftBeforeBackfill:value=>context.decisionDraftBeforeBackfill=value,setEditingDecisionId:value=>context.editingId=value,setSelectedDecisionId:value=>context.selectedId=value,
+    setDecisionDraftBeforeBackfill:value=>context.decisionDraftBeforeBackfill=value,revealDecision:()=>context.collapsed=false,setEditingDecisionId:value=>context.editingId=value,setSelectedDecisionId:value=>context.selectedId=value,
     setDecisionTarget:value=>context.target=value,setProtectionPriceSelection(){},setDrawingRequest(){},setBackfillAssociation(){},setPlaying(){},setSaveState(){},
     requestAnimationFrame(){throw Error('marker selection must preserve viewport');}};
   const runtime=new Function('context',`with(context){${editCode}}`)(context);
-  runtime.selectDecisionForEditing('one');
+  runtime.selectDecisionForEditing('one'); assert.equal(context.collapsed,false);
+  assert.equal(context.selectedTradeId,'');
   assert.equal(context.editingId,'one');assert.equal(context.selectedId,'one');assert.equal(context.target.timestamp,1000);
   assert.deepEqual(context.decision,one.decision);assert.notEqual(context.decision.reasons,one.decision.reasons);
   runtime.selectDecisionForEditing('two');assert.deepEqual(context.decision,two.decision);assert.equal(context.target.timestamp,2000);
@@ -166,17 +246,22 @@ test('MT4 marker selection edits the original local plan or opens its saved sour
   const source={scope:'trade:42',timeframe:5,decisionId:'archive'};
   const edits=[],sources=[],selected=[];
   const context={planViews:[{record:{id:'local'}},{record:{id:'archive'},source}],readOnly:false,current:{current:{decisions:[record]}},
+    setSelectedTradeId:value=>context.selectedTradeId=value,
     beginEditor:(...args)=>edits.push(args),onOpenPlanSource:value=>sources.push(value),setSelectedDecisionId:value=>selected.push(value)};
   const runtime=new Function('context',`with(context){${mt4SelectCode}}`)(context);
   runtime.selectDecisionForEditing('local');assert.deepEqual(edits,[[{timestamp:1000,referencePrice:100},record]]);
+  assert.equal(context.selectedTradeId,'');
   runtime.selectDecisionForEditing('archive');assert.deepEqual(sources,[source]);
   context.readOnly=true;runtime.selectDecisionForEditing('local');assert.deepEqual(selected,['local']);assert.equal(edits.length,1);
 });
 test('trading while backfilling validates the preserved current plan rather than historical edits',()=>{
   const rejections=[];
-  const context={orderQty:1,currentBar:{close:100},positionSizeMode:'fixed',liveMode:false,cursor:10,trainingTask:{endCursor:100},bars:Array(101),trainingComplete:false,
+  const currentBar={close:100,timestamp:1000};
+  const context={useCallback:fn=>fn,appSettingsRef:{current:{}},resolveOrderTakeProfit,orderQty:1,invalidFixedOrderQty:false,currentBar,positionSizeMode:'fixed',liveMode:false,cursor:10,trainingTask:{endCursor:100},bars:Array(101).fill(currentBar),trainingComplete:false,
     orderType:'market',orderTriggerPrice:'',orderStopLoss:'',orderTakeProfit:'',decision:{stop:'90',target:''},decisionTarget:{timestamp:1},
-    currentEntryDecision:{stop:'105',target:''},entryProtectionError,pendingPriceError,executionProfile:{spreadBps:0},instrumentEconomics:undefined,sourceQuotePrice:(_side,price)=>price,rejectOrderAttempt:(...args)=>rejections.push(args)};
+    currentEntryDecision:{stop:'105',target:''},effectiveOrderStop:105,entryProtectionError,pendingPriceError,executionProfile:{spreadBps:0},instrumentEconomics:undefined,riskPercent:1,riskBalance:1000,availableBuyingPower:1000,
+    appendEvent(){},calculateOpeningRiskSize(){},evaluateEntryDiscipline(){},instrument:{id:'x',market:'FX'},marketRules:{},timeframe:'1m',tradingMode:'return',
+    sourceQuotePrice:(_side,price)=>price,rejectOrderAttempt:(...args)=>rejections.push(args)};
   new Function('context',`with(context){${queueCode}}`)(context).queueOpenOrder('buy',{orderType:'limit',triggerPrice:100});
   assert.equal(rejections[0][0].code,'invalid_protective_level');
   assert.equal(rejections[0][1].stopLoss,105);

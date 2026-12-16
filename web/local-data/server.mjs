@@ -15,7 +15,9 @@ const root = path.resolve(process.env.KLINE_DATA_DIR ?? path.join(moduleDir, "..
 const host = process.env.KLINE_DATA_HOST ?? "127.0.0.1";
 const port = Number(process.env.KLINE_DATA_PORT ?? 3100);
 const serviceVersion = 7;
-const mt4Bridge = new Mt4Bridge({ root });
+const commandWakeDirectory = process.platform === "win32" && process.env.APPDATA
+  ? path.join(process.env.APPDATA, "MetaQuotes", "Terminal", "Common", "Files") : null;
+const mt4Bridge = new Mt4Bridge({ root, commandWakeDirectory });
 const dukascopyConnection = createDukascopyBrowserConnection();
 let mt4StartupError = null;
 try { await mt4Bridge.init(); } catch (error) { mt4StartupError = error; }

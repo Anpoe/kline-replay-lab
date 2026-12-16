@@ -92,3 +92,23 @@ test("loads trash sessions and snapshot analysis with stable errors", async () =
   assert.match(requests[1].input, /^\/api\/snapshots\?id=snapshot-1&startTimestamp=100&endTimestamp=200&lookbackBars=30$/);
   assert.equal(requests[2].init.signal, undefined);
 });
+
+test("startup restores the last cursor, honors newer saves and excludes trash", async () => {
+  const draft = { id: "last", instrumentId: "EURUSD", timeframe: "15m", updatedAt: "2026-12-14", state: { cursor: 47 } };
+  let sessions = [];
+  let trashed = false;
+  const gateway = createReviewGateway(async input => {
+    if (input.includes("trash=1")) return { status: trashed ? 200 : 404 };
+    if (input.includes("state=1")) return response({payload:{session:{...sessions.find(row => input.includes("id=" + row.id)), stateJson:"{}"}}});
+    return response({payload:{sessions}});
+  });
+  assert.equal(await gateway.loadLastTraining(null), null);
+  assert.equal(JSON.parse((await gateway.loadLastTraining(draft)).stateJson).cursor, 47);
+  trashed = true;
+  assert.equal(await gateway.loadLastTraining(draft), null);
+  sessions = [{ id:"other", updatedAt:"2026-12-13" }, { id:"last", updatedAt:"2026-12-12" }];
+  assert.equal((await gateway.loadLastTraining(null)).id, "other");
+  assert.equal((await gateway.loadLastTraining(draft)).id, "last");
+  assert.equal(gateway.savedVersion("last"), "2026-12-12");
+  assert.equal((await gateway.loadLastTraining({...draft,baseVersion:"2026-12-11"})).stateJson, "{}");
+});

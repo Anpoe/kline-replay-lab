@@ -12,6 +12,22 @@ import {
   persistSettingsSave,
 } from "../app/features/settings/settingsController.ts";
 
+test("preserves an enabled decimal order ratio and rejects invalid ratios before saving", async () => {
+  assert.deepEqual(normalizeSettings({}).riskRewardDiscipline, { enabled: false, ratio: 2 });
+  for (const ratio of [0, -1, Infinity, NaN]) {
+    const result = await persistSettingsSave({ riskRewardDiscipline: { enabled: true, ratio } }, {
+      write: () => assert.fail("invalid ratio reached persistence"),
+    });
+    assert.equal(result.ok, false);
+  }
+  const riskRewardDiscipline = { enabled: true, ratio: 1.75 };
+  let saved;
+  const result = await persistSettingsSave({ riskRewardDiscipline }, { write: settings => { saved = JSON.stringify(settings); } });
+  assert.equal(result.ok, true);
+  assert.deepEqual(normalizeSettings(JSON.parse(saved)).riskRewardDiscipline, riskRewardDiscipline);
+  assert.equal(normalizeSettings(JSON.parse(saved)).strictModeEnabled, false);
+});
+
 test("normalizes legacy and per-market order quantity settings", () => {
   const settings = normalizeSettings({
     ...defaultAppSettings,
@@ -237,17 +253,20 @@ test("MT4 visibility survives normalized save and reload, independently of tradi
 test("persists MT4 chart windows independently and keeps old settings live", async () => {
   assert.equal(normalizeSettings({}).mt4ChartMotion.enabled, false);
   let saved;
-  const result = await persistSettingsSave({ ...defaultAppSettings, mt4Enabled: true, mt4ChartMotion: { enabled: true, startSeconds: 12, endSeconds: 18, soundEnabled: true } }, { write: value => { saved = JSON.stringify(value); } });
+  const motion = { enabled: false, startSeconds: 12, endSeconds: 18, soundEnabled: true, autoReturn: true };
+  const result = await persistSettingsSave({ ...defaultAppSettings, mt4Enabled: true, mt4ChartMotion: motion }, { write: value => { saved = JSON.stringify(value); } });
   assert.equal(result.ok, true);
-  assert.deepEqual(normalizeSettings(JSON.parse(saved)).mt4ChartMotion, { enabled: true, startSeconds: 12, endSeconds: 18, soundEnabled: true });
-  assert.deepEqual(normalizeSettings({ mt4ChartMotion: { enabled: true, startSeconds: 'bad', endSeconds: 18 } }).mt4ChartMotion, { enabled: true, startSeconds: 10, endSeconds: 18, soundEnabled: false });
+  assert.deepEqual(normalizeSettings(JSON.parse(saved)).mt4ChartMotion, motion);
+  assert.deepEqual(normalizeSettings({ mt4ChartMotion: { enabled: true, startSeconds: 'bad', endSeconds: 18 } }).mt4ChartMotion, { enabled: true, startSeconds: 10, endSeconds: 18, soundEnabled: false, autoReturn: false });
 });
 
 test("invalid active MT4 windows do not reach persistence", async () => {
   for (const seconds of [0, -1, 2.5, Infinity, NaN, 86401]) {
     let writes = 0;
-    const result = await persistSettingsSave({ ...defaultAppSettings, mt4Enabled: true, mt4ChartMotion: { enabled: true, startSeconds: seconds, endSeconds: 10 } }, { write: () => { writes++; } });
-    assert.equal(result.ok, false);
+    for (const enabled of [true, false]) {
+      const result = await persistSettingsSave({ ...defaultAppSettings, mt4Enabled: true, mt4ChartMotion: { enabled, autoReturn: !enabled, startSeconds: seconds, endSeconds: 10 } }, { write: () => { writes++; } });
+      assert.equal(result.ok, false);
+    }
     assert.equal(writes, 0);
   }
 });

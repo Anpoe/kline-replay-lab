@@ -1,5 +1,6 @@
 "use client";
 
+import { noticeBarRef } from "../../../components/floatingBars";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { CheckCircle2, X } from "lucide-react";
@@ -12,7 +13,7 @@ export function Mt4Toast({ message, onDismiss }: { message: string; onDismiss: (
     return () => clearTimeout(timer);
   }, [onDismiss, paused]);
   if (typeof document === "undefined") return null;
-  return createPortal(<div className="mt4-toast" onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}
+  return createPortal(<div className="mt4-toast" ref={noticeBarRef} onMouseEnter={() => setPaused(true)} onMouseLeave={() => setPaused(false)}
     onFocusCapture={() => setPaused(true)} onBlurCapture={e => { if (!e.currentTarget.contains(e.relatedTarget)) setPaused(false); }}
     onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); onDismiss(); } }}>
     <CheckCircle2 size={18} aria-hidden="true" />

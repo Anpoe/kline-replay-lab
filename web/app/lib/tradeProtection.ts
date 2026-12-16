@@ -3,9 +3,20 @@ import {
   type OpeningGapMode,
   type OpeningGapUnit,
 } from "./openingGapFilter.ts";
+import { accountPnl, type InstrumentEconomics } from "./fxTrading.ts";
+import { positionReturnPct, type TradingMode } from "./tradingAccount.ts";
 
 export type ProtectionPriceKind = "stop-loss" | "take-profit";
 export type ProtectionLineKind = ProtectionPriceKind | "entry-trigger" | "opening-gap-threshold";
+
+export type ProtectionValuation = { digits: number; mode: TradingMode; currency: string; instrumentEconomics?: InstrumentEconomics };
+export type AccountProtectionEstimate = ProtectionValuation & { entryPrice: number; qty: number; side: "long" | "short" };
+type ProtectionEstimate = { draftText: string; caption: string; digits: number } | ({ caption: string } & (AccountProtectionEstimate | {
+  digits: number;
+  entryPrice: number;
+  amountPerPriceUnit: number;
+  currency: string;
+}));
 
 export type ProtectionLine = {
   id: string;
@@ -13,7 +24,9 @@ export type ProtectionLine = {
   price: number;
   timestamp: number;
   label: string;
+  estimate?: ProtectionEstimate;
   hint?: string;
+  stroke?: { colorVariable: string; width: number };
   movable: boolean;
   source: "draft" | "position" | "rule" | "plan" | "order";
   positionId?: string;
@@ -21,11 +34,75 @@ export type ProtectionLine = {
   side?: "long" | "short";
 };
 
+const estimatedMoney = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: "exceptZero" });
+const lossMoney = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+export type StopLossPreview = { side: "buy" | "sell"; amount: number; currency: string };
+
+function stopLossPreviewText({ side, amount, currency }: StopLossPreview) {
+  return `${side === "buy" ? "买入" : "卖出"}预计亏损 ${lossMoney.format(amount)} ${currency}`;
+}
+
+export function draftStopLossLine({ price, timestamp, digits, loss, orderLabel = "", movable = false }: {
+  price: number; timestamp: number; digits: number; loss?: StopLossPreview; orderLabel?: string; movable?: boolean;
+}): ProtectionLine | undefined {
+  if (positivePrice(price) == null || positivePrice(timestamp) == null) return;
+  const estimate = loss && Number.isFinite(loss.amount) && loss.amount > 0 && loss.currency
+    ? stopLossPreviewText(loss) : "预计亏损 —";
+  const caption = `预设止损${orderLabel}`;
+  return {
+    id: `draft-stop-loss:${orderLabel}`,
+    kind: "stop-loss",
+    price,
+    timestamp,
+    label: `${caption} · ${price.toFixed(digits)}`,
+    estimate: { draftText: estimate, caption, digits },
+    stroke: { colorVariable: "--danger", width: 1 },
+    movable,
+    source: "draft",
+  };
+}
+
+export function accountProtectionEstimate(
+  position: { entryPrice?: number; qty?: number; side: "long" | "short"; instrumentEconomics?: InstrumentEconomics },
+  valuation?: ProtectionValuation,
+): AccountProtectionEstimate | undefined {
+  const entryPrice = positivePrice(position.entryPrice), qty = positivePrice(position.qty);
+  if (!valuation || entryPrice == null || qty == null) return undefined;
+  const instrumentEconomics = position.instrumentEconomics ?? valuation.instrumentEconomics;
+  return { ...valuation, entryPrice, qty, side: position.side, instrumentEconomics, currency: instrumentEconomics?.accountCurrency || valuation.currency };
+}
+
+export function protectionLineText(line: ProtectionLine, currentPrice = line.price): { label: string; estimate?: string } {
+  const estimate = line.estimate;
+  if (!estimate || !Number.isFinite(currentPrice) || currentPrice <= 0) return { label: line.label };
+  const displayed = currentPrice.toFixed(estimate.digits);
+  const price = Number(displayed);
+  if ("draftText" in estimate) {
+    return displayed === line.price.toFixed(estimate.digits)
+      ? { label: line.label, estimate: estimate.draftText }
+      : { label: `${estimate.caption} · ${displayed}` };
+  }
+  const returns = "mode" in estimate && estimate.mode === "return";
+  const amount = "amountPerPriceUnit" in estimate
+    ? (price - estimate.entryPrice) * estimate.amountPerPriceUnit
+    : returns ? positionReturnPct({ ...estimate, status: "open" }, price)
+      : accountPnl(estimate.entryPrice, price, estimate.qty, estimate.side, estimate.instrumentEconomics);
+  if (amount == null || !Number.isFinite(amount)) return { label: line.label };
+  return {
+    label: price === line.price ? line.label : `${estimate.caption} · ${displayed}`,
+    estimate: `预计 ${estimatedMoney.format(amount)}${returns ? "%" : ` ${estimate.currency}`}`,
+  };
+}
+
 type ProtectionPosition = {
   id: string;
   status: "open" | "closed";
   side: "long" | "short";
   entryTimestamp: number;
+  entryPrice?: number;
+  qty?: number;
+  instrumentEconomics?: InstrumentEconomics;
   stopLoss?: number;
   takeProfit?: number;
 };
@@ -36,53 +113,39 @@ type DeriveProtectionLinesInput = {
   openingGapMode?: OpeningGapMode;
   openingGapUnit?: OpeningGapUnit;
   openingGapThreshold?: number;
-  draftTriggerPrice?: number;
-  draftTriggerOrderType?: "limit" | "stop";
-  draftStopLoss?: number;
-  draftTakeProfit?: number;
   positions: ProtectionPosition[];
   hoveredClosedPositionId: string | null;
   movable: boolean;
-};
-
-type ResetConsumedStopDraftInput = {
-  previousPositions: ProtectionPosition[];
-  nextPositions: ProtectionPosition[];
-  orderStopLoss: string;
-  decisionStop: string;
-};
-
-type ResetConsumedOpenFillStopDraftInput = {
-  orders: Array<{
-    id: string;
-    action: "open" | "close";
-    stopLoss?: number;
-  }>;
-  fills: Array<{
-    orderId: string;
-    action: "open" | "close";
-  }>;
-  orderStopLoss: string;
-  decisionStop: string;
+  valuation?: ProtectionValuation;
 };
 
 function positivePrice(value: number | undefined) {
   return Number.isFinite(value) && Number(value) > 0 ? Number(value) : undefined;
 }
 
-function resetStopDraftMatchingPrices(
-  consumedStops: number[],
-  orderStopLoss: string,
-  decisionStop: string,
-) {
-  const clearIfConsumed = (value: string) => {
-    const price = positivePrice(Number(value));
-    return price != null && consumedStops.includes(price) ? "" : value;
-  };
-  return {
-    orderStopLoss: clearIfConsumed(orderStopLoss),
-    decisionStop: clearIfConsumed(decisionStop),
-  };
+export function commonPositionStopLoss(
+  positions: readonly Pick<ProtectionPosition, "side" | "stopLoss">[],
+  orderSide: StopLossPreview["side"],
+  referencePrice: number,
+  minimumDistance = 0,
+): number | undefined {
+  if (positivePrice(referencePrice) == null) return;
+  const positionSide = orderSide === "buy" ? "long" : "short";
+  const matching = positions.filter(position => position.side === positionSide);
+  const stop = positivePrice(matching[0]?.stopLoss);
+  if (stop == null || matching.some(position => position.stopLoss !== stop)) return;
+  const distance = orderSide === "buy" ? referencePrice - stop : stop - referencePrice;
+  if (distance >= Math.max(1e-10, minimumDistance)) return stop;
+}
+
+export function inheritedStopLossText(buy: number | undefined, sell: number | undefined, priceLabel: (price: number) => string) {
+  if (buy != null && sell != null) return `多 ${priceLabel(buy)} / 空 ${priceLabel(sell)}`;
+  if (buy != null) return `沿用多仓 ${priceLabel(buy)}`;
+  if (sell != null) return `沿用空仓 ${priceLabel(sell)}`;
+}
+
+export function consumeOrderStopDraft(value: string, orderStop: number | undefined) {
+  return positivePrice(orderStop) != null && Number(value) === orderStop ? "" : value;
 }
 
 export function deriveProtectionLines({
@@ -94,6 +157,7 @@ export function deriveProtectionLines({
   positions,
   hoveredClosedPositionId,
   movable,
+  valuation,
 }: DeriveProtectionLinesInput): ProtectionLine[] {
   const lines: ProtectionLine[] = [];
   const openingGapPrice = openingGapThresholdPrice(openingGapPreviousClose ?? Number.NaN, {
@@ -115,30 +179,27 @@ export function deriveProtectionLines({
   positions
     .filter((position) => position.status === "open")
     .forEach((position, index) => {
-      const positionStop = positivePrice(position.stopLoss);
-      const positionTarget = positivePrice(position.takeProfit);
-      if (positionStop != null) lines.push({
-        id: `${position.id}:stop-loss`,
-        kind: "stop-loss",
-        price: positionStop,
-        timestamp: position.entryTimestamp,
-        label: `SL #${index + 1}`,
-        movable,
-        source: "position",
-        positionId: position.id,
-        side: position.side,
-      });
-      if (positionTarget != null) lines.push({
-        id: `${position.id}:take-profit`,
-        kind: "take-profit",
-        price: positionTarget,
-        timestamp: position.entryTimestamp,
-        label: `TP #${index + 1}`,
-        movable,
-        source: "position",
-        positionId: position.id,
-        side: position.side,
-      });
+      const estimate = position.entryTimestamp <= currentTimestamp ? accountProtectionEstimate(position, valuation) : undefined;
+      for (const [kind, value, prefix] of [
+        ["stop-loss", position.stopLoss, "SL"],
+        ["take-profit", position.takeProfit, "TP"],
+      ] as const) {
+        const price = positivePrice(value);
+        if (price == null) continue;
+        const caption = `${prefix} #${index + 1}`;
+        lines.push({
+          id: `${position.id}:${kind}`,
+          kind,
+          price,
+          timestamp: position.entryTimestamp,
+          label: estimate ? `${caption} · ${price.toFixed(estimate.digits)}` : caption,
+          estimate: estimate && { ...estimate, caption },
+          movable,
+          source: "position",
+          positionId: position.id,
+          side: position.side,
+        });
+      }
     });
 
   const hoveredClosedPosition = hoveredClosedPositionId
@@ -160,37 +221,4 @@ export function deriveProtectionLines({
   });
 
   return lines;
-}
-
-export function resetConsumedStopDraftAfterOpenFills({
-  orders,
-  fills,
-  orderStopLoss,
-  decisionStop,
-}: ResetConsumedOpenFillStopDraftInput) {
-  const orderById = new Map(orders.map((order) => [order.id, order]));
-  const consumedStops = fills
-    .filter((fill) => fill.action === "open")
-    .map((fill) => orderById.get(fill.orderId))
-    .filter((order) => order?.action === "open")
-    .map((order) => positivePrice(order?.stopLoss))
-    .filter((price): price is number => price != null);
-  return resetStopDraftMatchingPrices(consumedStops, orderStopLoss, decisionStop);
-}
-
-export function resetConsumedStopDraftAfterFlatten({
-  previousPositions,
-  nextPositions,
-  orderStopLoss,
-  decisionStop,
-}: ResetConsumedStopDraftInput) {
-  const previouslyOpen = previousPositions.filter((position) => position.status === "open");
-  if (!previouslyOpen.length || nextPositions.some((position) => position.status === "open")) {
-    return { orderStopLoss, decisionStop };
-  }
-
-  const consumedStops = previouslyOpen
-    .map((position) => positivePrice(position.stopLoss))
-    .filter((price): price is number => price != null);
-  return resetStopDraftMatchingPrices(consumedStops, orderStopLoss, decisionStop);
 }

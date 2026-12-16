@@ -1,3 +1,9 @@
+import { mt4StopLossPerLot, riskSizedMt4Lots } from "../../lib/mt4OrderRules.mjs";
+import { inferRiskSizingSide } from "../../lib/riskSizing.ts";
+import type { StopLossPreview } from "../../lib/tradeProtection.ts";
+import type { Mt4Command, Mt4Status, Mt4Symbol } from "./mt4Contracts.ts";
+import { validMt4Lots } from "./mt4LotPreferences.ts";
+
 export type Mt4BatchRow = { lots: string; price: string; sl: string; tp: string };
 export type Mt4OrderSettings = {
   version: 1; count: string; sizingMode: 'fixed' | 'risk-percent'; riskPercent: string;
@@ -15,6 +21,40 @@ export function resizeMt4BatchRows(rows: Mt4BatchRow[], count: number, defaults:
   const next = rows.slice(0, 10).map(row => ({ ...row }));
   if (Number.isInteger(count) && count >= 1 && count <= 10) while (next.length < count) next.push({ ...defaults });
   return next;
+}
+
+export function hasConfirmedMt4OrderStop(state: Mt4Status, receipt: Mt4Command) {
+  const snapshot = state.snapshot;
+  if (!snapshot || receipt.accountKey !== state.accountKey || receipt.type !== "open"
+    || receipt.status !== "succeeded" || receipt.ticket <= 0 || !receipt.side) return false;
+  const matches = (order: (typeof snapshot.orders)[number]) => order.ticket === receipt.ticket
+    && order.symbol === receipt.symbol && order.openTime > 0 && order.type >= 0 && order.type <= 5
+    && order.type % 2 === (receipt.side === "buy" ? 0 : 1) && order.stopLoss > 0;
+  return snapshot.orders.some(matches) || snapshot.history.some(matches);
+}
+
+export function previewMt4StopLoss(row: Mt4BatchRow, { orderType, sizingMode, balance, perOrderRisk, currency, symbol }: {
+  orderType: Mt4OrderSettings["orderType"]; sizingMode: Mt4OrderSettings["sizingMode"];
+  balance: number; perOrderRisk: number; currency: string; symbol: Mt4Symbol;
+}): StopLossPreview | undefined {
+  const stop = Number(row.sl);
+  const side = orderType === "market"
+    ? stop < symbol.bid ? "buy" : stop > symbol.ask ? "sell" : null
+    : inferRiskSizingSide(Number(row.price), stop);
+  if (!side || !currency || !Number.isFinite(stop) || stop <= 0) return;
+
+  const entryPrice = orderType === "market" ? side === "buy" ? symbol.ask : symbol.bid : Number(row.price);
+  if (sizingMode === "fixed") {
+    if (!validMt4Lots(row.lots, symbol)) return;
+    const amount = mt4StopLossPerLot(entryPrice, stop, symbol) * Number(row.lots);
+    return amount > 0 ? { side, amount, currency } : undefined;
+  }
+  try {
+    const { estimatedRisk: amount } = riskSizedMt4Lots({ balance, riskPercent: perOrderRisk, entryPrice, stopLoss: stop, symbol });
+    return { side, amount, currency };
+  } catch {
+    return;
+  }
 }
 const key = (account: string, symbol: string) => account && symbol ? `kline.mt4.order-settings.v1:${encodeURIComponent(account)}:${encodeURIComponent(symbol)}` : '';
 function valid(value: unknown): value is Mt4OrderSettings {

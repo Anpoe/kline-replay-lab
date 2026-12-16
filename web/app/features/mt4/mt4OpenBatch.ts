@@ -1,5 +1,5 @@
 import type { Mt4CommandInput, Mt4Status } from './mt4Contracts.ts';
-import { executeMt4Command } from './mt4CommandRunner.ts';
+import { executeMt4Command, type Mt4BatchRequest } from './mt4CommandRunner.ts';
 
 export type OpenBatchPlan = {
   accountKey: string; login: string; server: string; mode: string; sessionId: string;
@@ -8,7 +8,7 @@ export type OpenBatchPlan = {
 export type OpenBatchProgress = { total: number; completed: number; remaining: number; tickets: number[]; currentIndex?: number };
 export type OpenBatchResult = OpenBatchProgress & { outcome: 'complete' | 'stopped'; message: string; pendingCommand?: Mt4CommandInput };
 type Options = {
-  request: (payload?: { action: 'command'; command: Mt4CommandInput }, signal?: AbortSignal) => Promise<Mt4Status>;
+  request: Mt4BatchRequest;
   commandId?: () => string; signal?: AbortSignal; shouldStop?: () => boolean;
   onStatus?: (state: Mt4Status) => void; onProgress?: (progress: OpenBatchProgress) => void;
   onPending?: (command: Mt4CommandInput | null) => void; isDefiniteRejection?: (error: unknown) => boolean;
@@ -41,9 +41,9 @@ export async function runOpenBatch(plan: OpenBatchPlan, options: Options): Promi
   let pendingCommand: Mt4CommandInput | undefined;
   const publish = () => { progress.remaining = progress.total - progress.completed; options.onProgress?.({ ...progress, tickets: [...progress.tickets] }); };
   const clearPending = () => { pendingCommand = undefined; options.onPending?.(null); };
-  const request = async (payload?: { action: 'command'; command: Mt4CommandInput }) => {
+  const request = async (payload?: { action: 'command'; command: Mt4CommandInput }, waitFor?: string) => {
     if (options.signal?.aborted) throw Error('已停止，已发送的指令仍需核对。');
-    const state = await options.request(payload, options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000));
+    const state = await options.request(payload, options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000), waitFor);
     if (options.signal?.aborted) throw Error('已停止，已发送的指令仍需核对。');
     options.onStatus?.(state); return state;
   };

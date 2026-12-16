@@ -4,6 +4,7 @@ import {
   type FxCandle,
 } from "./dukascopyCsv.ts";
 import { fetchDukascopy } from "./dukascopyTransport.ts";
+import { decodeMinuteArchive, minuteArchiveUrl } from "./dukascopyMinuteArchive.ts";
 
 /** The official widget publishes the current Jetta service location here. */
 export const DUKASCOPY_WIDGET_CONFIG_URL = "https://widgets.dukascopy.com/config.json";
@@ -69,6 +70,8 @@ export type DukascopyOfficialFetcher = (input: string | URL, init?: RequestInit)
 export type DukascopyOfficialClientOptions = {
   /** Injected in tests; production uses the runtime fetch implementation. */
   fetcher?: DukascopyOfficialFetcher;
+  /** Override the public daily archive transport in tests. */
+  archiveFetcher?: DukascopyOfficialFetcher;
   /** Used by tests or a controlled deployment; otherwise config.json is resolved. */
   serverUrl?: string;
   configUrl?: string;
@@ -357,6 +360,7 @@ export function formatDukascopyCsv(candles: readonly FxCandle[]) {
 
 export class DukascopyOfficialClient {
   private readonly fetcher: DukascopyOfficialFetcher;
+  private readonly archiveFetcher?: DukascopyOfficialFetcher;
   private readonly configUrl: string;
   private readonly configuredServerUrl?: string;
   private readonly timeoutMs: number;
@@ -371,6 +375,7 @@ export class DukascopyOfficialClient {
 
   constructor(options: DukascopyOfficialClientOptions = {}) {
     this.fetcher = options.fetcher ?? defaultFetcher;
+    this.archiveFetcher = options.archiveFetcher ?? (options.fetcher || options.serverUrl ? undefined : globalThis.fetch);
     this.configUrl = options.configUrl ?? DUKASCOPY_WIDGET_CONFIG_URL;
     this.configuredServerUrl = options.serverUrl ? normalizeServerUrl(options.serverUrl) : undefined;
     this.timeoutMs = Number.isFinite(options.timeoutMs) && Number(options.timeoutMs) > 0
@@ -411,7 +416,7 @@ export class DukascopyOfficialClient {
     return this.serverUrlsPromise;
   }
 
-  private async fetchWithTimeout(input: string | URL, init: RequestInit = {}) {
+  private async fetchWithTimeout(input: string | URL, init: RequestInit = {}, fetcher = this.fetcher) {
     if (init.signal?.aborted) {
       throw new DukascopyOfficialClientError("Dukascopy 官方数据请求已取消", String(input));
     }
@@ -426,7 +431,7 @@ export class DukascopyOfficialClient {
     try {
       // Next's server fetch can otherwise reuse a cached 429 for the same
       // daily URL, even after the upstream edge has recovered.
-      return await this.fetcher(input, {
+      return await fetcher(input, {
         ...init,
         cache: "no-store",
         signal: controller.signal,
@@ -535,11 +540,17 @@ export class DukascopyOfficialClient {
   }
 
   private async requestJsonWithRetry(url: string, signal: AbortSignal | undefined, allowMissing: boolean, maxAttempts = this.maxAttempts) {
+    return this.requestWithRetry(url, signal, maxAttempts, (attempt) => {
+      const origin = DUKASCOPY_REQUEST_ORIGINS[(attempt - 1) % DUKASCOPY_REQUEST_ORIGINS.length];
+      return this.requestJsonOnce(url, signal, allowMissing, origin);
+    });
+  }
+
+  private async requestWithRetry<T>(url: string, signal: AbortSignal | undefined, maxAttempts: number, request: (attempt: number) => Promise<T>) {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       if (attempt > 1) await this.waitForDailyRequest(signal);
       try {
-        const origin = DUKASCOPY_REQUEST_ORIGINS[(attempt - 1) % DUKASCOPY_REQUEST_ORIGINS.length];
-        return await this.requestJsonOnce(url, signal, allowMissing, origin);
+        return await request(attempt);
       } catch (error) {
         if (signal?.aborted || !isRetryableError(error) || attempt >= maxAttempts) {
           if (isRetryableError(error) && attempt > 1 && error instanceof DukascopyOfficialClientError) {
@@ -650,6 +661,24 @@ export class DukascopyOfficialClient {
     return (await this.loadInstrument(symbol, signal)).minuteFrom;
   }
 
+  private async downloadArchiveDay(symbol: string, day: number, side: "BID" | "ASK", signal?: AbortSignal) {
+    const archive = this.archiveFetcher && minuteArchiveUrl(symbol, day, side);
+    if (!archive) return null;
+    await this.waitForDailyRequest(signal);
+    return this.requestWithRetry(archive.url, signal, this.maxAttempts, async () => {
+      const response = await this.fetchWithTimeout(archive.url, { signal }, this.archiveFetcher);
+      if (response.status === 404 || response.status === 403) {
+        await response.body?.cancel();
+        return null;
+      }
+      if (!response.ok || response.status === 202) {
+        await response.body?.cancel();
+        throw new DukascopyOfficialClientError(`Dukascopy 分钟文件返回 HTTP ${response.status}`, archive.url, response.status === 202 ? 502 : response.status, retryAfterMilliseconds(response));
+      }
+      return decodeMinuteArchive(new Uint8Array(await response.arrayBuffer()), day, archive.divisor);
+    });
+  }
+
   async downloadAndParseCsv(request: DukascopyOfficialDownloadRequest): Promise<DukascopyOfficialParseResult> {
     const start = normalizeDate(request.start, "start");
     const end = normalizeDate(request.end, "end") + 86_400_000;
@@ -659,9 +688,13 @@ export class DukascopyOfficialClient {
       throw new Error("Dukascopy 官方内置适配器只提供 1 分钟原始数据");
     }
 
-    const instrument = await this.loadInstrument(request.instrument, request.signal);
-    const effectiveStart = Math.max(start, instrument.minuteFrom ?? start);
-    if (effectiveStart >= end) return emptyParsedResult(instrument.minuteFrom);
+    const side = request.offerSide ?? "BID";
+    const archiveAvailable = this.archiveFetcher && minuteArchiveUrl(request.instrument, start, side);
+    let instrument: OfficialInstrumentInfo | undefined = archiveAvailable
+      ? undefined
+      : await this.loadInstrument(request.instrument, request.signal);
+    const effectiveStart = Math.max(start, instrument?.minuteFrom ?? start);
+    if (effectiveStart >= end) return emptyParsedResult(instrument?.minuteFrom ?? null);
 
     const firstDay = new Date(effectiveStart);
     firstDay.setUTCHours(0, 0, 0, 0);
@@ -679,6 +712,16 @@ export class DukascopyOfficialClient {
           await markDayComplete();
           return [];
         }
+        const archived = await this.downloadArchiveDay(request.instrument, day, side, request.signal);
+        if (archived !== null) {
+          await markDayComplete();
+          return archived;
+        }
+        instrument ??= await this.loadInstrument(request.instrument, request.signal);
+        if (instrument.minuteFrom != null && day + 86_400_000 <= instrument.minuteFrom) {
+          await markDayComplete();
+          return [];
+        }
         let payload: unknown = null;
         let requestedPath = "";
         for (const pathCode of instrument.pathCodes) {
@@ -686,7 +729,7 @@ export class DukascopyOfficialClient {
             "candles",
             "minute",
             pathCode,
-            request.offerSide ?? "BID",
+            side,
             String(date.getUTCFullYear()),
             String(date.getUTCMonth() + 1),
             String(date.getUTCDate()),
@@ -727,7 +770,7 @@ export class DukascopyOfficialClient {
       timestampUnit: "milliseconds",
       timestampTimeZone: "UTC",
     });
-    return { ...parsed, availableFrom: instrument.minuteFrom };
+    return { ...parsed, availableFrom: instrument?.minuteFrom ?? null };
   }
 }
 

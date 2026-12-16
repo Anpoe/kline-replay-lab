@@ -7,6 +7,7 @@ import {
   isReplayOrderDueAtBar,
   isReplayTradingSessionBar,
   normalizeReplayTradingSession,
+  replayTradingSessionForAdvance,
 } from "../app/lib/replayTradingSession.ts";
 import { timeframeBucketKey } from "../app/lib/timeframeAggregation.ts";
 import { bucketStartTimestamp } from "../app/lib/fx/dukascopyAggregation.ts";
@@ -64,6 +65,8 @@ test("chart stepping counts trading-session candles and retains the scheduled-or
   assert.equal(chartStep({ cursor: 14, session: { ...session, startTime: "10:10", endTime: "10:17" } }), 16);
   assert.equal(chartStep({ scheduledOrderTimestamps: [minuteBars[8].timestamp] }), 7);
   assert.equal(chartStep({ cursor: 7, scheduledOrderTimestamps: [minuteBars[8].timestamp] }), 14);
+  const restricted = { ...session, startTime: "10:10", endTime: "10:17" };
+  assert.equal(chartStep({ cursor: 4, session: restricted, scheduledOrderTimestamps: [minuteBars[13].timestamp] }), 14);
 });
 
 test("calendar chart steps use actual buckets across missing dates and unequal months", () => {
@@ -100,6 +103,30 @@ test("skips from the exclusive session end to its inclusive start without removi
 
 test("fast forward counts only candles within the chosen session", () => {
   assert.equal(advance({ requestedCount: 3 }), 5);
+});
+
+test("reminder mode reveals outside-hours candles and preserves scheduled-order pauses", () => {
+  const reminder = { ...session, remindOutsideHours: true };
+  assert.equal(isReplayTradingSessionBar(bars[1].timestamp, { session: reminder, timeframe: "5m", timezone: "Asia/Shanghai" }), false);
+  assert.equal(advance({ session: reminder }), 1);
+  assert.equal(advance({ session: reminder, requestedCount: 5, scheduledOrderTimestamps: [bars[2].timestamp] }), 1);
+  assert.equal(replayTradingSessionForAdvance(reminder).enabled, false);
+  const weekend = replayTradingSessionForAdvance({ ...reminder, skipWeekends: true });
+  assert.equal(weekend.enabled, false);
+  assert.equal(weekend.skipWeekends, true);
+});
+
+test("manual skip lands on the first in-session candle and requires a destination within the task", () => {
+  const reminder = { ...session, remindOutsideHours: true };
+  const options = { cursor: 1, session: reminder, manualSessionSkip: true,
+    stepBucketKey: () => "same chart candle", scheduledOrderTimestamps: [bars[3].timestamp] };
+  assert.equal(advance(options), 3);
+  assert.equal(advance({ ...options, endCursor: 2 }), 1);
+  assert.equal(advance({ ...options, cursor: 0 }), 0);
+  assert.equal(advance({ ...options, randomRun: true }), 1);
+  assert.equal(advance({ ...options, liveMode: true }), 1);
+  assert.equal(advance({ ...options, timeframe: "1d" }), 1);
+  assert.equal(advance({ ...options, session: { ...reminder, enabled: false, skipWeekends: true } }), 1);
 });
 
 test("identifies the first candle at which a replay session skip begins", () => {
@@ -269,11 +296,12 @@ test("reaches the original task boundary even when no in-session candle remains"
   assert.equal(advance({ bars: [], cursor: 0, endCursor: 0 }), 0);
 });
 
-test("preserves scheduled-order pauses unless the pause would land outside the chosen session", () => {
+test("scheduled orders pause stepping within the current session and are cancelled across a skip", () => {
   const scheduledOrderTimestamps = [bars[3].timestamp];
   assert.equal(advance({ requestedCount: 5, session: { ...session, enabled: false }, scheduledOrderTimestamps }), 2);
   assert.equal(advance({ scheduledOrderTimestamps }), 3);
-  assert.equal(advance({ requestedCount: 5, scheduledOrderTimestamps: [bars[5].timestamp] }), 4);
+  assert.equal(advance({ requestedCount: 5, scheduledOrderTimestamps: [bars[5].timestamp] }), 5);
+  assert.equal(advance({ cursor: 3, requestedCount: 5, scheduledOrderTimestamps: [bars[5].timestamp] }), 4);
 });
 
 test("execution engine keeps protective exits available without session settlement", () => {

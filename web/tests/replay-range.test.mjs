@@ -67,8 +67,8 @@ test('drawing coordinates adapt across chart periods without mutating persisted 
   const five=[minute[0],minute[5],minute[10],minute[15]];
   const original={id:'line',points:[{timestamp:minute[7].timestamp,dataIndex:107,value:1.1},{dataIndex:115,value:1.2}]};
   const display=remapReplayDrawingPoints(original,minute,five,100);
-  assert.deepEqual(display.points,[{timestamp:minute[5].timestamp,dataIndex:1,value:1.1},{timestamp:minute[15].timestamp,dataIndex:3,value:1.2}]);
-  assert.deepEqual(remapReplayDrawingPoints(display,five,minute,0,100).points.map(p=>p.dataIndex),[105,115]);
+  assert.deepEqual(display.points,[{timestamp:minute[7].timestamp,dataIndex:1.4,value:1.1},{timestamp:minute[15].timestamp,dataIndex:3,value:1.2}]);
+  assert.deepEqual(remapReplayDrawingPoints(display,five,minute,0,100).points.map(p=>p.dataIndex),[107,115]);
   assert.equal(original.points[0].timestamp,minute[7].timestamp);
   assert.equal(original.points[1].timestamp,undefined);
 });

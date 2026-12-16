@@ -22,16 +22,16 @@ test('settings, identity changes and switching sound on never create a false res
   assert.equal(normalizeMt4ChartMotion({soundEnabled:true}).soundEnabled,true);
 });
 const fakeContext=()=>{
-  const events=[];
+  const events=[], peaks=[];
   const context={state:'suspended',currentTime:2,destination:{},
     async resume(){events.push('resume');this.state='running';},
     createOscillator(){events.push('oscillator');return {frequency:{setValueAtTime(){}},connect(){},disconnect(){events.push('disconnect-oscillator');},start(){events.push('start');},stop(){events.push('stop');}}},
-    createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){events.push('disconnect-gain');}}}
+    createGain(){return {gain:{setValueAtTime(){},exponentialRampToValueAtTime(value){peaks.push(value);}},connect(){},disconnect(){events.push('disconnect-gain');}}}
   };
-  return {context,events};
+  return {context,events,peaks};
 };
 test('browser sound is lazy, brief, and never queues a blocked sound for later',async()=>{
-  const {context,events}=fakeContext();let created=0;
+  const {context,events,peaks}=fakeContext();let created=0;
   const sound=createNotificationSound(()=>{created++;return context;});
   assert.equal(sound.play(),false);assert.equal(created,0);
   assert.equal(await sound.unlock(),true);assert.equal(created,1);assert.deepEqual(events,['resume']);
@@ -39,6 +39,7 @@ test('browser sound is lazy, brief, and never queues a blocked sound for later',
   context.state='suspended';assert.equal(sound.play(),false);
   await sound.unlock();assert.equal(events.filter(e=>e==='start').length,1);
   assert.equal(await sound.preview(),true);assert.equal(created,1);
+  assert.deepEqual(peaks, [0.07, 0.0001, 0.07, 0.0001]);
 });
 test('unsupported or denied audio fails recoverably without throwing or pending playback',async()=>{
   for(const create of [()=>{throw Error('unavailable');},()=>({state:'suspended',resume:async()=>{throw Error('denied');}})]){

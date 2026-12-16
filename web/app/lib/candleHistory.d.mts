@@ -13,6 +13,7 @@ export function createCandleHistory<C extends { live: boolean }, P extends Candl
   setContext(context: C | null, seed?: KLineData[], focus?: number): void;
   update(seed: KLineData[]): void;
   extend(direction: 'before' | 'after'): Promise<void> | undefined;
+  archiveUpdated(before: number, oldest: number): Promise<void> | undefined;
   retry(): Promise<void> | undefined;
   dispose(): void;
 };

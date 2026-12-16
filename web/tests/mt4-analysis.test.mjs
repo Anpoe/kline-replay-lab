@@ -147,3 +147,19 @@ test("historical backfills do not replace an automatic pretrade plan on the same
   assert.equal(next.decisions[0].backfilled,true);
   assert.equal(next.decisions[1].id,'automatic');
 });
+
+test('editing and unlinking a shared ticket preserve the other plan and account after reload', () => {
+  let state = analysis.emptyAnalysis();
+  const order = { accountKey: 'a', symbol: 'EURUSD', ticket: 42, openTime: 12 };
+  for (const [id, time] of [['first', 1000], ['second', 2000]]) {
+    state = analysis.recordDecision({ ...state, draft }, { id, recordedAt: time, candleTimestamp: time, referencePrice: 1.1 });
+    state = analysis.linkDecisionTrade(state, id, order);
+  }
+  state = analysis.linkDecisionTrade(state, 'first', { ...order, accountKey: 'b' });
+  state = analysis.editDecisionRecord(state, 'first', { ...draft, note: '修改计划' }, 3000);
+  assert.equal(state.tradeLinks.length, 3);
+  state = analysis.unlinkDecisionTrade(state, 'first', order);
+  const restored = analysis.readAnalysis(JSON.stringify(state));
+  assert.deepEqual(restored.tradeLinks.map(link => [link.decisionId, link.accountKey]), [['second', 'a'], ['first', 'b']]);
+  assert.equal(restored.decisions.find(item => item.id === 'first').draft.note, '修改计划');
+});

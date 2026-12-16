@@ -1,28 +1,59 @@
 "use client";
 
-import { chartShiftPlacement, isCandleInViewport } from "../lib/chartViewport.mjs";
+import { floatingBars } from "./floatingBars";
+import { chartShiftPlacement, includePriceBounds, isCandleInViewport, tradeViewportPlacement } from "../lib/chartViewport.mjs";
 import { incrementalBarUpdates } from "../lib/chartBarUpdates.mjs";
-import { interpolatedDrawingIndex } from "../lib/timeframeView.ts";
+import { interpolatedDrawingIndex, interpolatedDrawingTimestamp } from "../lib/timeframeView.ts";
 import { measuredMoveOverlay } from "../lib/measuredMove.ts";
 import { rectangleControlPoints, rectangleOverlay } from "../lib/rectangleDrawing";
+import { extraDrawingOverlays } from "../lib/drawingOverlays";
+import { variableDrawingAnchors } from "../lib/drawingGeometry";
+import { annotationDraftResult, annotationLabelPoint, annotationText, editingChartText } from "../lib/drawingAnnotations";
+import { annotationNeedsShapeHandles, editDrawingTextOnChart, isArrowAnnotation, usesFreeAnnotationPosition } from "../lib/drawingCatalog";
+import { ChartInlineDrawingEditor } from "./ChartInlineDrawingEditor";
+import { DrawingSettings } from "./DrawingSettings";
+import { ChartDrawingObjectMenu, type DrawingObjectAction } from "./ChartDrawingObjectMenu";
+import { completeVariableDrawing, constrainDrawingAngle, cutDrawingStroke, enableFreeAnnotationMovement, isVariableDrawing, keepDistantChartClicksIndependent, keepDistantChartTapsIndependent, placeFreeAnnotationPoint, replayDroppedDrawingClick, resetChartClickPair, unfinishedDrawing, type DrawingPointerDown } from "../lib/chartDrawingGestures";
+import { drawingPositionSizing, isDirectionPosition, readDrawingOptions } from "../lib/drawingOptions";
+import { automaticPosition, normalizePositionDrawing, positionDrawingBounds, positionPointIndices } from "../lib/positionDrawing";
+import { installDrawingLayers, drawingFront } from "../lib/chartDrawingLayers";
+import { chartLinkIndex, drawingTradeKeys, type TradePlans } from "../lib/drawingTradeLinks";
+import type { DrawingTradeSelection } from "./useDrawingTradePicker";
+import { decisionDrawingPlanIds, decisionTradeChartView, type DecisionRecord } from "../lib/decisionWorkflow";
+import { ChartDecisionCards, type DecisionChartCard } from "./ChartDecisionCards";
+import { drawingTextAppearance } from "../lib/drawingFigures";
+import { chartTextBoxStyle, finishChartTextBoxResize, moveChartTextBoxResize, startChartTextBoxResize } from "../lib/drawingTextBox";
+import { setDrawingVolumeBars } from "../lib/drawingAnalysis";
+import { createUuid } from "../lib/uuid";
+import { drawingImageFigure } from "../lib/drawingImage";
+import { drawingStrokePattern } from "../lib/drawingStyles";
+import { applyDrawingAppearance, highlightChartDrawings, isChartDrawingSelected } from "../lib/drawingSelection";
+import { drawingZoomReference, shareDrawingZoomReferences, type DrawingZoomReference } from "../lib/drawingZoom";
+import { captureChartViewport, readReplayChartViewport, resetChartPriceRange, restoreReplayChartAnchor, restoreReplayChartPriceRange, saveReplayChartViewport, type ReplayChartViewport } from "../lib/replayChartViewport";
 
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import type { CandleTooltipStyle, Chart, Crosshair, KLineData, Overlay, OverlayCreate, OverlayFigure, OverlayTemplate, Period, Point } from "klinecharts";
-import type { MacdSettings, MovingAverageSettings } from "../lib/chartIndicators";
-import type { ProtectionLine, ProtectionPriceKind } from "../lib/tradeProtection";
+import { EconomicCalendar } from "./EconomicCalendar";
+import type { CandleTooltipStyle, Chart, Crosshair, IndicatorDrawCallback, KLineData, Overlay, OverlayCreate, OverlayEvent, OverlayFigure, OverlayTemplate, Period, Point } from "klinecharts";
+import { calculateEmaSeries, type AtrLegend, type MacdSettings, type MovingAverageSettings } from "../lib/chartIndicators";
+import { emaOrderPrice, type EmaOrderBand } from "../lib/emaOrders";
+import { protectionLineText, type ProtectionLine, type ProtectionPriceKind } from "../lib/tradeProtection";
 import type { TimeframeId } from "../lib/timeframeCatalog";
 import type { CorporateActionMarker } from "../lib/corporateActions";
 import type { ShortcutSettings } from "../lib/keyboardShortcuts";
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
-import { ChartTradingMenu, type ChartTradingAdapter, type ChartTradingTarget } from "./ChartTradingMenu";
+import { ChartTradingMenu, type ChartTradingAdapter, type ChartTradingTarget, type PendingOrderCancellation } from "./ChartTradingMenu";
 import { pendingOrderIdsAtPrice, protectionKindAtPrice } from "../lib/chartTrading";
+import { drawingMarkerCategory, noHiddenChartMarkers, protectionMarkerCategory, type ChartMarkerCategory } from "../lib/chartMarkerVisibility.mjs";
 
 export type { ProtectionLine, ProtectionPriceKind } from "../lib/tradeProtection";
 
@@ -50,6 +81,8 @@ export type PersistedDrawing = {
 };
 
 export type TradeMarker = {
+  tradeKey?: string;
+  linkBadge?: string;
   id: string;
   side: "long" | "short";
   qty: number;
@@ -85,6 +118,7 @@ type DecisionOverlayData = DecisionMarker & { onSelect?: (id: string) => void };
 type CorporateActionOverlayData = CorporateActionMarker & { onSelect?: (id: string) => void };
 
 const USER_DRAWING_GROUP = "user-drawings";
+const EMPTY_MARKERS: never[] = [];
 const TRADE_MARKER_GROUP = "trade-markers";
 const DECISION_MARKER_GROUP = "decision-markers";
 const CORPORATE_ACTION_GROUP = "corporate-action-markers";
@@ -94,12 +128,66 @@ const MOBILE_REPLAY_BAR_SPACE = 8;
 const DESKTOP_REPLAY_BAR_SPACE = 16;
 const WHEEL_ZOOM_BASE = 1.1;
 const PRICE_INDICATOR_PANE = "candle_pane";
+const ATR_LEGEND_INDICATOR = "trainingAtrLegend";
 const PRICE_INDICATOR_STYLES = {
   MA: ["#f2a93b", "#8f6ee8", "#2f80ed", "#20c997", "#ef6a68", "#e1c57f"],
   EMA: ["#ff7a45", "#b37feb", "#36cfc9", "#73d13d", "#ff85c0", "#69c0ff"],
 } as const;
 
-function syncMovingAverageIndicators(chart: Chart, settings: MovingAverageSettings) {
+const EMA_ORDER_EDGE = "emaOrderEdge";
+
+const calculateChartEma = (bars: KLineData[], indicator: { calcParams: unknown[]; extendData: unknown }) => {
+  const series = calculateEmaSeries(bars, indicator.calcParams as number[]);
+  const band = indicator.extendData as EmaOrderBand | undefined;
+  if (!band) return series;
+  const line = indicator.calcParams.indexOf(band.period);
+  if (line < 0) return series;
+  const key = `ema${line + 1}`;
+  for (let index = band.period - 1; index < series.length; index += 1) {
+    if (band.endTimestamp != null && bars[index].timestamp > band.endTimestamp) break;
+    const target = emaOrderPrice(series[index][key], band.priceOffset, band.tick, band.precision);
+    if (target != null) series[index][EMA_ORDER_EDGE] = target;
+  }
+  return series;
+};
+
+function chartEmaFigures(periods: readonly number[], band?: EmaOrderBand) {
+  const lines: { key: string; title?: string; type?: string }[] = periods.map((period, index) => ({ key: `ema${index + 1}`, title: `EMA${period}: `, type: "line" }));
+  // The edge participates in the visible price range. The custom draw paints it without adding an indicator legend.
+  if (band) lines.push({ key: EMA_ORDER_EDGE });
+  return lines;
+}
+
+const drawEmaOrderBand: IndicatorDrawCallback<unknown, unknown, unknown> = ({ ctx, chart, indicator, xAxis, yAxis }) => {
+  const band = indicator.extendData as EmaOrderBand | undefined;
+  if (!band) return false;
+  const line = indicator.calcParams.indexOf(band.period);
+  if (line < 0) return false;
+  const { from, to } = chart.getVisibleRange();
+  const key = `ema${line + 1}`;
+  const points = [];
+  for (let index = Math.max(0, from - 1); index < Math.min(to + 1, indicator.result.length); index += 1) {
+    const row = indicator.result[index] as Record<string, number> | undefined;
+    const target = row?.[EMA_ORDER_EDGE];
+    if (row && target != null) points.push({ x: xAxis.convertToPixel(index), y: yAxis.convertToPixel(row[key]), edge: yAxis.convertToPixel(target) });
+  }
+  if (!points.length) return false;
+  if (points.length === 1) points.push({ ...points[0], x: points[0].x + 3 });
+  ctx.save();
+  ctx.fillStyle = "rgba(218, 249, 102, .26)";
+  ctx.strokeStyle = "rgba(218, 249, 102, .62)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  points.forEach(({ x, edge }, index) => index === 0 ? ctx.moveTo(x, edge) : ctx.lineTo(x, edge));
+  ctx.stroke();
+  for (let index = points.length - 1; index >= 0; index -= 1) ctx.lineTo(points[index].x, points[index].y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  return false;
+};
+
+function syncMovingAverageIndicators(chart: Chart, settings: MovingAverageSettings, emaOrderBand?: EmaOrderBand) {
   (["MA", "EMA"] as const).forEach((name) => {
     const config = name === "MA" ? settings.ma : settings.ema;
     const existing = chart.getIndicators({ paneId: PRICE_INDICATOR_PANE, name });
@@ -112,6 +200,7 @@ function syncMovingAverageIndicators(chart: Chart, settings: MovingAverageSettin
       name,
       paneId: PRICE_INDICATOR_PANE,
       calcParams: config.periods,
+      ...(name === "EMA" ? { calc: calculateChartEma, draw: drawEmaOrderBand, extendData: emaOrderBand ?? null, figures: chartEmaFigures(config.periods, emaOrderBand) } : {}),
       styles: {
         lines: PRICE_INDICATOR_STYLES[name].map((color) => ({ color, size: 1.2 })),
       },
@@ -133,13 +222,32 @@ function syncMacdIndicator(chart: Chart, settings: MacdSettings) {
     chart.createIndicator({ name: "MACD", calcParams: settings.periods }, false);
   }
 }
+
+function syncAtrLegend(chart: Chart, legend: AtrLegend | undefined) {
+  const filter = { name: ATR_LEGEND_INDICATOR, paneId: PRICE_INDICATOR_PANE };
+  const [existing] = chart.getIndicators(filter);
+  if (!legend) {
+    if (existing) chart.removeIndicator(filter);
+    return;
+  }
+  const settings = {
+    ...filter,
+    calcParams: [legend.period],
+    extendData: legend.reading,
+  };
+  if (existing) {
+    if (existing.calcParams[0] !== legend.period || existing.extendData !== legend.reading) {
+      chart.overrideIndicator(settings);
+    }
+  } else {
+    chart.createIndicator(settings, true);
+  }
+}
 let tradeOverlayRegistered = false;
 let decisionOverlayRegistered = false;
 let trainingDrawingOverlaysRegistered = false;
 let protectionLineOverlayRegistered = false;
 let candleCountdownOverlayRegistered = false;
-let selectedTrainingTextId = "";
-
 type FigureStyleBag = {
   line?: { color?: string; size?: number; style?: string; dashedValue?: number[] };
   rect?: {
@@ -190,6 +298,7 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
   registerOverlay(measuredMoveOverlay);
 
   registerOverlay(rectangleOverlay);
+  extraDrawingOverlays.forEach(registerOverlay);
 
   const registerPositionOverlay = (name: string, direction: "long" | "short" | "auto") => {
     registerOverlay({
@@ -198,47 +307,51 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
       needDefaultPointFigure: true,
       needDefaultXAxisFigure: true,
       needDefaultYAxisFigure: true,
-      createPointFigures: ({ overlay, coordinates }) => {
-        const entryPoint = coordinates[0];
-        const targetPoint = coordinates[1];
-        if (!entryPoint || !targetPoint) return [];
-        const stopPoint = coordinates[2];
-        const entryValue = Number(overlay.points[0]?.value ?? 0);
-        const rawTargetValue = Number(overlay.points[1]?.value ?? entryValue);
-        const rawStopValue = Number(overlay.points[2]?.value ?? entryValue);
-        const resolvedDirection = direction === "auto"
-          ? (rawTargetValue >= entryValue ? "long" : "short")
-          : direction;
+      createPointFigures: ({ chart, overlay, coordinates }) => {
+        const indices = positionPointIndices(overlay.extendData);
+        const band = direction === "auto" && indices.stop === 1
+          ? automaticPosition(Number(overlay.points[0]?.value), Number(overlay.points[1]?.value), overlay.points[2]?.value)
+          : null;
+        const entryIndex = band?.swap ? 1 : 0;
+        const stopIndex = band?.swap ? 0 : indices.stop;
+        const entryPoint = coordinates[entryIndex];
+        const targetPoint = coordinates[indices.target];
+        const stopPoint = coordinates[stopIndex];
+        if (!entryPoint || (!targetPoint && !stopPoint)) return [];
+        const entryValue = Number(overlay.points[entryIndex]?.value ?? 0);
+        const rawTargetValue = Number(overlay.points[indices.target]?.value ?? entryValue);
+        const rawStopValue = Number(overlay.points[stopIndex]?.value ?? entryValue);
+        const resolvedDirection = direction !== "auto" ? direction
+          : band ? band.direction
+          : rawTargetValue >= entryValue ? "long" : "short";
         const targetDistance = Math.abs(rawTargetValue - entryValue);
         const stopDistance = Math.abs(rawStopValue - entryValue);
-        const targetValue = direction === "auto"
-          ? rawTargetValue
-          : resolvedDirection === "long" ? entryValue + targetDistance : entryValue - targetDistance;
-        const stopValue = direction === "auto"
+        const targetValue = resolvedDirection === "long" ? entryValue + targetDistance : entryValue - targetDistance;
+        const keepRawStop = direction === "auto";
+        const stopValue = keepRawStop
           ? rawStopValue
           : resolvedDirection === "long" ? entryValue - stopDistance : entryValue + stopDistance;
-        const visualTargetPoint = direction === "auto" ? targetPoint : {
-          ...targetPoint,
+        const visualTargetPoint = {
+          ...(targetPoint ?? entryPoint),
           y: resolvedDirection === "long"
-            ? entryPoint.y - Math.abs(targetPoint.y - entryPoint.y)
-            : entryPoint.y + Math.abs(targetPoint.y - entryPoint.y),
+            ? entryPoint.y - Math.abs((targetPoint ?? entryPoint).y - entryPoint.y)
+            : entryPoint.y + Math.abs((targetPoint ?? entryPoint).y - entryPoint.y),
         };
-        const visualStopPoint = !stopPoint ? undefined : direction === "auto" ? stopPoint : {
+        const visualStopPoint = !stopPoint ? undefined : keepRawStop ? stopPoint : {
           ...stopPoint,
           y: resolvedDirection === "long"
             ? entryPoint.y + Math.abs(stopPoint.y - entryPoint.y)
             : entryPoint.y - Math.abs(stopPoint.y - entryPoint.y),
         };
-        const rightX = Math.max(entryPoint.x, targetPoint.x, stopPoint?.x ?? targetPoint.x);
-        const leftX = Math.min(entryPoint.x, rightX);
-        const width = Math.max(1, Math.abs(rightX - entryPoint.x));
+        const { leftX, rightX, width } = positionDrawingBounds(entryPoint.x, stopPoint?.x, targetPoint?.x);
         const styles = (overlay.styles ?? {}) as FigureStyleBag;
         const accent = styles.line?.color ?? "#2962ff";
         const lineSize = styles.line?.size ?? 1;
         const positionData = overlay.extendData && typeof overlay.extendData === "object"
           ? overlay.extendData as Record<string, unknown>
           : {};
-        const labelsVisible = positionData.hovered === true;
+        const options = readDrawingOptions(positionData);
+        const labelsVisible = positionData.hovered === true || options.alwaysShowStats === true || isChartDrawingSelected(chart, overlay.id);
         const figures: OverlayFigure[] = [
           {
             type: "rect",
@@ -258,15 +371,16 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
           },
           {
             type: "line",
-            attrs: { coordinates: [{ x: entryPoint.x, y: entryPoint.y }, { x: rightX, y: entryPoint.y }] },
-            styles: { style: "solid", size: lineSize, color: accent },
+            attrs: { coordinates: [{ x: leftX, y: entryPoint.y }, { x: rightX, y: entryPoint.y }] },
+            styles: { style: styles.line?.style ?? "solid", dashedValue: styles.line?.dashedValue, size: lineSize, color: accent },
             ignoreEvent: overlayIgnoreEvents,
           },
         ];
 
         const reward = resolvedDirection === "long" ? targetValue - entryValue : entryValue - targetValue;
         const rewardPct = entryValue ? (reward / entryValue) * 100 : 0;
-        figures.push({
+        if (!targetPoint || !resolvedDirection) figures.shift();
+        else figures.push({
           type: "text",
           attrs: {
             x: rightX - 5,
@@ -296,9 +410,11 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
             },
             ignoreEvent: overlayIgnoreEvents,
           });
-          const risk = resolvedDirection === "long" ? entryValue - stopValue : stopValue - entryValue;
+          const risk = !resolvedDirection ? stopDistance : resolvedDirection === "long" ? entryValue - stopValue : stopValue - entryValue;
           const riskPct = entryValue ? (risk / entryValue) * 100 : 0;
           const ratio = risk > 0 ? Math.max(0, reward / risk) : 0;
+          const sizing = direction === "auto" ? null : drawingPositionSizing(entryValue, targetValue, stopValue,
+            { accountSize: 10000, riskPercent: 1, leverage: 1, ...options });
           figures.push(
             {
               type: "text",
@@ -311,13 +427,14 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
               },
               styles: { color: labelsVisible ? "#fff0ef" : "rgba(0, 0, 0, 0)", size: 10, backgroundColor: labelsVisible ? "#b84040" : "rgba(0, 0, 0, 0)", borderRadius: 3, paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2 },
               ignoreEvent: overlayIgnoreEvents,
-            },
+            });
+          if (resolvedDirection && targetPoint) figures.push(
             {
               type: "text",
               attrs: {
                 x: rightX - 5,
                 y: entryPoint.y,
-                text: `${resolvedDirection === "long" ? "多" : "空"} · 盈亏比 1:${ratio.toFixed(2)}`,
+                text: `${resolvedDirection === "long" ? "多" : "空"} · 盈亏比 1:${ratio.toFixed(2)}${sizing ? ` · 数量 ${sizing.quantity} · 风险 ${sizing.risk.toFixed(2)}` : ""}`,
                 align: "right",
                 baseline: "bottom",
               },
@@ -360,13 +477,14 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
       const text = extendData?.text?.trim();
       if (!point || !text) return [];
       const styles = (overlay.styles ?? {}) as FigureStyleBag;
+      const options = readDrawingOptions(overlay.extendData);
       return [{
         type: "text",
         attrs: { x: point.x + 7, y: point.y - 7, text, align: "left", baseline: "bottom" },
         styles: {
-          color: styles.text?.color ?? styles.line?.color ?? "#dce9e6",
           size: styles.text?.size ?? 12,
           weight: 600,
+          ...drawingTextAppearance(options, styles.text?.color ?? styles.line?.color ?? "#dce9e6"),
         },
         ignoreEvent: overlayIgnoreEvents,
       }];
@@ -387,9 +505,8 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
 
       const styles = (overlay.styles ?? {}) as FigureStyleBag;
       const textColor = styles.text?.color ?? styles.line?.color ?? "#dce9e6";
+      const options = readDrawingOptions(overlay.extendData);
       const fontSize = styles.text?.size ?? 18;
-      const borderColor = styles.rect?.borderColor ?? styles.line?.color ?? "#2962ff";
-      const selected = overlay.id === selectedTrainingTextId;
       const left = Math.min(start.x, end.x);
       const top = Math.min(start.y, end.y);
       const width = Math.max(36, Math.abs(end.x - start.x));
@@ -406,18 +523,7 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
         return chunks;
       }).slice(0, maxLines);
 
-      const figures: OverlayFigure[] = selected ? [{
-        type: "rect",
-        attrs: { x: left, y: top, width, height },
-        styles: {
-          style: "stroke",
-          color: "rgba(0, 0, 0, 0)",
-          borderColor,
-          borderSize: styles.rect?.borderSize ?? styles.line?.size ?? 1,
-          borderStyle: styles.rect?.borderStyle ?? "solid",
-        },
-        ignoreEvent: overlayIgnoreEvents,
-      }] : [];
+      const figures: OverlayFigure[] = [];
       wrappedLines.forEach((line, index) => {
         figures.push({
           type: "text",
@@ -430,18 +536,11 @@ function ensureTrainingDrawingOverlays(registerOverlay: (template: OverlayTempla
           },
           styles: {
             style: "fill",
-            color: textColor,
             size: fontSize,
             weight: 600,
             family: "Helvetica Neue",
-            backgroundColor: "transparent",
-            borderColor: "transparent",
-            borderSize: 0,
             borderRadius: 0,
-            paddingLeft: 0,
-            paddingTop: 0,
-            paddingRight: 0,
-            paddingBottom: 0,
+            ...drawingTextAppearance(options, textColor),
           },
         });
       });
@@ -461,7 +560,7 @@ function ensureProtectionLineOverlay(registerOverlay: (template: OverlayTemplate
     needDefaultYAxisFigure: false,
     createPointFigures: ({ overlay, coordinates, bounding }) => {
       const point = coordinates[0];
-      const data = overlay.extendData as (ProtectionLine & { hovered?: boolean }) | null;
+      const data = overlay.extendData as (ProtectionLine & { hovered?: boolean; strokeColor?: string }) | null;
       if (!point || !data) return [];
       if (data.id.startsWith("current-price:")) return [{
         type: "line",
@@ -472,18 +571,37 @@ function ensureProtectionLineOverlay(registerOverlay: (template: OverlayTemplate
         styles: { color: "#24d6a2", size: 11, backgroundColor: "rgba(8, 16, 18, .82)", paddingLeft: 4, paddingRight: 4 },
       } as OverlayFigure] : [])];
       const stop = data.kind === "stop-loss";
-      const color = data.kind === "opening-gap-threshold"
+      const color = data.strokeColor || (data.kind === "opening-gap-threshold"
         ? "#e1c57f"
-        : data.kind === "entry-trigger" ? "#69c0ff" : stop ? "#ff6b68" : "#24d6a2";
+        : data.kind === "entry-trigger" ? "#69c0ff" : stop ? "#ff6b68" : "#24d6a2");
+      const { label, estimate } = protectionLineText(data, overlay.points[0]?.value);
+      const draft = data.source === "draft";
+      const ignoreEvent = draft ? data.movable ? ["onRightClick"] as OverlayIgnoreEvent[] : overlayIgnoreEvents : undefined;
+      const stackEstimate = draft && bounding.width < 350;
+      const textStyle = { color, size: 11, weight: 650, backgroundColor: "rgba(8, 16, 18, .82)", paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2 };
       return [{
         type: "line",
         attrs: { coordinates: [{ x: 0, y: point.y }, { x: bounding.width, y: point.y }] },
-        styles: { color, size: data.source === "position" ? 1.6 : 1.2, style: "dashed", dashedValue: [6, 4] },
+        styles: { color, size: data.stroke?.width ?? (data.source === "position" ? 1.6 : 1.2),
+          ...drawingStrokePattern(draft ? "dotted" : "dashed", data.stroke?.width ?? (data.source === "position" ? 1.6 : 1.2)) },
+        ignoreEvent,
       }, {
         type: "text",
-        attrs: { x: 8, y: point.y - 5, text: data.hovered && data.hint ? `${data.label} · ${data.hint}` : data.label, align: "left", baseline: "bottom" },
-        styles: { color, size: 11, weight: 650, backgroundColor: "rgba(8, 16, 18, .82)", paddingLeft: 4, paddingRight: 4, paddingTop: 2, paddingBottom: 2 },
-      }];
+        attrs: { x: 8, y: point.y - 5, text: data.hovered && data.hint ? `${label} · ${data.hint}` : label, align: "left", baseline: "bottom" },
+        styles: textStyle,
+        ignoreEvent,
+      }, ...(estimate ? [{
+        type: "text",
+        attrs: {
+          x: stackEstimate ? 8 : bounding.width - 8,
+          y: stackEstimate ? point.y + 5 : point.y - 5,
+          text: estimate,
+          align: stackEstimate ? "left" : "right",
+          baseline: stackEstimate ? "top" : "bottom",
+        },
+        styles: textStyle,
+        ignoreEvent,
+      }] : [])];
     },
     onMouseEnter: ({ chart, overlay }) => {
       const data = overlay.extendData as (ProtectionLine & { hovered?: boolean }) | null;
@@ -567,7 +685,7 @@ function ensureTradeOverlay(registerOverlay: (template: OverlayTemplate<TradeOve
           attrs: {
             x: entry.x,
             y: entry.y + (isLong ? 14 : -14),
-            text: entryText,
+            text: entryText + (trade.linkBadge ?? ""),
             align: "center",
             baseline: isLong ? "top" : "bottom",
           },
@@ -591,9 +709,9 @@ function ensureTradeOverlay(registerOverlay: (template: OverlayTemplate<TradeOve
         const pnlValue = trade.realizedPnl;
         const pnlText = pnlValue == null ? "待核验" : (pnlValue >= 0 ? "+" : "") + pnlValue.toFixed(2);
         figures.unshift({
-          type: "line",
+          key: "trade-connector", type: "line",
           attrs: { coordinates: [entry, exit] },
-          styles: { style: "dashed", size: 1, color: "#d6e7e3" + lineAlpha, dashedValue: [5, 5] },
+          styles: { ...drawingStrokePattern("dashed"), size: 1, color: "#d6e7e3" + lineAlpha },
           ignoreEvent: ignored,
         });
         figures.push(
@@ -756,7 +874,7 @@ function ensureCorporateActionOverlay(registerOverlay: (template: OverlayTemplat
   corporateActionOverlayRegistered = true;
 }
 
-function syncTradeMarkers(chart: Chart, tradeMarkers: TradeMarker[], onSelect?: (id: string, event: "entry" | "exit") => void) {
+function syncTradeMarkers(chart: Chart, tradeMarkers: TradeMarker[], onSelect?: (id: string, event: "entry" | "exit") => void, picking = false) {
   chart.removeOverlay({ groupId: TRADE_MARKER_GROUP });
   tradeMarkers.forEach((trade) => {
     const points = [{ timestamp: trade.entryPlotTimestamp ?? trade.entryTimestamp, value: trade.entryPrice }];
@@ -770,14 +888,14 @@ function syncTradeMarkers(chart: Chart, tradeMarkers: TradeMarker[], onSelect?: 
       extendData: { ...trade, clickable: !!onSelect },
       onClick: onSelect ? ({ figure }) => { onSelect(trade.id, trade.eventKind === "exit" || figure?.key?.startsWith("exit") ? "exit" : "entry"); return true; } : undefined,
       lock: true,
-      zLevel: 30,
+      zLevel: picking ? 120 : 30,
     });
   });
 }
 
-function tradeMarkerSignature(tradeMarkers: TradeMarker[]) {
-  return tradeMarkers.map((trade) => [
-    trade.id,
+function tradeMarkerSignature(tradeMarkers: TradeMarker[], selectable: boolean, picking: boolean) {
+  return `${selectable}:${picking}:` + tradeMarkers.map((trade) => [
+    trade.id, trade.linkBadge,
     trade.side,
     trade.qty,
     trade.entryQty ?? trade.qty,
@@ -826,15 +944,17 @@ function syncProtectionLines(
   onContext?: (line: ProtectionLine) => void,
 ) {
   chart.removeOverlay({ groupId });
+  const palette = protectionLines.some(line => line.stroke) ? getComputedStyle(document.documentElement) : null;
   protectionLines.forEach((line) => {
     chart.createOverlay({
       id: `protection:${line.id}`,
       name: "trainingProtectionLine",
       groupId,
       points: [{ timestamp: line.timestamp, value: line.price }],
-      extendData: line,
+      extendData: line.stroke ? { ...line, strokeColor: palette?.getPropertyValue(line.stroke.colorVariable).trim() } : line,
       lock: !line.movable,
-      zLevel: line.source === 'position' ? 30 : 29,
+      needDefaultPointFigure: line.source !== "draft",
+      zLevel: line.source === "draft" ? 31 : line.source === "position" ? 30 : 29,
       onRightClick: event => { event.preventDefault?.(); onContext?.(event.overlay.extendData as ProtectionLine); },
       onPressedMoveEnd: ({ chart: eventChart, overlay }) => {
         const nextPrice = Number(overlay.points[0]?.value);
@@ -858,8 +978,29 @@ function protectionLineSignature(protectionLines: ProtectionLine[]) {
     line.timestamp,
     line.label,
     line.movable,
+    line.stroke?.colorVariable,
+    line.stroke?.width,
   ].join(":"))
     .join("|");
+}
+
+function pendingProtectionLines(cancellation: PendingOrderCancellation | undefined, timestamp: number | undefined, digits: number): ProtectionLine[] {
+  if (!cancellation?.drawLines || timestamp == null) return [];
+  return cancellation.orders.flatMap(order => {
+    const id = `pending:${cancellation.scope}:${order.id}`;
+    const shared = { timestamp, hint: "拖动修改价格，右键管理订单", source: "order" as const, movable: !cancellation.disabled, orderId: order.id };
+    const lines: ProtectionLine[] = order.price > 0 ? [{ ...shared, id, kind: "entry-trigger", price: order.price, label: order.label }] : [];
+    for (const [kind, price, prefix] of [
+      ["stop-loss", order.stopLoss, "SL"],
+      ["take-profit", order.takeProfit, "TP"],
+    ] as const) {
+      if (!price) continue;
+      const caption = `${order.label.split(" ")[0]} ${prefix}`;
+      lines.push({ ...shared, id: `${id}:${kind}`, kind, price, label: `${caption} · ${price.toFixed(digits)}`,
+        estimate: order.estimate && { ...order.estimate, caption } });
+    }
+    return lines;
+  });
 }
 
 // This hit area follows the native last-price line. Dragging never moves the quote.
@@ -888,12 +1029,12 @@ function syncCurrentPriceLine(chart: Chart, line: ProtectionLine | null, onMove:
   });
 }
 
-function serializeDrawing(overlay: Overlay, dataIndexOffset: number): PersistedDrawing {
+function serializeDrawing(overlay: Overlay, dataIndexOffset: number, visible = overlay.visible): PersistedDrawing {
   const rawExtendData = overlay.extendData ?? undefined;
-  const extendData = ["trainingPosition", "trainingLongPosition", "trainingShortPosition"].includes(overlay.name)
-    && rawExtendData && typeof rawExtendData === "object"
-    ? Object.fromEntries(Object.entries(rawExtendData).filter(([key]) => key !== "hovered"))
-    : rawExtendData;
+  const transientKey = ["trainingPosition", "trainingLongPosition", "trainingShortPosition"].includes(overlay.name)
+    ? "hovered" : overlay.name === "trainingPin" ? "pinOpen" : null;
+  const extendData = transientKey && rawExtendData && typeof rawExtendData === "object"
+    ? Object.fromEntries(Object.entries(rawExtendData).filter(([key]) => key !== transientKey)) : rawExtendData;
   return {
     id: overlay.id,
     name: overlay.name,
@@ -904,12 +1045,41 @@ function serializeDrawing(overlay: Overlay, dataIndexOffset: number): PersistedD
       value: point.value,
     })),
     lock: overlay.lock,
-    visible: overlay.visible,
-    zLevel: overlay.zLevel,
+    visible,
+    zLevel: overlay.zLevel === Number.MAX_SAFE_INTEGER
+      ? (overlay as Overlay & { getPrevZLevel?: () => number }).getPrevZLevel?.() ?? 0 : overlay.zLevel,
     mode: overlay.mode,
-    styles: overlay.styles ?? undefined,
-    extendData,
+    // The chart mutates overlay styles and data in place. Undo and save own a snapshot.
+    styles: overlay.styles == null ? undefined : structuredClone(overlay.styles),
+    extendData: extendData == null ? undefined : structuredClone(extendData),
   };
+}
+
+function duplicateUserDrawing(drawing: PersistedDrawing, zLevel: number): PersistedDrawing {
+  const copy = { ...structuredClone(drawing), id: createUuid(), zLevel, lock: false };
+  if (copy.extendData && typeof copy.extendData === "object") delete (copy.extendData as { linkedTradeKeys?: string[] }).linkedTradeKeys;
+  // A copy of the linked plan is an independent measurement.
+  if (copy.name === "trainingPosition") {
+    const entry = copy.points[0], target = copy.points[positionPointIndices(copy.extendData).target];
+    copy.name = Number(target?.value) >= Number(entry?.value) ? "trainingLongPosition" : "trainingShortPosition";
+  }
+  return copy;
+}
+
+function offsetDrawingCopy(drawing: PersistedDrawing, zLevel: number, bars: KLineData[], offset: number) {
+  const copy = duplicateUserDrawing(drawing, zLevel);
+  copy.points = copy.points.map(point => {
+    const index = point.dataIndex == null ? bars.findIndex(bar => bar.timestamp === point.timestamp) : point.dataIndex - offset;
+    if (index < 0) return point;
+    const shifted = index + 3;
+    const timestamp = interpolatedDrawingTimestamp(bars, shifted);
+    return { ...point, dataIndex: shifted + offset, timestamp };
+  });
+  const anchor = copy.extendData as { viewportX?: number; viewportY?: number } | undefined;
+  if (anchor?.viewportX != null && anchor.viewportY != null) {
+    copy.extendData = { ...anchor, viewportX: Math.min(1, anchor.viewportX + 0.035), viewportY: Math.min(1, anchor.viewportY + 0.035) };
+  }
+  return copy;
 }
 
 type TrainingTextBoxData = Record<string, unknown> & {
@@ -1003,17 +1173,95 @@ function syncTrainingTextBoxScale(chart: Chart, overlay: Overlay, initializeBase
   }
 }
 
-function getPersistedDrawings(chart: Chart, dataIndexOffset: number) {
-  return chart.getOverlays({ groupId: USER_DRAWING_GROUP })
-    .filter(overlay => overlay.currentStep === -1)
-    .map((overlay) => serializeDrawing(overlay, dataIndexOffset));
+// The chart's layer switch must not change any object's saved visibility.
+const temporarilyHiddenDrawings = new WeakSet<Overlay>();
+const uncommittedAnnotations = new WeakSet<Overlay>();
+
+type AnnotationEditor = {
+  overlay: Overlay;
+  text: string;
+  x: number;
+  y: number;
+  size: number;
+  plain?: ReturnType<typeof chartTextBoxStyle> & { maxWidth: number; maxHeight: number };
+  complete: (value: string | null) => void;
+};
+
+function syncDrawingVisibility(chart: Chart, hidden: readonly ChartMarkerCategory[], timeframe?: string, decisions?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string }) {
+  for (const overlay of chart.getOverlays({ groupId: USER_DRAWING_GROUP })) {
+    if (overlay.currentStep !== -1) continue;
+    const periods = timeframe && readDrawingOptions(overlay.extendData).timeframes;
+    const keys = drawingTradeKeys(overlay);
+    const hiddenPlan = keys.length ? !keys.includes(decisions?.selectedTradeKey ?? "") : decisions && overlay.name === "trainingPosition"
+      && !decisionDrawingPlanIds(overlay, decisions.records).some(id => decisions.selectedIds.includes(id));
+    if (hiddenPlan || hidden.includes(drawingMarkerCategory(overlay.name)) || (Array.isArray(periods) && !periods.includes(timeframe!))) {
+      if (!overlay.visible) continue;
+      temporarilyHiddenDrawings.add(overlay);
+      chart.overrideOverlay({ id: overlay.id, visible: false });
+    } else if (temporarilyHiddenDrawings.delete(overlay)) {
+      chart.overrideOverlay({ id: overlay.id, visible: true });
+    }
+  }
 }
 
-/** Use the chart's native sub-bar drag support after the two-point text placement finishes. */
-function enableTextBoxFreeMovement(overlay: Overlay) {
-  if (overlay.name !== "trainingTextBox") return;
-  overlay.drawingMode = "continuous";
-  overlay.mode = "normal";
+function getPersistedDrawings(chart: Chart, dataIndexOffset: number) {
+  return chart.getOverlays({ groupId: USER_DRAWING_GROUP })
+    .filter(overlay => overlay.currentStep === -1 && !uncommittedAnnotations.has(overlay))
+    .map((overlay) => serializeDrawing(overlay, dataIndexOffset, temporarilyHiddenDrawings.has(overlay) || overlay.visible));
+}
+
+function completedDrawingPoints(overlay: Overlay) {
+  const variableMinimum = variableDrawingAnchors[overlay.name];
+  const points = variableMinimum === undefined ? overlay.points : overlay.points.filter((point, index, all) =>
+    index === 0 || point.dataIndex !== all[index - 1].dataIndex || point.value !== all[index - 1].value);
+  const minimum = variableMinimum ?? (overlay.drawingMode === "continuous" ? 2 : overlay.totalStep - 1);
+  return points.length < minimum ? null : points;
+}
+
+function anchorDrawingNote(chart: Chart, overlay: Overlay) {
+  if (overlay.name !== "trainingAnchoredNote") return;
+  const size = chart.getSize(overlay.paneId, "main");
+  const { dataIndex, value } = overlay.points[0];
+  const position = chart.convertToPixel({ dataIndex, value }, { paneId: overlay.paneId });
+  const point = Array.isArray(position) ? position[0] : position;
+  if (!size?.width || !size.height || point?.x == null || point.y == null) return;
+  chart.overrideOverlay({
+    id: overlay.id,
+    extendData: { ...(overlay.extendData as object), viewportX: point.x / size.width, viewportY: point.y / size.height },
+  });
+}
+
+const anchoredNoteDrags = new WeakMap<Overlay, { x: number; y: number; pageX: number; pageY: number }>();
+
+function startDrawingDrag({ chart, overlay, pageX, pageY }: OverlayEvent<unknown>) {
+  syncTrainingTextBoxScale(chart, overlay, true);
+  if (overlay.name !== "trainingAnchoredNote" || pageX == null || pageY == null) return;
+  const data = overlay.extendData as { viewportX?: number; viewportY?: number } | undefined;
+  if (data?.viewportX == null || data.viewportY == null) return;
+  anchoredNoteDrags.set(overlay, { x: data.viewportX, y: data.viewportY, pageX, pageY });
+}
+
+function moveDrawing(event: OverlayEvent<unknown>) {
+  if (moveChartTextBoxResize(event)) return;
+  const { chart, overlay, figure, pageX, pageY } = event;
+  if (overlay.drawingMode === "continuous" && chart.getDataList().length < 2) {
+    for (const point of overlay.points) {
+      if (point.dataIndex != null && !Number.isInteger(point.dataIndex)) point.timestamp = undefined;
+    }
+  }
+  if (figure?.type === "circle") syncTrainingTextBoxScale(chart, overlay);
+  const start = anchoredNoteDrags.get(overlay);
+  if (!start || pageX == null || pageY == null) return;
+  const size = chart.getSize(overlay.paneId, "main");
+  if (!size?.width || !size.height) return;
+  chart.overrideOverlay({
+    id: overlay.id,
+    extendData: {
+      ...(overlay.extendData as object),
+      viewportX: Math.max(0, Math.min(1, start.x + (pageX - start.pageX) / size.width)),
+      viewportY: Math.max(0, Math.min(1, start.y + (pageY - start.pageY) / size.height)),
+    },
+  });
 }
 
 const periods: Record<TimeframeId, Period> = {
@@ -1031,33 +1279,49 @@ const periods: Record<TimeframeId, Period> = {
 export function KLineReplayChart({
   keyboardShortcuts,
   shortcutsEnabled = true,
+  calendarClock,
+  calendarServerOffset,
   liveUpdates = false,
   bars,
+  volumeSourceBars,
   dataIndexOffset,
   symbol,
   timezone,
   timeframe,
   pricePrecision,
   movingAverageSettings,
+  emaOrderBand: sourceEmaOrderBand,
   macdSettings,
+  atrLegend,
   drawingRequest,
+  keepDrawing = true,
   clearNonce,
-  tradeMarkers,
-  decisionMarkers,
-  corporateActionMarkers,
-  protectionLines,
+  tradeMarkers: sourceTradeMarkers,
+  decisionMarkers: sourceDecisionMarkers,
+  decisionContext,
+  drawingTradeSelection,
+  decisionCards = EMPTY_MARKERS,
+  corporateActionMarkers: sourceCorporateActionMarkers,
+  protectionLines: baseProtectionLines,
+  fitPendingOrderPrices = false,
+  hiddenChartMarkers: sourceHidden = noHiddenChartMarkers,
   priceSelectionMode,
   drawings,
   selectedDrawingId,
   drawingsRestoreNonce,
   hideDate,
   hidePrice,
-  enableCandleContextMenu = true,
+  enableCandleContextMenu: contextEnabled = true,
   latestCandleCountdown,
   focusTimestamp,
   focusNonce,
+  focusTradeId,
+  inspectedTradeId,
+  onTradeInspectionClose,
+  tradeInspectionReturnLabel = "返回图表",
   onHistoryRange,
-  onTradeSelect,
+  onTradeSelect: selectTrade,
+  tradeSelectionMode: selectingTrade = false,
   onDecisionSelect,
   onCorporateActionSelect,
   onProtectionPriceSelect,
@@ -1066,25 +1330,38 @@ export function KLineReplayChart({
   onDrawingsChange,
   onDrawingSelect,
   onDrawingCancel,
+  onDrawingPreparationCancel,
+  replayViewportKey,
   trading,
 }: {
   keyboardShortcuts?: ShortcutSettings;
   shortcutsEnabled?: boolean;
+  calendarClock?: number | null;
+  calendarServerOffset?: number;
   liveUpdates?: boolean;
   bars: KLineData[];
+  volumeSourceBars?: readonly KLineData[];
   dataIndexOffset: number;
   symbol: string;
   timezone: string;
   timeframe: string;
   pricePrecision: number;
   movingAverageSettings: MovingAverageSettings;
+  emaOrderBand?: EmaOrderBand;
   macdSettings: MacdSettings;
+  atrLegend?: AtrLegend;
   drawingRequest: DrawingRequest;
+  keepDrawing?: boolean;
   clearNonce: number;
   tradeMarkers: TradeMarker[];
   decisionMarkers: DecisionMarker[];
+  decisionContext?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string; tradePlans?: TradePlans };
+  drawingTradeSelection?: DrawingTradeSelection;
+  decisionCards?: DecisionChartCard[];
   corporateActionMarkers: CorporateActionMarker[];
   protectionLines: ProtectionLine[];
+  fitPendingOrderPrices?: boolean;
+  hiddenChartMarkers?: readonly ChartMarkerCategory[];
   priceSelectionMode: PriceSelectionMode | null;
   drawings: PersistedDrawing[];
   selectedDrawingId: string;
@@ -1095,8 +1372,13 @@ export function KLineReplayChart({
   latestCandleCountdown?: string | null;
   focusTimestamp?: number;
   focusNonce?: number;
+  focusTradeId?: string;
+  inspectedTradeId?: string;
+  onTradeInspectionClose?: () => void;
+  tradeInspectionReturnLabel?: string;
   onHistoryRange?: (range: { before: boolean; after: boolean }) => void;
   onTradeSelect?: (id: string, event: "entry" | "exit") => void;
+  tradeSelectionMode?: boolean;
   onDecisionSelect: (id: string) => void;
   onCorporateActionSelect: (id: string) => void;
   onProtectionPriceSelect: (kind: PriceSelectionMode, price: number) => void;
@@ -1105,11 +1387,54 @@ export function KLineReplayChart({
   onDrawingsChange: (drawings: PersistedDrawing[]) => void;
   onDrawingSelect: (id: string | null) => void;
   onDrawingCancel?: () => void;
+  onDrawingPreparationCancel?: () => void;
+  replayViewportKey?: string;
   trading?: ChartTradingAdapter;
 }) {
+  const tradeSelectionMode = selectingTrade || Boolean(drawingTradeSelection);
+  const enableCandleContextMenu = contextEnabled && !drawingTradeSelection;
+  const hiddenChartMarkers = useMemo(() => drawingTradeSelection ? sourceHidden.filter(category => category !== "trades") : sourceHidden, [sourceHidden, drawingTradeSelection]);
+  const onTradeSelect = useMemo(() => drawingTradeSelection ? (id: string) => {
+    const marker = sourceTradeMarkers.find(item => item.id === id);
+    if (marker) drawingTradeSelection.toggle(marker.tradeKey ?? marker.id);
+  } : selectTrade, [drawingTradeSelection, selectTrade, sourceTradeMarkers]);
+  const links = useMemo(() => chartLinkIndex(drawings, decisionContext?.tradePlans), [drawings, decisionContext?.tradePlans]);
+  const inspection = useMemo(() => {
+    const plans = sourceDecisionMarkers.filter(plan => !links.linkedPlans.has(plan.id) || decisionContext?.selectedIds.includes(plan.id));
+    const trades = sourceTradeMarkers.map(marker => {
+      const key = marker.tradeKey ?? marker.id;
+      const linkBadge = drawingTradeSelection ? drawingTradeSelection.keys.includes(key) ? " ✓" : "" : links.trades.has(key) ? " 🔗" : "";
+      return linkBadge ? { ...marker, linkBadge } : marker;
+    });
+    return decisionTradeChartView(trades, plans, baseProtectionLines,
+    tradeSelectionMode ? undefined : inspectedTradeId, decisionContext?.selectedIds);
+  }, [links, drawingTradeSelection, sourceTradeMarkers, sourceDecisionMarkers, baseProtectionLines, tradeSelectionMode, inspectedTradeId, decisionContext]);
+  const showPendingOrderLines = !inspectedTradeId && !hiddenChartMarkers.includes("pending");
+  const showPositionLines = !inspectedTradeId && !hiddenChartMarkers.includes("positions");
+  const showOrderGuides = !hiddenChartMarkers.includes("guides");
+  const emaOrderBand = !inspectedTradeId && showOrderGuides ? sourceEmaOrderBand : undefined;
+  const tradeMarkers = hiddenChartMarkers.includes("trades") ? EMPTY_MARKERS : inspection.trades;
+  const decisionMarkers = hiddenChartMarkers.includes("plans") ? EMPTY_MARKERS : inspection.plans;
+  const corporateActionMarkers = hiddenChartMarkers.includes("corporateActions") ? EMPTY_MARKERS : sourceCorporateActionMarkers;
+  const draftStopLossLines = !inspectedTradeId && showOrderGuides && !hidePrice ? trading?.draftStopLossLines : undefined;
+  const protectionLines = useMemo(() => {
+    const visible = inspection.protectionLines.filter(line => !hiddenChartMarkers.includes(protectionMarkerCategory(line)));
+    for (const line of draftStopLossLines ?? []) {
+      visible.push(priceSelectionMode || drawingRequest ? { ...line, movable: false } : line);
+    }
+    return visible;
+  }, [inspection.protectionLines, draftStopLossLines, drawingRequest, hiddenChartMarkers, priceSelectionMode]);
   const containerRef = useRef<HTMLDivElement>(null);
+  const [calendarChart, setCalendarChart] = useState<Chart | null>(null);
   const chartRef = useRef<Chart | null>(null);
+  const [cardChart, setCardChart] = useState<Chart | null>(null);
+  const decisionContextRef = useRef(decisionContext);
+  useEffect(() => { decisionContextRef.current = decisionContext; }, [decisionContext]);
+  const primaryDrawingRef = useRef(selectedDrawingId);
+  const drawingZoomReferences = useRef(new Map<string, DrawingZoomReference>());
   const focusAppliedRef = useRef('');
+  const focusPriceBoundsRef = useRef({ min: Infinity, max: -Infinity });
+  const tradeFocusScaleRef = useRef<{ key: string; barSpace: number } | null>(null);
   const preservedBarSpaceRef = useRef<number | null>(null);
   const refreshZoomAppliedRef = useRef(false);
   const barsRef = useRef<KLineData[]>(bars);
@@ -1127,37 +1452,89 @@ export function KLineReplayChart({
   const syncedDecisionMarkersRef = useRef("");
   const syncedCorporateActionMarkersRef = useRef("");
   const syncedProtectionLinesRef = useRef("");
+  const tradingPriceBoundsRef = useRef({ min: Infinity, max: -Infinity });
   const drawingsRef = useRef<PersistedDrawing[]>(drawings);
+  const hiddenChartMarkersRef = useRef(hiddenChartMarkers);
   const movingAverageSettingsRef = useRef(movingAverageSettings);
+  const emaOrderBandRef = useRef(emaOrderBand);
+  const { period: bandPeriod = 0, priceOffset: bandOffset = 0, tick: bandTick = 0, precision: bandPrecision = 0, endTimestamp: bandEnd } = emaOrderBand ?? {};
   const macdSettingsRef = useRef(macdSettings);
+  const atrLegendRef = useRef(atrLegend);
   const onDecisionSelectRef = useRef(onDecisionSelect);
   const onTradeSelectRef = useRef(onTradeSelect);
   useEffect(() => { onTradeSelectRef.current = onTradeSelect; }, [onTradeSelect]);
+  const tradeSelectionModeRef = useRef(tradeSelectionMode);
+  const tradeMarkersSelectable = Boolean(onTradeSelect);
   const onCorporateActionSelectRef = useRef(onCorporateActionSelect);
   const onProtectionPriceSelectRef = useRef(onProtectionPriceSelect);
   const onProtectionLineMoveRef = useRef(onProtectionLineMove);
-  const contextOperationRef = useRef<{ kind: "marker"; line: ProtectionLine } | { kind: "drawing" | "price-selection" } | null>(null);
+  const contextOperationRef = useRef<{ kind: "marker"; line: ProtectionLine } | { kind: "drawing"; id?: string } | { kind: "price-selection" } | null>(null);
   const rememberMarkerContext = useCallback((line: ProtectionLine) => { contextOperationRef.current = { kind: "marker", line }; }, []);
   // Native overlay right-clicks run on mousedown, before the DOM contextmenu.
   // Do not prevent their default action: drawings still delete/cancel normally.
-  const rememberDrawingContext = useCallback(() => { contextOperationRef.current = { kind: "drawing" }; }, []);
+  const rememberDrawingContext = useCallback((event?: OverlayEvent<unknown>) => {
+    const overlay = event?.overlay;
+    const deviceChart = event?.chart;
+    if (!overlay || !deviceChart) { contextOperationRef.current = { kind: "drawing" }; return; }
+    if (overlay.currentStep === -1) {
+      event.preventDefault?.();
+      contextOperationRef.current = { kind: "drawing", id: overlay.id };
+    } else {
+      contextOperationRef.current = { kind: "drawing" };
+      if (completeVariableDrawing(deviceChart, false)) event.preventDefault?.();
+    }
+  }, []);
   const onCandleContextMenuRef = useRef(onCandleContextMenu);
   const onDrawingsChangeRef = useRef(onDrawingsChange);
   const onDrawingSelectRef = useRef(onDrawingSelect);
   const onDrawingCancelRef = useRef(onDrawingCancel);
   const drawingRequestRef = useRef(drawingRequest);
-  const drawingKey = drawingRequest ? `${drawingRequest.name}:${drawingRequest.nonce}` : "";
+  const keepDrawingRef = useRef(keepDrawing);
+  const hiddenDrawingRequested = drawingRequest != null && hiddenChartMarkers.includes(drawingMarkerCategory(drawingRequest.name));
+  const drawingKey = drawingRequest && !hiddenDrawingRequested ? `${drawingRequest.name}:${drawingRequest.nonce}` : "";
   const suppressDrawingEventsRef = useRef(false);
   const longPressTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const lastContextTriggerRef = useRef<{ timestamp: number; triggeredAt: number } | null>(null);
   const [drawingActive, setDrawingActive] = useState(false);
+  const volumeSourceRef = useRef(volumeSourceBars);
+  const [drawingMenu, setDrawingMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [drawingSettingsId, setDrawingSettingsId] = useState("");
+  const [drawingSelection, setDrawingSelection] = useState<string[]>([]);
+  const drawingPointerDown = useRef<DrawingPointerDown | null>(null);
+  const copyModifier = useRef(false);
+  const drawingClipboard = useRef<PersistedDrawing[]>([]);
+  const drawingBeforeCloneDrag = useRef<PersistedDrawing | null>(null);
+  const applyCloneDrag = useRef<((chart: Chart, original: PersistedDrawing, moved: PersistedDrawing) => void) | null>(null);
+  const applyPartialErase = useRef<((event: OverlayEvent<unknown>) => boolean) | null>(null);
+  const [annotationEditor, setAnnotationEditor] = useState<AnnotationEditor | null>(null);
+  const [canFinishPath, setCanFinishPath] = useState(false);
+  const annotationEditorRef = useRef<AnnotationEditor | null>(null);
   const shiftPercentRef = useRef(20);
   const followLatestRef = useRef(true);
   const applyingViewportRef = useRef(false);
+  const inspectionViewportRef = useRef<{ symbol: string; view?: ReplayChartViewport } | null>(null);
+  const pendingInspectionRestoreRef = useRef<ReplayChartViewport | null>(null);
+  useLayoutEffect(() => {
+    const saved = inspectionViewportRef.current;
+    if (inspectedTradeId) {
+      if (!saved || saved.symbol !== symbol) {
+        inspectionViewportRef.current = { symbol, view: chartRef.current
+          ? captureChartViewport(chartRef.current, PRICE_INDICATOR_PANE, shiftPercentRef.current, followLatestRef.current) : undefined };
+      }
+    } else if (saved) {
+      if (saved.symbol === symbol) {
+        pendingInspectionRestoreRef.current = liveUpdates && saved.view
+          ? { barSpace: saved.view.barSpace, shift: saved.view.shift }
+          : saved.view ?? null;
+        if (liveUpdates) followLatestRef.current = true;
+      }
+      inspectionViewportRef.current = null;
+    }
+  }, [inspectedTradeId, symbol, liveUpdates]);
   const [shiftHandle, setShiftHandle] = useState({ x: 0, percent: 20 });
   const [tradingTarget, setTradingTarget] = useState<ChartTradingTarget | null>(null);
-  const tradingContext = `${trading?.scope ?? ""}:${drawingActive}:${priceSelectionMode ?? ""}`;
+  const tradingContext = `${trading?.scope ?? ""}:${drawingActive}:${priceSelectionMode ?? ""}:${hiddenChartMarkers.join(",")}`;
   const [menuContext, setMenuContext] = useState(tradingContext);
   if (menuContext !== tradingContext) { setMenuContext(tradingContext); setTradingTarget(null); }
   const closeTradingMenu = useCallback(() => setTradingTarget(null), []);
@@ -1182,18 +1559,13 @@ export function KLineReplayChart({
   }, [pricePrecision]);
   const refreshCurrentPriceLine = useCallback((chart: Chart) => {
     const latest = tradingRef.current, last = barsRef.current.at(-1);
-    const line: ProtectionLine | null = latest && !latest.disabled && latest.positions.length && last && !drawingActive && !priceSelectionMode
+    const line: ProtectionLine | null = showPositionLines && latest && !latest.disabled && latest.positions.length && last && !drawingActive && !priceSelectionMode
       ? { id: `current-price:${latest.scope}`, kind: "entry-trigger", price: last.close, timestamp: last.timestamp, label: "现价", hint: "拖动设置持仓止损或止盈", source: "rule", movable: true }
       : null;
     syncCurrentPriceLine(chart, line, (line, price) => currentPriceMoveRef.current(line, price), currentPriceDraggingRef);
-    const cancellation = latest?.cancellation;
-    const pendingLines: ProtectionLine[] = cancellation?.drawLines && last ? cancellation.orders.flatMap(order => [
-      { id: `pending:${cancellation.scope}:${order.id}`, kind: "entry-trigger" as const, price: order.price, label: order.label },
-      ...(order.stopLoss ? [{ id: `pending:${cancellation.scope}:${order.id}:stop-loss`, kind: "stop-loss" as const, price: order.stopLoss, label: `${order.label.split(" ")[0]} SL · ${order.stopLoss.toFixed(pricePrecision)}` }] : []),
-      ...(order.takeProfit ? [{ id: `pending:${cancellation.scope}:${order.id}:take-profit`, kind: "take-profit" as const, price: order.takeProfit, label: `${order.label.split(" ")[0]} TP · ${order.takeProfit.toFixed(pricePrecision)}` }] : []),
-    ].map(line => ({ ...line, timestamp: last.timestamp, hint: "拖动修改价格，右键管理订单", source: "order" as const, movable: !cancellation.disabled, orderId: order.id }))) : [];
+    const pendingLines = showPendingOrderLines ? pendingProtectionLines(latest?.cancellation, last?.timestamp, pricePrecision) : [];
     syncProtectionLines(chart, pendingLines, (line, price) => tradingRef.current?.onMarkerAction?.(line, price) ?? false, "pending-order-lines", rememberMarkerContext);
-  }, [drawingActive, priceSelectionMode, pricePrecision, rememberMarkerContext]);
+  }, [drawingActive, priceSelectionMode, pricePrecision, rememberMarkerContext, showPendingOrderLines, showPositionLines]);
   const refreshCurrentPriceLineRef = useRef(refreshCurrentPriceLine);
 
   useKeyboardShortcuts({ settings: keyboardShortcuts, enabled: shortcutsEnabled, contextKey: `${symbol}:${timeframe}`,
@@ -1217,10 +1589,53 @@ export function KLineReplayChart({
 
 
   const alignViewport = useCallback((chart: Chart, forceLatest = false) => {
+    const returning = pendingInspectionRestoreRef.current;
+    if (returning) {
+      pendingInspectionRestoreRef.current = null;
+      focusAppliedRef.current = '';
+      focusPriceBoundsRef.current = { min: Infinity, max: -Infinity };
+      applyingViewportRef.current = true;
+      shiftPercentRef.current = returning.shift;
+      chart.setBarSpace(returning.barSpace);
+      preservedBarSpaceRef.current = chart.getBarSpace().bar;
+      if (returning.priceRange) restoreReplayChartPriceRange(chart, PRICE_INDICATOR_PANE, returning.priceRange);
+      else resetChartPriceRange(chart, PRICE_INDICATOR_PANE);
+      followLatestRef.current = !returning.anchor || !restoreReplayChartAnchor(chart, PRICE_INDICATOR_PANE, returning.anchor);
+      applyingViewportRef.current = false;
+      if (!followLatestRef.current) return;
+      forceLatest = true;
+    }
     const width = chart.getSize(PRICE_INDICATOR_PANE, "main")?.width ?? 0;
     const placement = chartShiftPlacement(width, chart.getBarSpace().bar, shiftPercentRef.current);
     if (!placement) return;
     setShiftHandle(previous => previous.x === placement.x && previous.percent === placement.percent ? previous : { x: placement.x, percent: placement.percent });
+    if (forceLatest) focusPriceBoundsRef.current = { min: Infinity, max: -Infinity };
+    const trade = !forceLatest && focusTradeId ? tradeMarkersRef.current.find(marker => marker.id === focusTradeId) : undefined;
+    const tradeScaleKey = `${symbol}:${timeframe}:${focusTradeId}:${focusNonce ?? 0}`;
+    if (trade && tradeFocusScaleRef.current?.key !== tradeScaleKey) tradeFocusScaleRef.current = { key: tradeScaleKey, barSpace: chart.getBarSpace().bar };
+    const tradeView = trade ? tradeViewportPlacement(chart.getDataList(), trade, width, tradeFocusScaleRef.current?.barSpace ?? chart.getBarSpace().bar, [
+      ...decisionMarkersRef.current.filter(marker => decisionContextRef.current?.selectedIds.includes(marker.id)),
+      ...protectionLinesRef.current.filter(line => line.source === "plan").map(line => ({ timestamp: line.timestamp, price: line.price })),
+    ]) : null;
+    if (tradeView) {
+      const focusKey = `${symbol}:${timeframe}:${focusTradeId}:${tradeView.timestamp}:${tradeView.to}:${focusNonce ?? 0}:${width}`;
+      if (focusAppliedRef.current !== focusKey) {
+        followLatestRef.current = false; applyingViewportRef.current = true;
+        // Mark before changing scale: range notifications can request alignment.
+        focusAppliedRef.current = focusKey;
+        focusPriceBoundsRef.current = { min: tradeView.min, max: tradeView.max };
+        chart.setBarSpace(tradeView.barSpace);
+        preservedBarSpaceRef.current = chart.getBarSpace().bar;
+        chart.scrollToTimestamp(tradeView.timestamp, 0);
+        const point = chart.convertToPixel({ timestamp: tradeView.timestamp }, { paneId: PRICE_INDICATOR_PANE });
+        if (!Array.isArray(point) && point.x != null) {
+          chart.scrollByDistance((width - (tradeView.to - tradeView.from) * chart.getBarSpace().bar) / 2 - point.x, 0);
+        }
+        resetChartPriceRange(chart, PRICE_INDICATOR_PANE);
+        applyingViewportRef.current = false;
+      }
+      return;
+    }
     if (!forceLatest && focusTimestamp && chart.getDataList().length && barsRef.current.some(bar => Math.abs(bar.timestamp - focusTimestamp) < 32 * 86400000)) {
       const focusKey = `${symbol}:${timeframe}:${focusTimestamp}:${focusNonce ?? 0}`;
       if (focusAppliedRef.current !== focusKey) {
@@ -1234,7 +1649,11 @@ export function KLineReplayChart({
     chart.setOffsetRightDistance(placement.rightOffset);
     chart.scrollToRealTime(0);
     applyingViewportRef.current = false;
-  }, [focusTimestamp, focusNonce, symbol, timeframe]);
+  }, [focusTimestamp, focusNonce, focusTradeId, symbol, timeframe]);
+
+  useEffect(() => {
+    if (!inspectedTradeId && pendingInspectionRestoreRef.current && chartRef.current) alignViewport(chartRef.current);
+  }, [alignViewport, inspectedTradeId]);
 
   const changeChartShift = (percent: number) => {
     shiftPercentRef.current = Math.max(5, Math.min(50, percent));
@@ -1265,6 +1684,125 @@ export function KLineReplayChart({
     alignViewport(chart);
   }, [alignViewport]);
 
+  const closeAnnotationEditor = useCallback((overlay: Overlay) => {
+    if (annotationEditorRef.current?.overlay !== overlay) return false;
+    annotationEditorRef.current = null;
+    editingChartText.delete(overlay);
+    setAnnotationEditor(null);
+    return true;
+  }, []);
+
+  const openAnnotationEditor = useCallback((chart: Chart, overlay: Overlay, finishNewDrawing?: (keep: boolean) => void) => {
+    if (annotationEditorRef.current || overlay.lock) return false;
+    const size = chart.getSize(overlay.paneId, "main");
+    if (!size?.width || !size.height) return false;
+    const original = annotationText(overlay.extendData);
+    const bars = chart.getDataList();
+    const anchors = chart.convertToPixel(overlay.points.map(({ timestamp, dataIndex, value }) => ({
+      dataIndex: timestamp == null ? dataIndex : interpolatedDrawingIndex(bars, timestamp) ?? dataIndex, value,
+    })), { paneId: overlay.paneId }) as { x: number; y: number }[];
+    const point = annotationLabelPoint(overlay.name, anchors);
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return false;
+    const data = overlay.extendData as { viewportX?: number; viewportY?: number } | undefined;
+    const x = data?.viewportX == null ? point.x : data.viewportX * size.width;
+    const y = data?.viewportY == null ? point.y : data.viewportY * size.height;
+    const paneTop = chart.getSize(overlay.paneId, "root")?.top ?? 0;
+    const textStyle = overlay.styles?.text;
+    const fontSize = textStyle?.size ?? 18;
+    const plainBox = overlay.name === "trainingText" ? chartTextBoxStyle(overlay, chart) : undefined;
+    const left = plainBox ? Math.max(4, Math.min(size.width - 34, x)) : Math.max(6, Math.min(size.width - 236, x + 4));
+    const top = plainBox ? Math.max(4, Math.min(size.height - plainBox.style.lineHeight * plainBox.scale - 4, y)) : Math.max(4, Math.min(size.height - 68, y - 16));
+    const editor: AnnotationEditor = {
+      overlay, text: original,
+      x: left, y: paneTop + top, size: fontSize,
+      plain: plainBox ? { ...plainBox, maxWidth: size.width - left - 3, maxHeight: size.height - top - 2 } : undefined,
+      complete: value => {
+        if (!closeAnnotationEditor(overlay) || chart.getOverlays({ id: overlay.id })[0] !== overlay) return;
+        resetChartClickPair(chart);
+        const isNew = finishNewDrawing !== undefined;
+        const text = annotationDraftResult(overlay.name, value, isNew);
+        if (text !== null && (isNew || text !== original)) {
+          chart.overrideOverlay({ id: overlay.id, extendData: { ...(overlay.extendData as object), text } });
+          uncommittedAnnotations.delete(overlay);
+          onDrawingsChangeRef.current(getPersistedDrawings(chart, dataIndexOffsetRef.current));
+          onDrawingSelectRef.current(overlay.id);
+        } else if (plainBox && !isNew) {
+          chart.overrideOverlay({ id: overlay.id, extendData: { ...(overlay.extendData as object) } });
+        }
+        finishNewDrawing?.(text !== null);
+      },
+    };
+    annotationEditorRef.current = editor;
+    if (finishNewDrawing) uncommittedAnnotations.add(overlay);
+    if (plainBox) {
+      editingChartText.add(overlay);
+      if (original) chart.overrideOverlay({ id: overlay.id, extendData: { ...(overlay.extendData as object) } });
+    }
+    setAnnotationEditor(editor);
+    return true;
+  }, [closeAnnotationEditor]);
+
+  const clickAnnotation = useCallback((event: OverlayEvent<unknown>) => {
+    const { chart, overlay, figure } = event;
+    const active = drawingRequestRef.current;
+    if (active?.name === "eraser" && overlay.currentStep === -1 && !overlay.lock && !uncommittedAnnotations.has(overlay)) {
+      if (copyModifier.current && (overlay.name === "brush" || overlay.name === "trainingHighlighter")) {
+        applyPartialErase.current?.(event);
+        return;
+      }
+      chart.removeOverlay({ id: overlay.id });
+      onDrawingSelectRef.current(null);
+      return;
+    }
+    if (!active && copyModifier.current && overlay.currentStep === -1) {
+      const previousId = primaryDrawingRef.current;
+      setDrawingSelection(current => {
+        const previous = current.length ? current : previousId && previousId !== overlay.id ? [previousId] : [];
+        return previous.includes(overlay.id) ? previous.filter(id => id !== overlay.id) : [...previous, overlay.id];
+      });
+      return;
+    }
+    setDrawingSelection(current => current.length ? [] : current);
+    if ((!active || active.name === "trainingPin") && overlay.name === "trainingPin" && figure?.type === "text") {
+      const data = overlay.extendData as { pinOpen?: boolean } | undefined;
+      chart.overrideOverlay({ id: overlay.id, extendData: { ...data, pinOpen: !data?.pinOpen } });
+      return;
+    }
+    if ((figure?.type !== "text" && figure?.key !== "annotation") || (active && active.name !== overlay.name) || !editDrawingTextOnChart(overlay.name)) return;
+    openAnnotationEditor(chart, overlay);
+  }, [openAnnotationEditor]);
+
+  const doubleClickDrawing = useCallback(({ overlay }: OverlayEvent<unknown>) => {
+    if (overlay.currentStep !== -1 || uncommittedAnnotations.has(overlay)) return;
+    setDrawingSettingsId(overlay.id);
+    onDrawingSelectRef.current(overlay.id);
+  }, []);
+
+  const startUserDrawingDrag = useCallback((event: OverlayEvent<unknown>) => {
+    startChartTextBoxResize(event);
+    startDrawingDrag(event);
+    drawingBeforeCloneDrag.current = copyModifier.current && !event.overlay.lock && event.overlay.currentStep === -1
+      ? serializeDrawing(event.overlay, dataIndexOffsetRef.current) : null;
+  }, []);
+
+  const finishUserDrawingDrag = useCallback(({ chart, overlay, figure }: OverlayEvent<unknown>) => {
+    finishChartTextBoxResize(overlay);
+    anchoredNoteDrags.delete(overlay);
+    if (figure?.type === "circle") syncTrainingTextBoxScale(chart, overlay);
+    const original = drawingBeforeCloneDrag.current;
+    drawingBeforeCloneDrag.current = null;
+    if (suppressDrawingEventsRef.current) return;
+    normalizePositionDrawing(overlay.name, overlay.points, overlay.extendData);
+    if (original?.id === overlay.id && applyCloneDrag.current) {
+      const moved = serializeDrawing(overlay, dataIndexOffsetRef.current);
+      if (JSON.stringify(original.points) !== JSON.stringify(moved.points) || JSON.stringify(original.extendData) !== JSON.stringify(moved.extendData)) {
+        applyCloneDrag.current(chart, original, moved);
+        return;
+      }
+    }
+    onDrawingsChangeRef.current(getPersistedDrawings(chart, dataIndexOffsetRef.current));
+  }, []);
+
   const createPersistedDrawing = useCallback((chart: Chart, drawing: PersistedDrawing) => {
     const id = chart.createOverlay({
     id: drawing.id,
@@ -1272,39 +1810,35 @@ export function KLineReplayChart({
     groupId: USER_DRAWING_GROUP,
     paneId: drawing.paneId,
     points: (drawing.name === "trainingRectangle" ? rectangleControlPoints(drawing.points) : drawing.points).map(point => {
-      if (drawing.name === "trainingTextBox" && point.timestamp != null) {
-        return { ...point, dataIndex: interpolatedDrawingIndex(chart.getDataList(), point.timestamp) };
+      if (point.timestamp != null) {
+        const dataIndex = interpolatedDrawingIndex(chart.getDataList(), point.timestamp);
+        return { ...point, dataIndex: dataIndex ?? (point.dataIndex == null ? undefined : point.dataIndex - dataIndexOffsetRef.current) };
       }
-      const index = point.timestamp == null ? -1 : chart.getDataList().findIndex(bar => bar.timestamp === point.timestamp);
-      return { ...point, dataIndex: index >= 0 ? index : point.dataIndex == null ? undefined : point.dataIndex - dataIndexOffsetRef.current };
+      return { ...point, dataIndex: point.dataIndex == null ? undefined : point.dataIndex - dataIndexOffsetRef.current };
     }),
-    ...(drawing.name === "trainingTextBox" ? { needDefaultPointFigure: drawing.id === selectedTrainingTextId } : {}),
+    ...(drawing.name === "trainingTextBox" ? { needDefaultPointFigure: drawing.id === primaryDrawingRef.current }
+      : usesFreeAnnotationPosition(drawing.name) && (!annotationNeedsShapeHandles(drawing.name) || drawing.points.length < 2) ? { needDefaultPointFigure: false } : {}),
     lock: drawing.lock,
     visible: drawing.visible,
     zLevel: drawing.zLevel,
     mode: drawing.mode,
-    styles: drawing.styles as OverlayCreate["styles"],
-    extendData: drawing.extendData,
+    styles: structuredClone(drawing.styles) as OverlayCreate["styles"],
+    extendData: structuredClone(drawing.extendData),
+    onClick: clickAnnotation,
+    onDoubleClick: event => doubleClickDrawing(event),
     onRightClick: rememberDrawingContext,
     onDrawEnd: ({ chart: eventChart, overlay }) => {
-      enableTextBoxFreeMovement(overlay);
+      enableFreeAnnotationMovement(overlay);
       syncTrainingTextBoxScale(eventChart, overlay, true);
       if (!suppressDrawingEventsRef.current) {
         onDrawingsChangeRef.current(getPersistedDrawings(eventChart, dataIndexOffsetRef.current));
       }
     },
-    onPressedMoveStart: ({ chart: eventChart, overlay }) => syncTrainingTextBoxScale(eventChart, overlay, true),
-    onPressedMoving: ({ chart: eventChart, overlay, figure }) => {
-      if (figure?.type === "circle") syncTrainingTextBoxScale(eventChart, overlay);
-    },
-    onPressedMoveEnd: ({ chart: eventChart, overlay, figure }) => {
-      if (figure?.type === "circle") syncTrainingTextBoxScale(eventChart, overlay);
-      if (!suppressDrawingEventsRef.current) {
-        onDrawingsChangeRef.current(getPersistedDrawings(eventChart, dataIndexOffsetRef.current));
-      }
-    },
+    onPressedMoveStart: startUserDrawingDrag,
+    onPressedMoving: moveDrawing,
+    onPressedMoveEnd: finishUserDrawingDrag,
     onSelected: ({ chart, overlay }) => {
-      selectedTrainingTextId = overlay.name === "trainingTextBox" ? overlay.id : "";
+      primaryDrawingRef.current = overlay.id;
       syncTrainingTextBoxScale(chart, overlay, true);
       chart.overrideOverlay({
         id: overlay.id,
@@ -1313,7 +1847,7 @@ export function KLineReplayChart({
       onDrawingSelectRef.current(overlay.id);
     },
     onDeselected: ({ chart, overlay }) => {
-      selectedTrainingTextId = "";
+      primaryDrawingRef.current = "";
       chart.overrideOverlay({
         id: overlay.id,
         ...(overlay.name === "trainingTextBox" ? { needDefaultPointFigure: false } : {}),
@@ -1327,23 +1861,113 @@ export function KLineReplayChart({
       ));
     },
     });
-    if (typeof id === "string") chart.getOverlays({ id }).forEach(enableTextBoxFreeMovement);
+    if (typeof id === "string") chart.getOverlays({ id }).forEach(overlay => {
+      overlay.drawingMode = "continuous";
+      enableFreeAnnotationMovement(overlay);
+      applyDrawingAppearance(overlay);
+    });
     return id;
-  }, [rememberDrawingContext]);
+  }, [clickAnnotation, doubleClickDrawing, finishUserDrawingDrag, rememberDrawingContext, startUserDrawingDrag]);
 
   const restoreDrawings = useCallback((chart: Chart, nextDrawings: PersistedDrawing[]) => {
+    const editor = annotationEditorRef.current;
+    if (editor && !uncommittedAnnotations.has(editor.overlay)) closeAnnotationEditor(editor.overlay);
     suppressDrawingEventsRef.current = true;
-    chart.getOverlays({ groupId: USER_DRAWING_GROUP }).filter(overlay => overlay.currentStep === -1).forEach(overlay => chart.removeOverlay({ id: overlay.id }));
+    chart.getOverlays({ groupId: USER_DRAWING_GROUP }).filter(overlay => overlay.currentStep === -1 && !uncommittedAnnotations.has(overlay)).forEach(overlay => chart.removeOverlay({ id: overlay.id }));
     nextDrawings.forEach((drawing) => createPersistedDrawing(chart, drawing));
+    syncDrawingVisibility(chart, hiddenChartMarkersRef.current, timeframe, decisionContextRef.current);
     suppressDrawingEventsRef.current = false;
-  }, [createPersistedDrawing]);
+  }, [closeAnnotationEditor, createPersistedDrawing, timeframe]);
+
+  const applyDrawingSettings = (id: string, changes: Partial<PersistedDrawing>) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const bars = chart.getDataList();
+    const points = changes.points?.map(p => {
+      if (p.timestamp != null || p.dataIndex == null) return p;
+      return { ...p, timestamp: interpolatedDrawingTimestamp(bars, p.dataIndex - dataIndexOffsetRef.current) };
+    });
+    const next = getPersistedDrawings(chart, dataIndexOffsetRef.current).map(item =>
+      item.id === id ? { ...item, ...changes, ...(points ? { points } : {}) } : item);
+    restoreDrawings(chart, next);
+    onDrawingsChangeRef.current(next);
+  };
+
+  useEffect(() => {
+    applyCloneDrag.current = (chart, original, moved) => {
+      const drawings = getPersistedDrawings(chart, dataIndexOffsetRef.current);
+      const copy = duplicateUserDrawing(moved, drawingFront(chart, drawings.map(item => item.zLevel)) + 1);
+      const next = drawings.map(item => item.id === original.id ? original : item).concat(copy);
+      restoreDrawings(chart, next);
+      onDrawingsChangeRef.current(next);
+      setDrawingSelection([copy.id]);
+      onDrawingSelectRef.current(copy.id);
+    };
+    return () => { applyCloneDrag.current = null; };
+  }, [restoreDrawings]);
+
+  useEffect(() => {
+    applyPartialErase.current = ({ chart, overlay, x, y }) => {
+      if (x == null || y == null) return false;
+      const pixels = chart.convertToPixel(overlay.points.map(point => ({
+        value: point.value, dataIndex: point.timestamp == null ? point.dataIndex : interpolatedDrawingIndex(chart.getDataList(), point.timestamp),
+      })), { paneId: overlay.paneId }) as { x: number; y: number }[];
+      if (pixels.some(point => !Number.isFinite(point.x) || !Number.isFinite(point.y))) return false;
+      const parts = cutDrawingStroke(overlay.points, pixels, { x, y }, 12);
+      if (!parts) return false;
+      const offset = dataIndexOffsetRef.current;
+      const original = serializeDrawing(overlay, offset);
+      const replacements = parts.map((points, index) => ({
+        ...original,
+        id: index ? createUuid() : original.id,
+        points: points.map(point => ({ ...point, dataIndex: point.dataIndex == null ? undefined : point.dataIndex + offset })),
+      }));
+      const next = getPersistedDrawings(chart, offset).flatMap(drawing => drawing.id === original.id ? replacements : [drawing]);
+      restoreDrawings(chart, next);
+      onDrawingsChangeRef.current(next);
+      onDrawingSelectRef.current(null);
+      return true;
+    };
+    return () => { applyPartialErase.current = null; };
+  }, [restoreDrawings]);
+
+  const runDrawingAction = (id: string, action: DrawingObjectAction) => {
+    setDrawingMenu(null);
+    const chart = chartRef.current;
+    if (!chart) return;
+    const items = getPersistedDrawings(chart, dataIndexOffsetRef.current);
+    const drawing = items.find(item => item.id === id);
+    if (!drawing) return;
+    if (action === "settings") { setDrawingSettingsId(id); return; }
+    const ids = new Set(drawingSelection.includes(id) ? drawingSelection : [id]);
+    const members = items.filter(item => ids.has(item.id)).sort((a, b) => a.zLevel - b.zLevel);
+    const orders = items.map(item => item.zLevel);
+    let next = items;
+    if (action === "delete") next = items.filter(item => !ids.has(item.id));
+    if (action === "lock" || action === "hide") next = items.map(item => ids.has(item.id)
+      ? action === "lock" ? { ...item, lock: !drawing.lock } : { ...item, visible: false } : item);
+    if (action === "front" || action === "back") {
+      const base = action === "front" ? drawingFront(chart, orders) + 1 : Math.min(0, ...orders) - members.length;
+      const levels = new Map(members.map((item, index) => [item.id, base + index]));
+      next = items.map(item => levels.has(item.id) ? { ...item, zLevel: levels.get(item.id)! } : item);
+    }
+    if (action === "duplicate") {
+      const copies = members.map((item, i) => offsetDrawingCopy(item, drawingFront(chart, orders) + i + 1, chart.getDataList(), dataIndexOffsetRef.current));
+      next = items.concat(copies);
+      setDrawingSelection(copies.map(copy => copy.id));
+      onDrawingSelectRef.current(copies.at(-1)?.id ?? null);
+    }
+    if (action === "delete" || action === "hide") setDrawingSelection([]);
+    restoreDrawings(chart, next);
+    onDrawingsChangeRef.current(next);
+  };
 
   useEffect(() => {
     if (!containerRef.current) return;
     let cancelled = false;
     let disposeChart: (() => void) | null = null;
 
-    void import("klinecharts").then(({ dispose, init, registerOverlay }) => {
+    void import("klinecharts").then(({ dispose, init, registerOverlay, registerFigure, registerIndicator, getSupportedIndicators }) => {
       if (cancelled || !containerRef.current) return;
       ensureTradeOverlay(registerOverlay);
       ensureProtectionLineOverlay(registerOverlay);
@@ -1351,15 +1975,32 @@ export function KLineReplayChart({
       ensureDecisionOverlay(registerOverlay);
       ensureCorporateActionOverlay(registerOverlay);
       ensureTrainingDrawingOverlays(registerOverlay);
+      registerFigure(drawingImageFigure);
+      if (!getSupportedIndicators().includes(ATR_LEGEND_INDICATOR)) {
+        registerIndicator({
+          name: ATR_LEGEND_INDICATOR,
+          shortName: "ATR",
+          zLevel: 1,
+          figures: [],
+          calc: () => [],
+          createTooltipDataSource: ({ indicator }) => ({
+            name: "ATR",
+            calcParamsText: `(${indicator.calcParams[0]})`,
+            legends: [{ title: "", value: String(indicator.extendData) }],
+            features: [],
+          }),
+        });
+      }
       const chart = init(containerRef.current, {
+        layout: { barSpaceLimit: { min: 1 / Math.max(1, barsRef.current.length), max: 50 } },
         // The application owns bindings and their enable/disable state.
         hotkey: { enabled: false },
         locale: "zh-CN",
         timezone,
         styles: {
           grid: {
-            horizontal: { color: "rgba(133, 149, 158, 0.10)", size: 1 },
-            vertical: { color: "rgba(133, 149, 158, 0.08)", size: 1 },
+            horizontal: { ...drawingStrokePattern("dotted"), color: "rgba(133, 149, 158, 0.10)", size: 1 },
+            vertical: { ...drawingStrokePattern("dotted"), color: "rgba(133, 149, 158, 0.08)", size: 1 },
           },
           candle: {
             bar: {
@@ -1381,6 +2022,7 @@ export function KLineReplayChart({
                 upColor: "#1fc79a",
                 downColor: "#ef6a68",
                 noChangeColor: "#9ca8ad",
+                line: drawingStrokePattern("dotted"),
               },
             },
             tooltip: {
@@ -1401,14 +2043,14 @@ export function KLineReplayChart({
           },
           crosshair: {
             horizontal: {
-              line: { color: "rgba(227, 238, 235, 0.35)" },
+              line: { ...drawingStrokePattern("dashed"), color: "rgba(227, 238, 235, 0.35)" },
               text: {
                 backgroundColor: hidePrice ? "rgba(0, 0, 0, 0)" : "#263238",
                 color: hidePrice ? "rgba(0, 0, 0, 0)" : "#eff6f3",
               },
             },
             vertical: {
-              line: { color: "rgba(227, 238, 235, 0.35)" },
+              line: { ...drawingStrokePattern("dashed"), color: "rgba(227, 238, 235, 0.35)" },
               text: {
                 backgroundColor: hideDate ? "rgba(0, 0, 0, 0)" : "#263238",
                 color: hideDate ? "rgba(0, 0, 0, 0)" : "#eff6f3",
@@ -1418,8 +2060,21 @@ export function KLineReplayChart({
         },
       });
       if (!chart) return;
+      installDrawingLayers(chart, PRICE_INDICATOR_PANE, USER_DRAWING_GROUP);
       chartRef.current = chart;
+      setCalendarChart(chart);
+      setCardChart(chart);
+      let replayViewportReady = false;
+      const savedReplayViewport = replayViewportKey ? readReplayChartViewport(replayViewportKey) : undefined;
+      shareDrawingZoomReferences(chart, drawingZoomReferences.current);
+      highlightChartDrawings(chart, new Set(primaryDrawingRef.current ? [primaryDrawingRef.current] : []));
+      setDrawingVolumeBars(chart, volumeSourceRef.current);
+      chart.overrideYAxis({ paneId: PRICE_INDICATOR_PANE, createRange: ({ defaultRange }) => {
+        const { min, max } = tradingPriceBoundsRef.current;
+        return includePriceBounds(defaultRange, Math.min(min, focusPriceBoundsRef.current.min), Math.max(max, focusPriceBoundsRef.current.max));
+      } });
       focusAppliedRef.current = '';
+      focusPriceBoundsRef.current = { min: Infinity, max: -Infinity };
       followLatestRef.current = true;
       chart.setSymbol({ ticker: symbol, pricePrecision, volumePrecision: 0 });
       chart.setPeriod(periods[timeframe as TimeframeId] ?? periods["1d"]);
@@ -1467,10 +2122,11 @@ export function KLineReplayChart({
       };
       chartContainer.addEventListener("wheel", handleWheelZoom, { capture: true, passive: false });
       chart.createIndicator("VOL", false);
-      syncMovingAverageIndicators(chart, movingAverageSettingsRef.current);
+      syncMovingAverageIndicators(chart, movingAverageSettingsRef.current, emaOrderBandRef.current);
       syncMacdIndicator(chart, macdSettingsRef.current);
-      syncTradeMarkers(chart, tradeMarkersRef.current, onTradeSelectRef.current ? (id, event) => onTradeSelectRef.current?.(id,event) : undefined);
-      syncedTradeMarkersRef.current = tradeMarkerSignature(tradeMarkersRef.current);
+      syncAtrLegend(chart, atrLegendRef.current);
+      syncTradeMarkers(chart, tradeMarkersRef.current, onTradeSelectRef.current ? (id, event) => onTradeSelectRef.current?.(id,event) : undefined, tradeSelectionModeRef.current);
+      syncedTradeMarkersRef.current = tradeMarkerSignature(tradeMarkersRef.current, Boolean(onTradeSelectRef.current), tradeSelectionModeRef.current);
       syncDecisionMarkers(chart, decisionMarkersRef.current, (id) => onDecisionSelectRef.current(id));
       syncedDecisionMarkersRef.current = decisionMarkerSignature(decisionMarkersRef.current);
       syncCorporateActionMarkers(chart, corporateActionMarkersRef.current, (id) => onCorporateActionSelectRef.current(id));
@@ -1493,6 +2149,7 @@ export function KLineReplayChart({
       const preserveCurrentZoom = () => {
         preservedBarSpaceRef.current = chart.getBarSpace().bar;
         if (!applyingViewportRef.current) {
+          focusPriceBoundsRef.current = { min: Infinity, max: -Infinity };
           historyRangePending = true;
           followLatestRef.current = latestVisibleBeforeZoom;
           if (latestVisibleBeforeZoom) alignViewport(chart, true);
@@ -1500,7 +2157,7 @@ export function KLineReplayChart({
         latestVisibleBeforeZoom = latestCandleVisible();
       };
       const preserveManualScroll = () => {
-        if (!applyingViewportRef.current) { followLatestRef.current = false; historyRangePending = true; }
+        if (!applyingViewportRef.current) { followLatestRef.current = false; historyRangePending = true; focusPriceBoundsRef.current = { min: Infinity, max: -Infinity }; }
         latestVisibleBeforeZoom = latestCandleVisible();
       };
       chart.subscribeAction("onZoom", preserveCurrentZoom);
@@ -1527,9 +2184,34 @@ export function KLineReplayChart({
       chart.subscribeAction("onVisibleRangeChange", scheduleShiftLayout);
       const shiftResize = new ResizeObserver(scheduleShiftLayout);
       shiftResize.observe(chartContainer);
-      requestAnimationFrame(() => { applyResponsiveViewport(chart, true); syncCandleCountdown(chart, countdownRef.current); });
+      const initialLayoutFrame = requestAnimationFrame(() => {
+        const initialViewport = pendingInspectionRestoreRef.current ?? savedReplayViewport;
+        if (initialViewport) {
+          preservedBarSpaceRef.current = initialViewport.barSpace;
+          refreshZoomAppliedRef.current = true;
+          shiftPercentRef.current = initialViewport.shift;
+        }
+        applyResponsiveViewport(chart, true);
+        if (initialViewport?.priceRange && !focusTimestamp) restoreReplayChartPriceRange(chart, PRICE_INDICATOR_PANE, initialViewport.priceRange);
+        if (initialViewport?.anchor && !focusTimestamp) {
+          applyingViewportRef.current = true;
+          followLatestRef.current = !restoreReplayChartAnchor(chart, PRICE_INDICATOR_PANE, initialViewport.anchor);
+          applyingViewportRef.current = false;
+        }
+        replayViewportReady = true;
+        syncCandleCountdown(chart, countdownRef.current);
+      });
+      const saveReplayViewport = () => {
+        if (replayViewportKey && replayViewportReady) {
+          saveReplayChartViewport(chart, replayViewportKey, PRICE_INDICATOR_PANE, shiftPercentRef.current, followLatestRef.current);
+        }
+      };
+      if (replayViewportKey) window.addEventListener("pagehide", saveReplayViewport);
 
       disposeChart = () => {
+        saveReplayViewport();
+        if (replayViewportKey) window.removeEventListener("pagehide", saveReplayViewport);
+        cancelAnimationFrame(initialLayoutFrame);
         preservedBarSpaceRef.current = chart.getBarSpace().bar;
         chartContainer.removeEventListener("wheel", handleWheelZoom, { capture: true });
         chart.unsubscribeAction("onZoom", preserveCurrentZoom);
@@ -1547,6 +2229,8 @@ export function KLineReplayChart({
       cancelled = true;
       disposeChart?.();
       chartRef.current = null;
+      setCalendarChart(null);
+      setCardChart(null);
       appliedBarsRef.current = [];
       updateBarRef.current = null;
       syncedTradeMarkersRef.current = "";
@@ -1554,7 +2238,7 @@ export function KLineReplayChart({
       syncedCorporateActionMarkersRef.current = "";
       syncedProtectionLinesRef.current = "";
     };
-  }, [alignViewport, applyResponsiveViewport, hideDate, hidePrice, pricePrecision, rememberMarkerContext, restoreDrawings, symbol, timeframe, timezone]);
+  }, [alignViewport, applyResponsiveViewport, focusTimestamp, hideDate, hidePrice, pricePrecision, rememberMarkerContext, replayViewportKey, restoreDrawings, symbol, timeframe, timezone]);
 
   useEffect(() => {
     barsRef.current = bars;
@@ -1572,12 +2256,10 @@ export function KLineReplayChart({
     const rebased = previouslyApplied.length > 0 && bars.length > 0 && previouslyApplied[0].timestamp !== bars[0].timestamp;
     const rebaseDrawingIndexes = () => {
       if (!rebased) return;
-      const indexes = new Map(bars.map((bar, index) => [bar.timestamp, index]));
       chart.getOverlays({ groupId: USER_DRAWING_GROUP }).forEach(overlay => chart.overrideOverlay({
         id: overlay.id,
         points: overlay.points.map(point => ({ ...point, dataIndex: point.timestamp == null ? point.dataIndex
-          : overlay.name === "trainingTextBox" ? interpolatedDrawingIndex(bars, point.timestamp)
-          : indexes.get(point.timestamp) ?? point.dataIndex })),
+          : interpolatedDrawingIndex(bars, point.timestamp) ?? point.dataIndex })),
       }));
     };
     const restoreViewport = () => {
@@ -1623,8 +2305,15 @@ export function KLineReplayChart({
 
   useEffect(() => {
     movingAverageSettingsRef.current = movingAverageSettings;
-    if (chartRef.current) syncMovingAverageIndicators(chartRef.current, movingAverageSettings);
+    if (chartRef.current) syncMovingAverageIndicators(chartRef.current, movingAverageSettings, emaOrderBandRef.current);
   }, [movingAverageSettings]);
+
+  useEffect(() => {
+    const band = bandPeriod > 0 ? { period: bandPeriod, priceOffset: bandOffset, tick: bandTick, precision: bandPrecision, endTimestamp: bandEnd } : undefined;
+    emaOrderBandRef.current = band;
+    chartRef.current?.overrideIndicator({ name: "EMA", paneId: PRICE_INDICATOR_PANE, extendData: band ?? null,
+      figures: chartEmaFigures(movingAverageSettingsRef.current.ema.periods, band) });
+  }, [bandEnd, bandOffset, bandPeriod, bandPrecision, bandTick]);
 
   useEffect(() => {
     countdownRef.current = latestCandleCountdown;
@@ -1636,6 +2325,11 @@ export function KLineReplayChart({
     macdSettingsRef.current = macdSettings;
     if (chartRef.current) syncMacdIndicator(chartRef.current, macdSettings);
   }, [macdSettings]);
+
+  useEffect(() => {
+    atrLegendRef.current = atrLegend;
+    if (chartRef.current) syncAtrLegend(chartRef.current, atrLegend);
+  }, [atrLegend]);
 
   useEffect(() => {
     const mobileQuery = window.matchMedia(MOBILE_CHART_QUERY);
@@ -1651,15 +2345,16 @@ export function KLineReplayChart({
 
   useEffect(() => {
     tradeMarkersRef.current = tradeMarkers;
-    const signature = tradeMarkerSignature(tradeMarkers);
+    tradeSelectionModeRef.current = tradeSelectionMode;
+    const signature = tradeMarkerSignature(tradeMarkers, tradeMarkersSelectable, tradeSelectionMode);
     if (chartRef.current && signature !== syncedTradeMarkersRef.current) {
-      syncTradeMarkers(chartRef.current, tradeMarkers, onTradeSelectRef.current ? (id, event) => onTradeSelectRef.current?.(id,event) : undefined);
+      syncTradeMarkers(chartRef.current, tradeMarkers, tradeMarkersSelectable ? (id, event) => onTradeSelectRef.current?.(id,event) : undefined, tradeSelectionMode);
       syncedTradeMarkersRef.current = signature;
       requestAnimationFrame(() => {
         if (chartRef.current) alignViewport(chartRef.current);
       });
     }
-  }, [alignViewport, tradeMarkers]);
+  }, [alignViewport, tradeMarkers, tradeMarkersSelectable, tradeSelectionMode]);
 
   useEffect(() => {
     decisionMarkersRef.current = decisionMarkers;
@@ -1685,18 +2380,42 @@ export function KLineReplayChart({
   }, [corporateActionMarkers]);
 
   useEffect(() => {
+    const previous = protectionLinesRef.current;
     protectionLinesRef.current = protectionLines;
     const signature = protectionLineSignature(protectionLines);
-    if (chartRef.current && signature !== syncedProtectionLinesRef.current) {
+    const chart = chartRef.current;
+    if (chart && signature !== syncedProtectionLinesRef.current) {
       syncProtectionLines(
-        chartRef.current,
+        chart,
         protectionLines,
         (line, price) => onProtectionLineMoveRef.current(line, price),
         PROTECTION_LINE_GROUP, rememberMarkerContext,
       );
       syncedProtectionLinesRef.current = signature;
+    } else if (chart) {
+      // Tick values can change with currency conversion. Keep the overlay and any active drag.
+      protectionLines.forEach((line, index) => {
+        const estimate = previous[index]?.estimate;
+        if ((!estimate && !line.estimate) || JSON.stringify(estimate) === JSON.stringify(line.estimate)) return;
+        const id = `protection:${line.id}`;
+        const data = chart.getOverlays({ id })[0]?.extendData as (ProtectionLine & { hovered?: boolean; strokeColor?: string }) | undefined;
+        if (data) chart.overrideOverlay({ id, extendData: { ...data, estimate: line.estimate } });
+      });
     }
-  }, [protectionLines, rememberMarkerContext]);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const line of protectionLines) {
+      if (line.source !== "draft" && !(fitPendingOrderPrices && line.source === "position" && line.orderId)) continue;
+      if (!Number.isFinite(line.price) || line.price <= 0) continue;
+      min = Math.min(min, line.price);
+      max = Math.max(max, line.price);
+    }
+    const bounds = tradingPriceBoundsRef.current;
+    if (min !== bounds.min || max !== bounds.max) {
+      tradingPriceBoundsRef.current = { min, max };
+      chart?.resize();
+    }
+  }, [fitPendingOrderPrices, protectionLines, rememberMarkerContext]);
 
   useEffect(() => {
     refreshCurrentPriceLineRef.current = refreshCurrentPriceLine;
@@ -1705,22 +2424,37 @@ export function KLineReplayChart({
 
   useEffect(() => {
     drawingsRef.current = drawings;
+    for (const drawing of drawings) {
+      const linkedId = (drawing.extendData as { decisionSubmissionId?: string } | undefined)?.decisionSubmissionId;
+      const overlay = linkedId && chartRef.current?.getOverlays({ id: drawing.id })[0];
+      if (overlay && (overlay.extendData as { decisionSubmissionId?: string } | undefined)?.decisionSubmissionId !== linkedId) {
+        chartRef.current?.overrideOverlay({ id: drawing.id, extendData: { ...overlay.extendData as object, decisionSubmissionId: linkedId } });
+      }
+    }
   }, [drawings]);
+
+  useEffect(() => {
+    volumeSourceRef.current = volumeSourceBars;
+    if (chartRef.current) setDrawingVolumeBars(chartRef.current, volumeSourceBars);
+  }, [volumeSourceBars]);
+
+  useEffect(() => {
+    hiddenChartMarkersRef.current = hiddenChartMarkers;
+    if (chartRef.current) syncDrawingVisibility(chartRef.current, hiddenChartMarkers, timeframe, decisionContext);
+  }, [hiddenChartMarkers, timeframe, decisionContext, drawings]);
 
   useEffect(() => {
     const selectedText = selectedDrawingId && drawings.some((drawing) => drawing.id === selectedDrawingId && drawing.name === "trainingTextBox")
       ? selectedDrawingId
       : "";
-    selectedTrainingTextId = selectedText;
+    primaryDrawingRef.current = selectedDrawingId;
     const chart = chartRef.current;
     if (!chart) return;
+    highlightChartDrawings(chart, new Set(selectedDrawingId ? [selectedDrawingId, ...drawingSelection] : drawingSelection));
     chart.getOverlays({ groupId: USER_DRAWING_GROUP }).forEach((overlay) => {
-      chart.overrideOverlay({
-        id: overlay.id,
-        ...(overlay.name === "trainingTextBox" ? { needDefaultPointFigure: overlay.id === selectedText } : {}),
-      });
+      if (overlay.name === "trainingTextBox") chart.overrideOverlay({ id: overlay.id, needDefaultPointFigure: overlay.id === selectedText });
     });
-  }, [drawings, selectedDrawingId]);
+  }, [drawings, selectedDrawingId, drawingSelection]);
 
   useEffect(() => {
     onDrawingsChangeRef.current = onDrawingsChange;
@@ -1731,7 +2465,9 @@ export function KLineReplayChart({
   }, [onDrawingSelect]);
 
   useEffect(() => { onDrawingCancelRef.current = onDrawingCancel; }, [onDrawingCancel]);
+  useEffect(() => { keepDrawingRef.current = keepDrawing; }, [keepDrawing]);
   useEffect(() => { if (priceSelectionMode && drawingKey) onDrawingCancelRef.current?.(); }, [drawingKey, priceSelectionMode]);
+  useEffect(() => { if (hiddenDrawingRequested) onDrawingCancelRef.current?.(); }, [hiddenDrawingRequested]);
   useEffect(() => {
     drawingRequestRef.current = drawingRequest;
     if (!drawingRequest) return;
@@ -1771,6 +2507,7 @@ export function KLineReplayChart({
     if (!drawingKey || !chartRef.current) return;
     const chart = chartRef.current;
     setDrawingInteraction(true, chart);
+    if (drawingKey.startsWith("eraser:")) return () => setDrawingInteraction(false, chart);
     let disposed = false;
     let pendingId: string | null = null;
     const finishDrawing = () => {
@@ -1779,41 +2516,97 @@ export function KLineReplayChart({
       setDrawingInteraction(false, chart);
       onDrawingCancelRef.current?.();
     };
+    const continueDrawing = () => {
+      if (keepDrawingRef.current) queueMicrotask(createNext);
+      else finishDrawing();
+    };
     const createNext = () => {
       const drawingRequest = drawingRequestRef.current;
       if (disposed || !drawingRequest) return;
       const overlayId = chart.createOverlay({
         name: drawingRequest.name,
         groupId: USER_DRAWING_GROUP,
-        ...(drawingRequest.name === "trainingTextBox" ? { needDefaultPointFigure: false } : {}),
+        ...(drawingRequest.name === "trainingTextBox" || (usesFreeAnnotationPosition(drawingRequest.name) && !annotationNeedsShapeHandles(drawingRequest.name)) ? { needDefaultPointFigure: false } : {}),
         mode: drawingRequest.mode ?? "normal",
         modeSensitivity: 8,
         styles: drawingRequest.styles as OverlayCreate["styles"],
         extendData: drawingRequest.extendData,
+        onClick: clickAnnotation,
+        onDoubleClick: event => doubleClickDrawing(event),
         onRightClick: rememberDrawingContext,
+        onDrawStart: ({ overlay }) => applyDrawingAppearance(overlay),
+        onDrawing: ({ chart: eventChart, overlay, x }) => {
+          if (overlay.name !== "trainingPosition") normalizePositionDrawing(overlay.name, overlay.points, overlay.extendData);
+          placeFreeAnnotationPoint(eventChart, overlay, x);
+          if (isVariableDrawing(overlay.name) && overlay.currentStep <= 3) queueMicrotask(() => setCanFinishPath(overlay.currentStep >= 3 && !disposed));
+        },
         onDrawEnd: ({ chart: eventChart, overlay }) => {
-          enableTextBoxFreeMovement(overlay);
+          normalizePositionDrawing(overlay.name, overlay.points, overlay.extendData);
+          pendingId = null;
+          if (isVariableDrawing(overlay.name)) setCanFinishPath(false);
+          const points = completedDrawingPoints(overlay);
+          if (!points) {
+            eventChart.removeOverlay({ id: overlay.id });
+            queueMicrotask(createNext);
+            return;
+          }
+          if (points.length !== overlay.points.length) eventChart.overrideOverlay({ id: overlay.id, points });
+          const down = drawingPointerDown.current;
+          if (down?.overlay === overlay && down.shift) constrainDrawingAngle(eventChart, overlay);
+          if (points.length === 1 && isDirectionPosition(overlay.name)) {
+            const entry = points[0];
+            const pixel = eventChart.convertToPixel(entry, { paneId: overlay.paneId });
+            const size = eventChart.getSize(overlay.paneId, "main");
+            if (!Array.isArray(pixel) && pixel.x != null && pixel.y != null && size) {
+              const direction = overlay.name === "trainingLongPosition" ? -1 : 1;
+              const x = pixel.x + Math.max(38, Math.min(110, size.width / 5));
+              const yDelta = Math.max(20, Math.min(75, size.height / 6));
+              const targets = eventChart.convertFromPixel([{ x, y: pixel.y - direction * yDelta }, { x, y: pixel.y + direction * yDelta }],
+                { paneId: overlay.paneId }) as Overlay["points"];
+              if (targets.every(point => point.value != null)) eventChart.overrideOverlay({ id: overlay.id, points: [entry, ...targets] });
+            }
+          }
+          if (overlay.name === "trainingPolyline" && !("closed" in (overlay.extendData as object ?? {}))) {
+            overlay.extendData = { ...(overlay.extendData as object), closed: false };
+          }
+          // Placement uses the selected tool's original gesture. Finished
+          // drawings need fractional coordinates on every display timeframe.
+          overlay.drawingMode = "continuous";
+          if (usesFreeAnnotationPosition(overlay.name)) {
+            const reference = drawingZoomReference(eventChart, overlay.paneId);
+            if (reference) eventChart.overrideOverlay({ id: overlay.id, extendData: { ...overlay.extendData as object, drawingZoomReference: reference } });
+            const bars = eventChart.getDataList();
+            for (const point of overlay.points) {
+              if (point.timestamp == null && point.dataIndex != null) point.timestamp = interpolatedDrawingTimestamp(bars, point.dataIndex);
+            }
+            enableFreeAnnotationMovement(overlay);
+          }
+          anchorDrawingNote(eventChart, overlay);
           syncTrainingTextBoxScale(eventChart, overlay, true);
-          selectedTrainingTextId = overlay.name === "trainingTextBox" ? overlay.id : "";
+          primaryDrawingRef.current = overlay.id;
           eventChart.overrideOverlay({
             id: overlay.id,
             ...(overlay.name === "trainingTextBox" ? { needDefaultPointFigure: true } : {}),
           });
+          if (overlay.name !== "trainingPriceNote" && overlay.name !== "trainingPin" && !isArrowAnnotation(overlay.name) && editDrawingTextOnChart(overlay.name)
+            && openAnnotationEditor(eventChart, overlay, keep => {
+              pendingId = null;
+              if (!keep) eventChart.removeOverlay({ id: overlay.id });
+              continueDrawing();
+            })) {
+            pendingId = overlay.id;
+            return;
+          }
           onDrawingsChangeRef.current(getPersistedDrawings(eventChart, dataIndexOffsetRef.current));
+          syncDrawingVisibility(eventChart, hiddenChartMarkersRef.current, timeframe, decisionContextRef.current);
           onDrawingSelectRef.current(overlay.id);
-          pendingId = null;
-          queueMicrotask(createNext);
+          continueDrawing();
         },
-        onPressedMoveStart: ({ chart: eventChart, overlay }) => syncTrainingTextBoxScale(eventChart, overlay, true),
-        onPressedMoving: ({ chart: eventChart, overlay, figure }) => {
-          if (figure?.type === "circle") syncTrainingTextBoxScale(eventChart, overlay);
-        },
-        onPressedMoveEnd: ({ chart: eventChart, overlay, figure }) => {
-          if (figure?.type === "circle") syncTrainingTextBoxScale(eventChart, overlay);
-          onDrawingsChangeRef.current(getPersistedDrawings(eventChart, dataIndexOffsetRef.current));
-        },
+        onPressedMoveStart: startUserDrawingDrag,
+        onPressedMoving: moveDrawing,
+        onPressedMoveEnd: finishUserDrawingDrag,
         onSelected: ({ chart, overlay }) => {
-          selectedTrainingTextId = overlay.name === "trainingTextBox" ? overlay.id : "";
+          primaryDrawingRef.current = overlay.id;
           syncTrainingTextBoxScale(chart, overlay, true);
           chart.overrideOverlay({
             id: overlay.id,
@@ -1822,7 +2615,7 @@ export function KLineReplayChart({
           onDrawingSelectRef.current(overlay.id);
         },
         onDeselected: ({ chart, overlay }) => {
-          selectedTrainingTextId = "";
+          primaryDrawingRef.current = "";
           chart.overrideOverlay({
             id: overlay.id,
             ...(overlay.name === "trainingTextBox" ? { needDefaultPointFigure: false } : {}),
@@ -1830,7 +2623,9 @@ export function KLineReplayChart({
           onDrawingSelectRef.current(null);
         },
         onRemoved: ({ chart: eventChart, overlay }) => {
-          if (!suppressDrawingEventsRef.current) {
+          const wasDraft = uncommittedAnnotations.delete(overlay);
+          if (wasDraft) closeAnnotationEditor(overlay);
+          if (!wasDraft && !suppressDrawingEventsRef.current) {
             queueMicrotask(() => onDrawingsChangeRef.current(
               getPersistedDrawings(eventChart, dataIndexOffsetRef.current),
             ));
@@ -1844,13 +2639,28 @@ export function KLineReplayChart({
     createNext();
     return () => {
       disposed = true;
+      setCanFinishPath(false);
       const suppressed = suppressDrawingEventsRef.current;
       suppressDrawingEventsRef.current = true;
       try { if (pendingId) chart.removeOverlay({ id: pendingId }); }
       finally { suppressDrawingEventsRef.current = suppressed; }
       setDrawingInteraction(false, chart);
     };
-  }, [drawingKey, rememberDrawingContext, setDrawingInteraction]);
+  }, [clickAnnotation, closeAnnotationEditor, doubleClickDrawing, drawingKey, finishUserDrawingDrag, openAnnotationEditor, rememberDrawingContext, setDrawingInteraction, startUserDrawingDrag, timeframe]);
+
+  useEffect(() => {
+    if (!drawingKey) return;
+    const finishOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || annotationEditorRef.current ||
+        (event.target instanceof HTMLElement && event.target.closest("input,textarea,select,dialog,[contenteditable]"))) return;
+      if (chartRef.current && completeVariableDrawing(chartRef.current, false)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    document.addEventListener("keydown", finishOnEscape, true);
+    return () => document.removeEventListener("keydown", finishOnEscape, true);
+  }, [drawingKey]);
 
   useEffect(() => {
     if (!drawingsRestoreNonce || !chartRef.current) return;
@@ -1934,7 +2744,30 @@ export function KLineReplayChart({
   };
 
   const handleContextMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.button === 0) {
+      copyModifier.current = event.ctrlKey || event.metaKey;
+      event.currentTarget?.focus({ preventScroll: true });
+      const chart = chartRef.current;
+      keepDistantChartClicksIndependent(chart, event.pageX, event.pageY);
+      const overlay = unfinishedDrawing(chart);
+      if (!chart || !overlay || overlay.groupId !== USER_DRAWING_GROUP || overlay.drawingMode !== "step") return;
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+      const start = overlay.currentStep > 3 && overlay.name === "trainingPolyline"
+        ? chart.convertToPixel(overlay.points[0], { paneId: overlay.paneId, absolute: true }) : null;
+      const close = start && !Array.isArray(start) && start.x != null && start.y != null && Math.hypot(x - start.x, y - start.y) <= 9;
+      drawingPointerDown.current = { overlay, step: overlay.currentStep, x, y, close: Boolean(close), shift: event.shiftKey };
+      return;
+    }
     if (event.button !== 2) return;
+    if (annotationEditorRef.current || onDrawingPreparationCancel) {
+      // Keep focus until contextmenu can discard the draft. Native chart
+      // right-click handlers run on mousedown and must not see this gesture.
+      event.preventDefault();
+      event.stopPropagation();
+      contextOperationRef.current = null;
+      return;
+    }
     contextOperationRef.current = drawingActive ? { kind: "drawing" } : priceSelectionMode ? { kind: "price-selection" } : null;
     setTradingTarget(null);
   };
@@ -1944,6 +2777,21 @@ export function KLineReplayChart({
     cancelLongPress();
     const operation = contextOperationRef.current;
     contextOperationRef.current = null;
+    const editor = annotationEditorRef.current;
+    if (editor || onDrawingPreparationCancel) {
+      event.stopPropagation();
+      if (editor) editor.complete(null);
+      else onDrawingPreparationCancel?.();
+      return;
+    }
+    const unfinished = drawingActive && operation?.kind === "drawing" && operation.id ? unfinishedDrawing(chartRef.current) : null;
+    if (operation?.kind === "drawing" && operation.id && (!unfinished || unfinished.currentStep <= 1) && !priceSelectionMode) {
+      if (drawingActive) onDrawingCancelRef.current?.();
+      if (!drawingSelection.includes(operation.id)) setDrawingSelection([]);
+      setDrawingMenu({ id: operation.id, x: event.clientX, y: event.clientY });
+      onDrawingSelectRef.current(operation.id);
+      return;
+    }
     if (!enableCandleContextMenu || drawingActive || priceSelectionMode || (operation && operation.kind !== "marker")) {
       setTradingTarget(null);
       return;
@@ -1960,20 +2808,22 @@ export function KLineReplayChart({
       if (rawPrice == null) return;
       trading.onOpen?.();
       const tolerance = Math.abs((resolvePriceAt(event.clientX, event.clientY + 6) ?? resolvePriceAt(event.clientX, event.clientY - 6) ?? rawPrice) - rawPrice);
-      const cancelIds = pendingOrderIdsAtPrice(trading.cancellation?.orders ?? [], rawPrice, tolerance);
+      const cancelIds = pendingOrderIdsAtPrice(showPendingOrderLines ? trading.cancellation?.orders ?? [] : [], rawPrice, tolerance);
       const candle = resolveCandleAt(event.clientX, event.clientY);
       setTradingTarget({ x: event.clientX, y: event.clientY, price: trading.normalizePrice?.(rawPrice) ?? Number(rawPrice.toFixed(pricePrecision)), scope: trading.scope, candle, ...(cancelIds.length ? { cancelIds } : {}) });
-      if (candle && !cancelIds.length) triggerCandleContext(candle, { preserveChartViewport: true });
       return;
     }
     const target = resolveCandleAt(event.clientX, event.clientY);
-    if (!target) return;
-    triggerCandleContext(target);
+    setTradingTarget(target ? { x: event.clientX, y: event.clientY, price: target.referencePrice, scope: "", candle: target } : null);
   };
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") {
+      copyModifier.current = event.ctrlKey || event.metaKey;
+      keepDistantChartTapsIndependent(chartRef.current, event.pageX, event.pageY);
+    }
     if (!enableCandleContextMenu) return;
-    if (drawingActive) return;
+    if (drawingActive || annotationEditorRef.current || onDrawingPreparationCancel) return;
     if (priceSelectionMode) return;
     if (event.pointerType !== "touch") return;
     const target = resolveCandleAt(event.clientX, event.clientY);
@@ -1995,9 +2845,47 @@ export function KLineReplayChart({
   };
 
   const handleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    const down = drawingPointerDown.current;
+    const chart = chartRef.current;
+    if (drawingActive && chart && down && unfinishedDrawing(chart) === down.overlay) {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      const x = event.clientX - bounds.left, y = event.clientY - bounds.top;
+      if (!(down.close && Math.hypot(x - down.x, y - down.y) <= 6 && completeVariableDrawing(chart, true, down.step - 1))) {
+        replayDroppedDrawingClick(chart, down, { x, y, pageX: event.pageX, pageY: event.pageY, preventDefault: () => event.preventDefault() });
+      }
+      drawingPointerDown.current = null;
+      return;
+    }
+    drawingPointerDown.current = null;
     if (!priceSelectionMode || drawingActive) return;
     const price = resolvePriceAt(event.clientX, event.clientY);
     if (price != null) onProtectionPriceSelectRef.current(priceSelectionMode, price);
+  };
+
+  const handleDrawingKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (!(event.ctrlKey || event.metaKey) || (event.key.toLowerCase() !== "c" && event.key.toLowerCase() !== "v") ||
+      drawingActive || priceSelectionMode || window.getSelection()?.toString()) return;
+    const chart = chartRef.current;
+    if (!chart) return;
+    const offset = dataIndexOffsetRef.current;
+    const items = getPersistedDrawings(chart, offset);
+    if (event.key.toLowerCase() === "c") {
+      const ids = drawingSelection.length ? drawingSelection : [selectedDrawingId];
+      const copied = items.filter(drawing => ids.includes(drawing.id));
+      if (!copied.length) return;
+      drawingClipboard.current = copied;
+    } else {
+      if (!drawingClipboard.current.length) return;
+      const front = drawingFront(chart, items.map(item => item.zLevel));
+      const copies = drawingClipboard.current.map((item, index) => offsetDrawingCopy(item, front + index + 1, chart.getDataList(), offset));
+      const next = items.concat(copies);
+      restoreDrawings(chart, next);
+      onDrawingsChangeRef.current(next);
+      setDrawingSelection(copies.map(copy => copy.id));
+      onDrawingSelectRef.current(copies.at(-1)?.id ?? null);
+    }
+    event.preventDefault();
+    event.stopPropagation();
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -2015,23 +2903,45 @@ export function KLineReplayChart({
     : priceSelectionMode === "take-profit"
       ? "止盈"
       : "触发价";
+  const settingsDrawing = drawings.find(item => item.id === drawingSettingsId);
+  const menuDrawing = drawingMenu && drawings.find(item => item.id === drawingMenu.id);
+  const linkedInspection = decisionContext?.selectedTradeKey && links.trades.has(decisionContext.selectedTradeKey);
+  const selectedCount = drawings.filter(item => drawingSelection.includes(item.id) && item.visible).length;
 
-  return <><div
+  return <>{!hideDate && calendarClock !== undefined && <EconomicCalendar chart={calendarChart} clock={calendarClock} serverOffset={calendarServerOffset} timezone={timezone} timeframe={timeframe} />}{drawingTradeSelection && <div className="trade-inspection-bar drawing-trade-picker" ref={floatingBars["drawing-link"]}>
+    <span role="status">{tradeMarkers.length ? "点选交易 · 已选 " + drawingTradeSelection.keys.length + " 笔" : "当前图表暂无交易 · 已选 " + drawingTradeSelection.keys.length + " 笔"}</span>
+    <button type="button" className="ghost-button" disabled={!drawingTradeSelection.keys.length} onClick={drawingTradeSelection.clear}>清空</button>
+    <button type="button" className="ghost-button" onClick={drawingTradeSelection.cancel}>取消</button>
+    <button type="button" className="ghost-button" onClick={drawingTradeSelection.finish}>完成</button>
+  </div>}{!drawingTradeSelection && (inspectedTradeId || linkedInspection) && onTradeInspectionClose && <div className="trade-inspection-bar" role="status" ref={floatingBars["trade-inspection-bar"]}>
+    <button type="button" className="ghost-button" title={liveUpdates ? "恢复全部交易和计划，回到最新 K 线" : "恢复全部交易、计划和查看前的图表位置，保留当前训练进度"} onClick={onTradeInspectionClose}>{tradeInspectionReturnLabel}</button>
+  </div>}{atrLegend && (
+    <span className="live-sr-only">最近收盘 ATR({atrLegend.period}) {atrLegend.reading === "—" ? "暂无读数" : atrLegend.reading}</span>
+  )}{[...protectionLines, ...(showPendingOrderLines ? pendingProtectionLines(trading?.cancellation, bars.at(-1)?.timestamp, pricePrecision) : [])].map(line => {
+    if (!line.estimate) return null;
+    const { label, estimate } = protectionLineText(line);
+    return estimate ? <span className="live-sr-only" key={line.id}>{label} · {estimate}</span> : null;
+  })}<div
     ref={containerRef}
-    className={`chart-canvas${drawingActive ? " drawing-active" : ""}${priceSelectionMode ? " price-selecting" : ""}`}
+    tabIndex={0}
+    className={`chart-canvas${drawingActive ? " drawing-active" : ""}${priceSelectionMode ? " price-selecting" : ""}${tradeSelectionMode ? " trade-selecting" : ""}`}
     aria-label={drawingActive
       ? `${symbol} K线图，正在绘图`
       : priceSelectionMode
         ? `${symbol} K线图，点击选择${priceSelectionLabel}`
-        : enableCandleContextMenu
-          ? symbol + (trading ? " K线图，右键同时打开交易菜单和补写事前决策，长按 K 线补写事前决策" : " K线图，右键或长按已揭示的 K 线可补写事前决策")
+        : tradeSelectionMode
+          ? `${symbol} K线图，点击选择要关联的交易`
+          : enableCandleContextMenu
+          ? symbol + " K线图，右键打开菜单，选择补写事前决策卡，或长按 K 线直接补写"
           : symbol + " K线图，仅用于查看和添加图表标记"}
     title={drawingActive
       ? "正在绘图：拖动手指不会滚动页面或平移图表"
       : priceSelectionMode
         ? `点击图表选择${priceSelectionLabel}`
-        : enableCandleContextMenu ? trading ? undefined : "右键或长按已揭示的 K 线可补写事前决策" : "仅用于查看行情和添加图表标记"}
+        : tradeSelectionMode ? "点击买卖标记、平仓标记或交易连线"
+          : enableCandleContextMenu ? trading ? undefined : "右键选择补写事前决策卡，或长按 K 线直接补写" : "仅用于查看行情和添加图表标记"}
     onClickCapture={handleClick}
+    onKeyDown={handleDrawingKeys}
     onMouseDownCapture={handleContextMouseDown}
     onContextMenu={handleContextMenu}
     onPointerDown={handlePointerDown}
@@ -2042,7 +2952,17 @@ export function KLineReplayChart({
       cancelLongPress();
       onCorporateActionSelectRef.current("");
     }}
-  />{trading && tradingTarget?.scope === trading.scope && <ChartTradingMenu key={`${tradingTarget.x}:${tradingTarget.y}:${tradingTarget.price}:${tradingTarget.protectionOnly}:${tradingTarget.marker?.id}`} target={tradingTarget} trading={trading} priceLabel={hidePrice ? "—" : tradingTarget.price.toFixed(pricePrecision)} onDecision={onCandleContextMenu} onClose={closeTradingMenu} />}{shiftHandle.x > 0 && <button className="chart-shift-handle" style={{ left: shiftHandle.x }}
+  />{!hiddenChartMarkers.includes("plans") && <ChartDecisionCards chart={cardChart} containerRef={containerRef} markers={decisionMarkers} cards={decisionCards} />}{annotationEditor && <ChartInlineDrawingEditor key={annotationEditor.overlay.id} text={annotationEditor.text}
+    x={annotationEditor.x} y={annotationEditor.y} size={annotationEditor.size} plain={annotationEditor.plain} onComplete={annotationEditor.complete} />}
+  {drawingMenu && menuDrawing && <ChartDrawingObjectMenu x={drawingMenu.x} y={drawingMenu.y} locked={menuDrawing.lock}
+    onAction={action => runDrawingAction(menuDrawing.id, action)} onClose={() => setDrawingMenu(null)} />}
+  {drawingActive && isVariableDrawing(drawingRequest?.name) && <button ref={floatingBars["drawing-path-done"]} className="drawing-path-done" type="button"
+    disabled={!canFinishPath} title="至少选两个点，完成开放路径" onClick={() => { if (chartRef.current) completeVariableDrawing(chartRef.current, false); }}>完成路径</button>}
+  {selectedCount > 1 && <button ref={floatingBars["drawing-selection-status"]} className="drawing-selection-status" type="button" title="取消多选"
+    onClick={() => setDrawingSelection([])}>已选 {selectedCount} 项 ×</button>}
+  {settingsDrawing && <DrawingSettings key={settingsDrawing.id} drawing={settingsDrawing} hidePrice={hidePrice} hideDate={hideDate}
+    onApply={changes => applyDrawingSettings(settingsDrawing.id, changes)} onClose={() => setDrawingSettingsId("")} />}
+  {tradingTarget && tradingTarget.scope === (trading?.scope ?? "") && <ChartTradingMenu key={`${tradingTarget.x}:${tradingTarget.y}:${tradingTarget.price}:${tradingTarget.protectionOnly}:${tradingTarget.marker?.id}`} target={tradingTarget} trading={trading} priceLabel={hidePrice ? "—" : tradingTarget.price.toFixed(pricePrecision)} onDecision={onCandleContextMenu} onClose={closeTradingMenu} />}{shiftHandle.x > 0 && <button className="chart-shift-handle" style={{ left: shiftHandle.x }}
     role="slider" aria-label="平移图表" aria-valuemin={50} aria-valuemax={95} aria-valuenow={100 - shiftHandle.percent}
     aria-valuetext={`右侧留白 ${Math.round(shiftHandle.percent)}%`} title="拖动三角设置留白；最新 K 线可见时缩放对齐，换根自动对齐；方向键微调，双击恢复"
     onPointerDown={event => { event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); }}

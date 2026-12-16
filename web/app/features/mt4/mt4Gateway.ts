@@ -1,4 +1,4 @@
-import type { Mt4Status } from "./mt4Contracts";
+import type { Mt4EaEdition, Mt4Status } from "./mt4Contracts";
 
 export class Mt4RequestError extends Error {
   constructor(message: string, public readonly status: number, public readonly definite = status < 500) { super(message); }
@@ -29,9 +29,10 @@ async function localSession(signal?: AbortSignal) {
   return sessionRequest;
 }
 
-export async function requestMt4(payload?: Record<string, unknown>, signal?: AbortSignal): Promise<Mt4Status> {
+export async function requestMt4(payload?: Record<string, unknown>, signal?: AbortSignal, waitFor?: string): Promise<Mt4Status> {
   const body = payload ? JSON.stringify(payload) : undefined;
-  const command = payload?.action === "command";
+  const command = payload?.action === "command" || payload?.action === "ema-start";
+  const url = !payload && waitFor ? `/api/mt4?${new URLSearchParams({ waitFor })}` : "/api/mt4";
   let response: Response | undefined;
   let uncertain = false;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -42,7 +43,7 @@ export async function requestMt4(payload?: Record<string, unknown>, signal?: Abo
       throw e;
     }
     try {
-      response = await fetch("/api/mt4", { method: payload ? "POST" : "GET", cache: "no-store", signal,
+      response = await fetch(url, { method: payload ? "POST" : "GET", cache: "no-store", signal,
         headers: { "x-kline-mt4-session": token, ...(payload ? { "content-type": "application/json", "x-kline-mt4": "1" } : {}) }, ...(body ? { body } : {}) });
     } catch {
       uncertain = command;
@@ -64,18 +65,26 @@ export async function requestMt4(payload?: Record<string, unknown>, signal?: Abo
   return data;
 }
 
-export async function downloadMt4Config() {
-  const signal = AbortSignal.timeout(7000);
-  const response = await fetch("/api/mt4?action=config", { cache: "no-store", signal, headers: { "x-kline-mt4-session": await localSession(signal) } });
+async function downloadMt4File(filename: string, payload?: Record<string, unknown>) {
+  const signal = AbortSignal.timeout(payload ? 40000 : 7000);
+  const response = await fetch(payload ? "/api/mt4" : "/api/mt4?action=config", {
+    cache: "no-store", signal, headers: { "x-kline-mt4-session": await localSession(signal), ...(payload ? { "content-type": "application/json", "x-kline-mt4": "1" } : {}) },
+    ...(payload ? { method: "POST", body: JSON.stringify(payload) } : {}),
+  });
   if (response.status === 401) session = "";
   if (!response.ok) {
     const result = await response.json() as { error?: string };
-    throw new Error(result.error ?? "连接配置下载失败，请重新验证连接");
+    throw new Error(result.error ?? "文件未能下载，请验证连接后重试。");
   }
   const url = URL.createObjectURL(await response.blob());
-  const anchor = document.createElement("a"); anchor.href = url; anchor.download = "KLineTradeBridge.set";
+  const anchor = document.createElement("a"); anchor.href = url; anchor.download = filename;
   document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export const downloadMt4Config = () => downloadMt4File("KLineTradeBridge.set");
+export const downloadMt4Ea = (directory: string, edition: Mt4EaEdition) => downloadMt4File(
+  edition === "panel" ? "BatchOrderPanelEA.ex4" : "KLineTradeBridge.ex4", { action: "download-ea", directory, edition },
+);
 
 export async function requestMt4Archive<T>(query: Record<string, string | number> = {}, payload?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const token = await localSession(signal);

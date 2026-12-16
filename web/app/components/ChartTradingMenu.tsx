@@ -5,11 +5,11 @@ import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { chartOrderChoicesAtPrice, chartOrderLabel, protectionKindAtPrice, type ChartOrderChoice, type ChartProtectionKind } from "../lib/chartTrading";
 import type { CandleContextTarget } from "./KLineReplayChart";
-import type { ProtectionLine } from "../lib/tradeProtection";
+import type { AccountProtectionEstimate, ProtectionLine } from "../lib/tradeProtection";
 
 export type ChartTradingPosition = { id: string; label: string; side: "long" | "short"; referencePrice: number };
 export type PendingOrderCancellation = {
-  scope: string; orders: Array<{ id: string; label: string; price: number; stopLoss?: number; takeProfit?: number }>; drawLines?: boolean;
+  scope: string; orders: Array<{ id: string; label: string; price: number; stopLoss?: number; takeProfit?: number; estimate?: AccountProtectionEstimate }>; drawLines?: boolean;
   disabled: boolean; error?: string; onCancel: (id: string) => boolean | void | Promise<boolean | void>;
 };
 export type ChartTradingAdapter = {
@@ -21,8 +21,12 @@ export type ChartTradingAdapter = {
   buyReference: number;
   sellReference: number;
   positions: ChartTradingPosition[];
+  draftStopLossLines?: ProtectionLine[];
+  onBatchDraftStopMove?: (line: ProtectionLine, price: number) => boolean;
   quantity: { value: string | number; unit: string };
   previewQuantity?: (choice: ChartOrderChoice, price: number) => string | number;
+  previewInheritedStop?: (choice: ChartOrderChoice, price: number) => string | undefined;
+  previewAutomaticTarget?: (choice: ChartOrderChoice, price: number) => string | undefined;
   normalizePrice?: (price: number) => number;
   onOpen?: () => void;
   onOrder: (choice: ChartOrderChoice, price: number) => boolean | void;
@@ -33,7 +37,7 @@ export type ChartTradingAdapter = {
 export type ChartTradingTarget = { x: number; y: number; price: number; scope: string; candle: CandleContextTarget | null; protectionOnly?: boolean; cancelIds?: string[]; marker?: ProtectionLine };
 
 export function ChartTradingMenu({ target, trading, priceLabel, onDecision, onClose }: {
-  target: ChartTradingTarget; trading: ChartTradingAdapter; priceLabel: string;
+  target: ChartTradingTarget; trading?: ChartTradingAdapter; priceLabel: string;
   onDecision: (target: CandleContextTarget) => void; onClose: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
@@ -44,20 +48,20 @@ export function ChartTradingMenu({ target, trading, priceLabel, onDecision, onCl
   const [editing, setEditing] = useState(false);
   const [editPrice, setEditPrice] = useState(String(target.marker?.price ?? ""));
   const [placement, setPlacement] = useState({ left: target.x, top: target.y });
-  const cancel = trading.cancellation;
+  const cancel = trading?.cancellation;
   const cancelledOrders = cancel?.scope === target.scope ? cancel.orders.filter(order => target.cancelIds?.includes(order.id)) : [];
-  const orders = chartOrderChoicesAtPrice(target.price, trading.buyReference, trading.sellReference);
-  const protections = trading.positions.flatMap(position => {
+  const orders = trading ? chartOrderChoicesAtPrice(target.price, trading.buyReference, trading.sellReference) : [];
+  const protections = (trading?.positions ?? []).flatMap(position => {
     const kind = protectionKindAtPrice(position.side, target.price, position.referencePrice);
     return kind ? [{ position, kind }] : [];
   });
-  const error = cancelError || (target.cancelIds ? cancel?.disabled ? trading.disabledReason || "请先等待当前操作完成或恢复连接" : attempted ? cancel?.error : "" : trading.disabled ? trading.disabledReason : attempted ? trading.error : "");
+  const error = !trading ? "" : cancelError || (target.cancelIds ? cancel?.disabled ? trading.disabledReason || "请先等待当前操作完成或恢复连接" : attempted ? cancel?.error : "" : trading.disabled ? trading.disabledReason : attempted ? trading.error : "");
   const marker = target.marker;
   const pendingMarker = marker?.kind === "entry-trigger" && Boolean(marker.orderId);
-  const editableMarker = Boolean(marker && marker.source !== "plan" && (marker.kind !== "entry-trigger" || pendingMarker) && trading.onMarkerAction);
+  const editableMarker = Boolean(marker && marker.source !== "plan" && (marker.kind !== "entry-trigger" || pendingMarker) && trading?.onMarkerAction);
   const applyProtection = (kind: ChartProtectionKind, positionId?: string) => {
     setAttempted(true);
-    if (!trading.disabled && trading.onProtection(kind, target.price, positionId)) onClose();
+    if (trading && !trading.disabled && trading.onProtection(kind, target.price, positionId)) onClose();
   };
 
   useLayoutEffect(() => {
@@ -94,9 +98,10 @@ export function ChartTradingMenu({ target, trading, priceLabel, onDecision, onCl
     };
   }, [onClose]);
 
-  const title = marker ? pendingMarker ? "挂单操作" : marker.kind === "stop-loss" ? "止损操作" : marker.kind === "take-profit" ? "止盈操作" : "标记操作" : target.cancelIds ? "撤销挂单" : target.protectionOnly ? "持仓保护价" : "图表交易";
+  const title = !trading ? "事前决策" : marker ? pendingMarker ? "挂单操作" : marker.kind === "stop-loss" ? "止损操作" : marker.kind === "take-profit" ? "止盈操作" : "标记操作" : target.cancelIds ? "撤销挂单" : target.protectionOnly ? "持仓保护价" : "图表交易";
   return createPortal(<div ref={panel} className="chart-trading-menu" role="dialog" aria-modal="true" aria-label={title} style={placement} onKeyDown={event => event.stopPropagation()} onContextMenu={event => event.preventDefault()}>
-    <div className="chart-trading-heading"><strong>{title}</strong><button type="button" className="ghost-button" aria-label="关闭图表交易" onClick={onClose}>×</button></div>
+    <div className="chart-trading-heading"><strong>{title}</strong><button type="button" className="ghost-button" aria-label={trading ? "关闭图表交易" : "关闭事前决策菜单"} onClick={onClose}>×</button></div>
+    {trading && <>
     {marker && <div className="chart-trading-group">
       <span className="chart-marker-label">{marker.label}</span>
       {editing ? <form className="chart-marker-edit" onSubmit={event => {
@@ -132,11 +137,13 @@ export function ChartTradingMenu({ target, trading, priceLabel, onDecision, onCl
     {!marker && !target.cancelIds && !target.protectionOnly && <div className="chart-trading-group" aria-label="挂单">
       {orders.map(choice => {
         const quantity = trading.previewQuantity?.(choice, target.price) ?? trading.quantity.value;
+        const inheritedStop = trading.previewInheritedStop?.(choice, target.price);
+        const automaticTarget = trading.previewAutomaticTarget?.(choice, target.price);
         const label = chartOrderLabel(choice);
         return <button type="button" key={`${choice.side}-${choice.orderType}`} className={`chart-trading-row ${choice.side}`} disabled={trading.disabled || choice.side === "sell" && trading.sellDisabled}
           title={`${choice.side === "buy" ? "买入" : "卖出"}${choice.orderType === "limit" ? "限价" : "突破"}，点击即提交一笔挂单；数量沿用下方仓位设置`}
           onClick={() => { setAttempted(true); if (trading.onOrder(choice, target.price) === true) onClose(); }}>
-          <span>{label} <span className="chart-trading-quantity">{quantity === "" ? "先设止损" : `${quantity}${trading.quantity.unit}`}</span></span><strong>{priceLabel}</strong>
+          <span>{label} <span className="chart-trading-quantity">{quantity === "" ? "检查止损或风险" : `${quantity}${trading.quantity.unit}`}{inheritedStop && ` · 止损 ${inheritedStop}`}{automaticTarget && ` · 止盈 ${automaticTarget}`}</span></span><strong>{priceLabel}</strong>
         </button>;
       })}
     </div>}
@@ -146,11 +153,12 @@ export function ChartTradingMenu({ target, trading, priceLabel, onDecision, onCl
       </button>)}
     </div>}
     {!marker && !target.cancelIds && !target.protectionOnly && <div className="chart-trading-group" aria-label="新委托保护价">
-      {(["stop-loss", "take-profit"] as const).map(kind => <button type="button" className="chart-trading-row" key={kind} disabled={trading.disabled} title="填入下方新委托的保护价，后续开仓沿用此价格" onClick={() => applyProtection(kind)}>
+      {(["stop-loss", "take-profit"] as const).filter(kind => kind === "stop-loss" || !trading.previewAutomaticTarget).map(kind => <button type="button" className="chart-trading-row" key={kind} disabled={trading.disabled} title="填入下方新委托的保护价，后续开仓沿用此价格" onClick={() => applyProtection(kind)}>
         <span>{trading.positions.length ? "新委托" : "设置"}{kind === "stop-loss" ? "止损" : "止盈"}</span><strong>{priceLabel}</strong>
       </button>)}
     </div>}
+    </>}
     {error && <div className="chart-trading-error" role="alert">{error}</div>}
-    {!marker && !target.cancelIds && !target.protectionOnly && target.candle && <button type="button" className="ghost-button chart-trading-decision" onClick={() => { onDecision(target.candle!); onClose(); }}>补写事前决策</button>}
+    {!marker && !target.cancelIds && !target.protectionOnly && target.candle && <button type="button" className="ghost-button chart-trading-decision" onClick={() => { onDecision(target.candle!); onClose(); }}>补写事前决策卡</button>}
   </div>, document.body);
 }

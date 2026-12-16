@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolveOrderTakeProfit } from "../app/lib/orderPriceValidation.ts";
 
 import {
   evaluateDisciplineGate,
@@ -30,6 +31,18 @@ const baseInput = {
   patterns: ["上升突破"],
 };
 
+test("automatic take profit follows the stop and entry and leaves manual prices for a disabled rule", () => {
+  const rule = { enabled: true, ratio: 2 };
+  const buy = { side: "buy", entryPrice: 100, stopLoss: 95, takeProfit: 108, tick: 0.01 };
+  assert.equal(resolveOrderTakeProfit(rule, buy), 110);
+  assert.equal(resolveOrderTakeProfit(rule, { ...buy, entryPrice: 101 }), 113);
+  assert.equal(resolveOrderTakeProfit(rule, { ...buy, stopLoss: 96 }), 108);
+  assert.equal(resolveOrderTakeProfit(rule, { ...buy, stopLoss: undefined }), undefined);
+  assert.equal(resolveOrderTakeProfit(rule, { ...buy, side: "sell" }), undefined);
+  assert.equal(resolveOrderTakeProfit(rule, { ...buy, side: "sell", stopLoss: 105 }), 90);
+  assert.equal(resolveOrderTakeProfit({ ...rule, enabled: false }, buy), 108);
+});
+
 test("keeps strict mode off as a non-blocking mode", () => {
   const result = evaluateDisciplineGate({
     ...baseInput,
@@ -38,6 +51,37 @@ test("keeps strict mode off as a non-blocking mode", () => {
   });
   assert.equal(result.allowed, true);
   assert.deepEqual(result.checks, []);
+});
+
+test("enforces the configured order ratio independently of strict mode", () => {
+  const input = {
+    ...baseInput, strictModeEnabled: false, riskRewardDiscipline: { enabled: true, ratio: 2 },
+    orderPrices: { side: "buy", entryPrice: 100, stopLoss: 95, takeProfit: 110, tick: 0.01 },
+  };
+  assert.equal(evaluateDisciplineGate(input).allowed, true);
+  for (const takeProfit of [undefined, 105, 115, 90]) {
+    const result = evaluateDisciplineGate({ ...input, orderPrices: { ...input.orderPrices, takeProfit } });
+    assert.equal(result.allowed, false);
+    assert.equal(result.checks[0].id, "risk-reward");
+  }
+  const missingStop = evaluateDisciplineGate({ ...input, orderPrices: { ...input.orderPrices, stopLoss: undefined } });
+  assert.equal(missingStop.allowed, false);
+  assert.match(missingStop.checks[0].message, /止损/);
+  assert.equal(evaluateDisciplineGate({ ...input, riskRewardDiscipline: { enabled: false, ratio: 2 }, orderPrices: undefined }).allowed, true);
+});
+
+test("checks short orders against the configured target rounded to the price tick", () => {
+  const input = {
+    ...baseInput, requirePretradePlan: false, riskRewardDiscipline: { enabled: true, ratio: 1.73 },
+    orderPrices: { side: "sell", entryPrice: 30, stopLoss: 30.25, takeProfit: 29.55, tick: 0.05 },
+  };
+  assert.equal(evaluateDisciplineGate(input).allowed, true);
+  const mismatch = evaluateDisciplineGate({ ...input, orderPrices: { ...input.orderPrices, takeProfit: 29.5 } });
+  assert.equal(mismatch.allowed, false);
+  assert.match(mismatch.checks[0].message, /29\.55/);
+  const blind = evaluateDisciplineGate({ ...input, hideTargetPrice: true, orderPrices: { ...input.orderPrices, takeProfit: undefined } });
+  assert.equal(blind.allowed, false);
+  assert.doesNotMatch(blind.checks[0].message, /29\.55/);
 });
 
 test("checks only the selected planning-card fields", () => {

@@ -1,5 +1,7 @@
 import type { Mt4Command, Mt4CommandInput, Mt4Status } from './mt4Contracts.ts';
 
+export type Mt4BatchRequest = (payload?: { action: 'command'; command: Mt4CommandInput }, signal?: AbortSignal, waitFor?: string) => Promise<Mt4Status>;
+
 export function mt4CommandDelay(milliseconds: number, signal?: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     const abort = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); reject(Error('已停止，已发送的指令仍需核对。')); };
@@ -10,7 +12,7 @@ export function mt4CommandDelay(milliseconds: number, signal?: AbortSignal) {
 
 /** Both bulk close and bulk entry use the existing single-command queue. */
 export async function executeMt4Command(command: Mt4CommandInput, options: {
-  request: (payload?: { action: 'command'; command: Mt4CommandInput }) => Promise<Mt4Status>;
+  request: (payload?: { action: 'command'; command: Mt4CommandInput }, waitFor?: string) => Promise<Mt4Status>;
   validateState: (state: Mt4Status) => void;
   validateReceipt: (receipt: Mt4Command) => void;
   applied: (state: Mt4Status, receipt: Mt4Command) => boolean;
@@ -35,6 +37,12 @@ export async function executeMt4Command(command: Mt4CommandInput, options: {
       if (receipt.status === 'succeeded' && options.applied(state, receipt)) return { state, receipt };
     }
     if (now() >= deadline) throw Error(options.timeoutMessage);
-    await wait(150, options.signal); state = await options.request();
+    if (state.receiptWaitVersion === 1 && (receipt?.status === 'queued' || receipt?.status === 'sent')) {
+      await wait(10, options.signal);
+      state = await options.request(undefined, command.id);
+    } else {
+      await wait(150, options.signal);
+      state = await options.request();
+    }
   }
 }

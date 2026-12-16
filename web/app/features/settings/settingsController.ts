@@ -4,6 +4,7 @@ import {
 } from "./settingsContracts.ts";
 import { isTradingSessionTime } from "../../lib/replayTradingSession.ts";
 import { validateShortcutSettings } from "../../lib/keyboardShortcuts.ts";
+import { validRiskRewardRatio } from "../../lib/orderPriceValidation.ts";
 
 export type SettingsSaveResult =
   | { ok: true; settings: AppSettings }
@@ -17,8 +18,11 @@ export type SettingsPersistence = {
 export function prepareSettingsSave(draft: Partial<AppSettings>): SettingsSaveResult {
   const shortcutError = validateShortcutSettings(draft.shortcuts);
   if (shortcutError) return { ok: false, error: shortcutError };
+  if (draft.riskRewardDiscipline?.enabled && !validRiskRewardRatio(draft.riskRewardDiscipline.ratio)) {
+    return { ok: false, error: "请填写大于 0 的盈亏比。" };
+  }
   const motion = draft.mt4ChartMotion;
-  if (draft.mt4Enabled && motion?.enabled && [motion.startSeconds, motion.endSeconds].some(value => !Number.isInteger(value) || value < 1 || value > 86400)) {
+  if (draft.mt4Enabled && motion && (motion.enabled || motion.autoReturn) && [motion.startSeconds, motion.endSeconds].some(value => !Number.isInteger(value) || value < 1 || value > 86400)) {
     return { ok: false, error: "MT4 波动窗口需要填写 1–86400 的整数秒数。" };
   }
   const session = draft.replayTradingSession;

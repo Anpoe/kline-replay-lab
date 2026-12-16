@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mt4ChartWindow, selectMt4ChartFrame, normalizeMt4ChartMotion, selectMt4FloatingFrame, mt4FloatingOrderKey } from '../app/lib/mt4ChartWindow.mjs';
+import { mt4ChartWindow, mt4MotionWindow, shouldReturnToMt4Window, selectMt4ChartFrame, normalizeMt4ChartMotion, selectMt4FloatingFrame, mt4FloatingOrderKey } from '../app/lib/mt4ChartWindow.mjs';
 
 const open = Date.UTC(2026, 9, 20, 10);
 const settings = { enabled: true, startSeconds: 10, endSeconds: 20 };
@@ -35,6 +35,25 @@ test('overlapping windows show the whole bar, and disabled mode does not depend 
   assert.equal(mt4ChartWindow(clock(100, { connected: false, serverTime: undefined, settings: { ...settings, enabled: false } })), 'live');
 });
 
+test('automatic return detects a window start while the chart stays live', () => {
+  const motion = { ...settings, enabled: false, autoReturn: true };
+  const frame = (seconds, patch = {}) => {
+    const next = clock(seconds, { settings: motion, ...patch });
+    return { scope: 'account:session:EURUSD:5', openTime: next.openTime, timeframe: next.timeframe, window: mt4MotionWindow(next) };
+  };
+  assert.equal(mt4ChartWindow(clock(279, { settings: motion })), 'live');
+  assert.equal(frame(279).window, 'frozen');
+  assert.equal(shouldReturnToMt4Window(frame(279), frame(280)), true);
+  assert.equal(shouldReturnToMt4Window(null, frame(280)), false);
+  assert.equal(shouldReturnToMt4Window(frame(280), frame(281)), false);
+  assert.equal(shouldReturnToMt4Window(frame(279, { connected: false }), frame(280)), false);
+  assert.equal(shouldReturnToMt4Window(frame(279), { ...frame(280), scope: 'other:session:EURUSD:5' }), false);
+  const consecutive = frame(300, { openTime: open + 300000 });
+  assert.equal(shouldReturnToMt4Window(frame(300), consecutive), false);
+  const reopened = frame(900, { openTime: open + 900000 });
+  assert.equal(shouldReturnToMt4Window(frame(899), reopened), true);
+});
+
 test('freezes OHLCV without modifying the live input, then catches up when the closing window opens', () => {
   const initial = [bar(101)];
   const first = selectMt4ChartFrame(null, { scope: 'account:A:XAUUSD:5', bars: initial, window: 'live' });
@@ -66,8 +85,9 @@ test('takes an honest initial snapshot and updates the baseline on rollover or i
 
 test('normalizes saved windows safely, independently and without enabling old settings', () => {
   for (const input of [undefined, null, [], 'bad', { enabled: 'true' }]) assert.equal(normalizeMt4ChartMotion(input).enabled, false);
-  assert.deepEqual(normalizeMt4ChartMotion({ enabled: true, startSeconds: 0, endSeconds: Infinity }), { enabled: true, startSeconds: 1, endSeconds: 10, soundEnabled: false });
-  assert.deepEqual(normalizeMt4ChartMotion({ enabled: true, startSeconds: 100000, endSeconds: 20.8 }), { enabled: true, startSeconds: 86400, endSeconds: 21, soundEnabled: false });
+  assert.deepEqual(normalizeMt4ChartMotion({ enabled: true, startSeconds: 0, endSeconds: Infinity }), { enabled: true, startSeconds: 1, endSeconds: 10, soundEnabled: false, autoReturn: false });
+  assert.deepEqual(normalizeMt4ChartMotion({ enabled: true, startSeconds: 100000, endSeconds: 20.8, autoReturn: 'true' }), { enabled: true, startSeconds: 86400, endSeconds: 21, soundEnabled: false, autoReturn: false });
+  assert.equal(normalizeMt4ChartMotion({ enabled: false, autoReturn: true }).autoReturn, true);
 });
 
 test('keeps an empty waiting frame stable across renders', () => {

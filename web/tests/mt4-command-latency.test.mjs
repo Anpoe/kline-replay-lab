@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Mt4Bridge } from "../local-data/mt4-bridge.mjs";
@@ -14,10 +14,12 @@ function snapshot(overrides = {}) {
       equity: 10000, margin: 0, freeMargin: 10000, profit: 0, connected: true, tradeAllowed: true, allowReal: false },
     symbols: [quote], orders: [], history: [], chart: { symbol: "EURUSD.a", timeframe: 5, bars: [] }, receipts: [], ...overrides };
 }
-async function fixture(t) {
+async function fixture(t, { wake = false } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "kline-mt4-"));
   let time = 1800000000000;
-  const bridge = await new Mt4Bridge({ root, now: () => time }).init();
+  const commandWakeDirectory = wake ? path.join(root, "common-files") : null;
+  if (commandWakeDirectory) await mkdir(commandWakeDirectory);
+  const bridge = await new Mt4Bridge({ root, now: () => time, commandWakeDirectory }).init();
   t.after(() => rm(root, { force: true, recursive: true }));
   const pairing = await bridge.ui({ action: "pair" });
   const heartbeat = (data = snapshot()) => bridge.terminal(pairing.token, { ...data, capturedAt: Math.floor(time / 1000) });
@@ -25,10 +27,27 @@ async function fixture(t) {
   const command = (id = "11111111-1111-4111-8111-111111111111", fields = {}) => bridge.ui({ action: "command", command: {
     id, accountKey: bridge.status().accountKey, type: "open", symbol: "EURUSD.a", side: "buy", orderType: "market",
     lots: 0.01, price: 0, stopLoss: 0, takeProfit: 0, slippage: 20, ...fields } });
-  return { bridge, root, pairing, heartbeat, enable, command, advance: ms => { time += ms; } };
+  return { bridge, root, commandWakeDirectory, pairing, heartbeat, enable, command, advance: ms => { time += ms; } };
 }
 
 const capable = (overrides = {}) => snapshot({commandPollVersion:1, executionVersion:2, ...overrides});
+test("EA update status uses the reported edition and compares numeric versions without offering a downgrade", async t => {
+  const f = await fixture(t);
+  assert.equal(f.bridge.status().eaUpdateAvailable, false);
+  assert.deepEqual(f.bridge.status().eaVersions, { panel: "1.19", bridge: "1.12" });
+  await f.heartbeat(capable());
+  assert.equal(f.bridge.status().eaUpdateAvailable, true);
+  for (const [edition, version, update] of [["bridge", "1.9", true], ["bridge", "1.11", true], ["bridge", "1.12", false],
+    ["panel", "1.17", true], ["panel", "1.18", true], ["panel", "1.19", false], ["panel", "2.0", false]]) {
+    const ea = { edition, version };
+    await f.bridge.terminal(f.pairing.token, capable({ ea }), { fast: true });
+    assert.deepEqual(f.bridge.status().snapshot.ea, ea);
+    assert.equal(f.bridge.status().eaUpdateAvailable, update);
+  }
+  await f.heartbeat(capable({ ea: { edition: "panel", version: "garbage" } }));
+  assert.equal(f.bridge.status().snapshot.ea, undefined);
+  assert.equal(f.bridge.status().eaUpdateAvailable, true);
+});
 test("fast pulses retain chart/catalogue, prioritize hot symbols and skip idle archive work", async t => {
   const f=await fixture(t);
   const chart={symbol:quote.symbol,timeframe:5,bars:[{timestamp:1800000000000,open:1.1,high:1.2,low:1,close:1.1,volume:2}]};
@@ -73,4 +92,96 @@ test("failed durable saves never expose a wire or acknowledge a final receipt",a
  const data=capable({receipts:[{id:"11111111-1111-4111-8111-111111111111",status:"succeeded",ticket:9001,error:""}]});
  f.bridge.save=async()=>{throw Error("disk unavailable")};await assert.rejects(()=>f.bridge.terminal(f.pairing.token,data,{fast:true}),/disk/);assert.equal(f.bridge.status().commands[0].status,"sent");
  f.bridge.save=save;assert.equal((await f.bridge.terminal(f.pairing.token,data,{fast:true})).ack,"11111111-1111-4111-8111-111111111111");assert.equal(f.bridge.status().commands[0].status,"succeeded");
+});
+
+test("command wake only follows a durable queue and is cleared after durable delivery", async t => {
+  const f = await fixture(t, { wake: true });
+  const terminal = capable({ commandWakeVersion: 1 });
+  const { commandWakeFile } = await f.heartbeat(terminal);
+  assert.match(commandWakeFile, /^KLineTradeBridge-[a-f0-9]{24}\.wake$/);
+  const marker = path.join(f.commandWakeDirectory, commandWakeFile);
+  await f.enable();
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  const save = f.bridge.save.bind(f.bridge);
+  f.bridge.save = async () => { throw new Error("disk unavailable"); };
+  await assert.rejects(f.command(), /disk unavailable/);
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  f.bridge.save = save;
+  await f.command();
+  assert.equal(await readFile(marker, "utf8"), "");
+
+  const pulse = token => f.bridge.terminal(token, terminal, { fast: true });
+  await assert.rejects(pulse("invalid"), /凭证/);
+  f.bridge.save = async () => { throw new Error("disk unavailable"); };
+  await assert.rejects(pulse(f.pairing.token), /disk unavailable/);
+  await access(marker);
+  f.bridge.save = save;
+  assert.match((await pulse(f.pairing.token)).wire, /^11111111/);
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.equal((await pulse(f.pairing.token)).wire, "");
+});
+
+test("waiting for an execution receipt ignores delivery and wakes only after durable confirmation", async t => {
+  const f = await fixture(t);
+  const id = "11111111-1111-4111-8111-111111111111";
+  await f.heartbeat(capable()); await f.enable(); await f.command();
+  const waiting = f.bridge.waitForCommand(id, new AbortController().signal);
+  await Promise.resolve();
+  assert.equal(f.bridge.commandWaiters.size, 1);
+  await f.heartbeat(capable());
+  assert.equal(f.bridge.commandWaiters.size, 1);
+  const save = f.bridge.save.bind(f.bridge);
+  let release, saving;
+  const started = new Promise(resolve => { saving = resolve; });
+  f.bridge.save = async () => { await new Promise(resolve => { release = resolve; saving(); }); await save(); };
+  const receipt = { id, status: "succeeded", ticket: 9001, error: "" };
+  const confirming = f.heartbeat(capable({ receipts: [receipt] }));
+  await started;
+  assert.equal(f.bridge.commandWaiters.size, 1);
+  release();
+  const result = await waiting;
+  await confirming;
+  assert.equal(result.commands[0].status, "succeeded");
+  assert.equal(f.bridge.commandWaiters.size, 0);
+});
+
+test("abandoning a receipt read cleans up its waiter without altering the command", async t => {
+  const f = await fixture(t);
+  await f.heartbeat(capable()); await f.enable(); await f.command();
+  const controller = new AbortController();
+  const waiting = f.bridge.waitForCommand(f.bridge.status().commands[0].id, controller.signal);
+  await Promise.resolve();
+  assert.equal(f.bridge.commandWaiters.size, 1);
+  controller.abort();
+  assert.equal((await waiting).commands[0].status, "queued");
+  assert.equal(f.bridge.commandWaiters.size, 0);
+});
+
+test("pause and restart clear a queued wake, and older terminals and unavailable Common Files keep polling", async t => {
+  const f = await fixture(t, { wake: true });
+  assert.equal((await f.heartbeat(capable())).commandWakeFile, "");
+  await f.enable();
+  const terminal = capable({ commandWakeVersion: 1 });
+  const marker = path.join(f.commandWakeDirectory, (await f.heartbeat(terminal)).commandWakeFile);
+  await f.command();
+  await access(marker);
+  await f.bridge.ui({ action: "pause" });
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.equal((await f.heartbeat(terminal)).wire, "");
+
+  await f.enable();
+  await f.command("22222222-2222-4222-8222-222222222222");
+  await access(marker);
+  const restarted = await new Mt4Bridge({ root: f.root, commandWakeDirectory: f.commandWakeDirectory }).init();
+  await assert.rejects(access(marker), { code: "ENOENT" });
+  assert.equal(restarted.status().commands[0].status, "cancelled");
+
+  const unavailable = await fixture(t, { wake: true });
+  await rm(unavailable.commandWakeDirectory, { recursive: true });
+  await unavailable.heartbeat(terminal);
+  await unavailable.enable();
+  await unavailable.command();
+  const result = await unavailable.bridge.terminal(unavailable.pairing.token, terminal, { fast: true });
+  assert.match(result.wire, /^11111111/);
+  assert.equal(result.fastPollMs, 200);
 });

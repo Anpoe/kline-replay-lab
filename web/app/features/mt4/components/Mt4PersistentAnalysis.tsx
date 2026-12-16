@@ -11,48 +11,70 @@ export function downloadArchiveJson(value: unknown, name: string) {
   const a = document.createElement('a'); a.href = url; a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 type WorkbenchProps = ComponentProps<typeof Mt4ChartWorkbench>;
+const chartSaves = new Map<string, Promise<void>>();
 export function Mt4PersistentAnalysis({ context, seed, onNotice, ...props }: Omit<WorkbenchProps, 'initialAnalysis' | 'onPersist' | 'persistedAnalysis' | 'accountKey' | 'planContext' | 'archivedPlans'> & { context: ArchiveContext; seed?: Mt4Analysis }) {
   const [loaded, setLoaded] = useState<Mt4Analysis | null>(null), [error, setError] = useState(''), [reload, setReload] = useState(0);
   const [persistedAnalysis, setPersistedAnalysis] = useState<Mt4Analysis | null>(null);
   const [archivedPlans, setArchivedPlans] = useState<ArchiveDecisionPlan[]>([]), [plansError, setPlansError] = useState(''), [plansRetry, setPlansRetry] = useState(0);
   const revision = useRef(0), pending = useRef<Mt4Analysis | null>(null), current = useRef<Mt4Analysis | null>(null), saving = useRef(false), conflict = useRef(false), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedDrawings = useRef('[]'), drawingsVersion = useRef<string | undefined>(undefined);
   const [identity] = useState(context), [initialSeed] = useState(seed);
   const legacyKey = props.storageKey;
   const outboxKey = `kline.mt4.pending.v1:${legacyKey}:${identity.scope ?? 'chart'}`;
-  const flush = useCallback(async () => {
+  const chartKey = !identity.scope || identity.scope === 'chart' ? identity.symbol : '';
+  const persistOutbox = useCallback((data: Mt4Analysis) => {
+    localStorage.setItem(outboxKey, JSON.stringify({ revision: revision.current, data, drawingsVersion: drawingsVersion.current }));
+  }, [outboxKey]);
+  const flush = useCallback(() => {
     if (saving.current || !pending.current || conflict.current) return;
     saving.current = true;
     if (mounted.current) onNotice?.('正在保存标记');
-    try {
-      while (pending.current && !conflict.current) {
-        const data: Mt4Analysis = pending.current; pending.current = null;
-        try {
-          const result = await requestMt4Archive<ArchiveAnalysis>({}, { action: 'save-analysis', ...identity, revision: revision.current, data }, AbortSignal.timeout(15000));
-          revision.current = result.revision;
+    const work = (async () => {
+      try {
+        while (pending.current && !conflict.current) {
+          const data: Mt4Analysis = pending.current; pending.current = null;
           try {
-            if (pending.current) localStorage.setItem(outboxKey, JSON.stringify({ revision: revision.current, data: pending.current }));
-            else localStorage.removeItem(outboxKey);
-          } catch { /* The server acknowledgement is authoritative. */ }
-          if (mounted.current) { setPersistedAnalysis(data); setError(''); onNotice?.('标记已保存'); }
-        } catch (e) {
-          pending.current ??= data; conflict.current = true;
-          if (mounted.current) { setError(e instanceof Error ? e.message : '标记未保存，请保留当前内容并重试'); }
+            const signature = JSON.stringify(data.drawings);
+            const changedDrawings = signature !== savedDrawings.current;
+            const result = await requestMt4Archive<ArchiveAnalysis>({}, { action: 'save-analysis', ...identity, revision: revision.current, data,
+              drawingsVersion: drawingsVersion.current === undefined ? undefined : changedDrawings ? drawingsVersion.current : null,
+            }, AbortSignal.timeout(15000));
+            revision.current = result.revision;
+            if (changedDrawings) {
+              drawingsVersion.current = result.drawingsVersion;
+              savedDrawings.current = signature;
+            }
+            try {
+              if (pending.current) persistOutbox(pending.current);
+              else localStorage.removeItem(outboxKey);
+            } catch { /* The server acknowledgement is authoritative. */ }
+            if (mounted.current) { setPersistedAnalysis(data); setError(''); onNotice?.('标记已保存'); }
+          } catch (e) {
+            pending.current ??= data; conflict.current = true;
+            if (mounted.current) { setError(e instanceof Error ? e.message : '标记未保存，请保留当前内容并重试'); }
+          }
         }
-      }
-    } finally { saving.current = false; }
-  }, [identity, onNotice, outboxKey]);
+      } finally { saving.current = false; }
+    })();
+    if (chartKey) {
+      chartSaves.set(chartKey, work);
+      void work.finally(() => { if (chartSaves.get(chartKey) === work) chartSaves.delete(chartKey); });
+    }
+  }, [chartKey, identity, onNotice, outboxKey, persistOutbox]);
   const persist = useCallback((next: Mt4Analysis) => {
     current.current = next; pending.current = structuredClone(next);
-    try { localStorage.setItem(outboxKey, JSON.stringify({ revision: revision.current, data: next })); } catch { /* The unload guard retains pending edits. */ }
+    try { persistOutbox(next); } catch { /* The unload guard retains pending edits. */ }
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), 400);
-  }, [flush, outboxKey]);
+  }, [flush, persistOutbox]);
   useEffect(() => {
     mounted.current = true; let disposed = false;
     const controller = new AbortController();
     if (props.readOnly) return () => { mounted.current = false; };
     void (async () => {
       try {
+        await chartSaves.get(chartKey);
+        if (disposed) return;
         let result = await requestMt4Archive<ArchiveAnalysis>({ action: 'analysis', ...identity }, undefined, controller.signal);
         if (!result.revision) {
           // Keep the browser original. Never replace an established archive with an old cache.
@@ -63,22 +85,24 @@ export function Mt4PersistentAnalysis({ context, seed, onNotice, ...props }: Omi
         if (disposed) return;
         revision.current = result.revision; conflict.current = false; pending.current = null;
         current.current = result.data ? readAnalysis(JSON.stringify(result.data)) : emptyAnalysis();
+        savedDrawings.current = JSON.stringify(current.current.drawings);
+        drawingsVersion.current = result.drawingsVersion;
         setLoaded(current.current); setError('');
         const outboxRaw = localStorage.getItem(outboxKey);
         if (outboxRaw) {
-          const outbox = JSON.parse(outboxRaw) as { revision: number; data: Mt4Analysis };
+          const outbox = JSON.parse(outboxRaw) as { revision: number; data: Mt4Analysis; drawingsVersion?: string };
           const recovered = readAnalysis(JSON.stringify(outbox.data));
           if (JSON.stringify(recovered) === JSON.stringify(current.current)) localStorage.removeItem(outboxKey);
           else {
             current.current = recovered; pending.current = recovered; setLoaded(recovered);
-            if (outbox.revision !== revision.current) { conflict.current = true; setError('发现未完成保存的编辑，与档案版本不同。请先导出当前内容，再重新读取档案。'); }
+            if (outbox.revision !== revision.current || (JSON.stringify(recovered.drawings) !== savedDrawings.current && outbox.drawingsVersion !== drawingsVersion.current)) { conflict.current = true; setError('发现未完成保存的编辑，与档案版本不同。请先导出当前内容，再重新读取档案。'); }
             else void flush();
           }
         }
       } catch (e) { if (!disposed) { setError(e instanceof Error ? e.message : '标记未能读取，请重试');  } }
     })();
     return () => { disposed = true; mounted.current = false; controller.abort(); if (timer.current) clearTimeout(timer.current); void flush(); };
-  }, [reload, flush, identity, initialSeed, legacyKey, outboxKey, props.readOnly]);
+  }, [chartKey, reload, flush, identity, initialSeed, legacyKey, outboxKey, props.readOnly]);
   useEffect(() => {
     const warn = (event: BeforeUnloadEvent) => { if (pending.current || saving.current) { event.preventDefault(); event.returnValue = ''; } };
     window.addEventListener('beforeunload', warn); return () => window.removeEventListener('beforeunload', warn);

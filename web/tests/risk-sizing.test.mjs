@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { calculateRiskSizedQuantity, inferRiskSizingSide } from "../app/lib/riskSizing.ts";
+import { calculateRiskSizedQuantity, estimateStopLossRisk, inferRiskSizingSide } from "../app/lib/riskSizing.ts";
+
+test("fixed-quantity and risk-sized previews value the same stop using the execution model", () => {
+  const input = { side: "buy", entryRawPrice: 100, stopLoss: 95, profile: { commissionRateBps: 10, slippageBps: 5, spreadBps: 4 } };
+  const sized = calculateRiskSizedQuantity({ ...input, equity: 1000, riskPercent: 2, minimumQuantity: 1, quantityStep: 1 });
+  assert.ok(sized.quantity > 0);
+  assert.equal(estimateStopLossRisk(input, sized.quantity), sized.estimatedRisk);
+  assert.equal(estimateStopLossRisk({ ...input, side: "sell" }, sized.quantity), undefined);
+  assert.equal(estimateStopLossRisk(input, 0), undefined);
+});
 import { createFxInstrumentEconomics } from "../app/lib/fxTrading.ts";
 
 test("risk preview infers direction from the expected entry instead of the current quote", () => {

@@ -1,6 +1,8 @@
+import { defaultEconomicFilter, normalizeEconomicFilter, type EconomicFilter } from "../../lib/economicCalendar.ts";
 import { DEFAULT_MT4_CHART_MOTION, normalizeMt4ChartMotion, type Mt4ChartMotionSettings } from "../../lib/mt4ChartWindow.mjs";
 import { defaultShortcutSettings, normalizeShortcutSettings, type ShortcutSettings } from "../../lib/keyboardShortcuts.ts";
-import { marketRuleCode, marketSelectionLabel, type DataMarket } from "../../lib/dataMarkets.ts";
+import { validRiskRewardRatio, type RiskRewardDiscipline } from "../../lib/orderPriceValidation.ts";
+import { marketSelectionLabel, type DataMarket } from "../../lib/dataMarkets.ts";
 import {
   DEFAULT_EXECUTION_COST_PROFILE,
   normalizeExecutionCostProfile,
@@ -19,7 +21,6 @@ import {
 } from "../../lib/openingGapFilter.ts";
 import {
   normalizeBuyQuantity,
-  resolveMarketRules,
   type MarketRuleProfile,
 } from "../../lib/marketRules.ts";
 import {
@@ -130,6 +131,7 @@ export type AppSettings = {
   defaultTimeframe: string;
   defaultOrderQty: number;
   defaultOrderQtyByMarket: MarketOrderQtySettings;
+  economicFilter: EconomicFilter;
   chartTimeZones: ChartTimeZoneSettings;
   orderType: OrderType;
   openingGapMode: OpeningGapMode;
@@ -163,6 +165,7 @@ export type AppSettings = {
   patternCooldownBars: number;
   patternScanAttempts: number;
   strictModeEnabled: boolean;
+  riskRewardDiscipline: RiskRewardDiscipline;
   requirePretradePlan: boolean;
   requiredPretradeFields: PretradePlanField[];
   sopCheckEnabled: boolean;
@@ -194,6 +197,7 @@ export const defaultAppSettings: AppSettings = {
   defaultTimeframe: "1d",
   defaultOrderQty: 100,
   defaultOrderQtyByMarket: { ...DEFAULT_MARKET_ORDER_QTYS },
+  economicFilter: defaultEconomicFilter,
   chartTimeZones: { ...DEFAULT_CHART_TIME_ZONES },
   orderType: "market",
   openingGapMode: "off",
@@ -229,6 +233,7 @@ export const defaultAppSettings: AppSettings = {
   patternCooldownBars: 10,
   patternScanAttempts: 12,
   strictModeEnabled: false,
+  riskRewardDiscipline: { enabled: false, ratio: 2 },
   requirePretradePlan: true,
   requiredPretradeFields: [...defaultRequiredPretradeFields],
   sopCheckEnabled: true,
@@ -439,6 +444,7 @@ export function normalizeSettings(value: Partial<AppSettings>): AppSettings {
     // All new order-entry paths use the market-specific map below.
     defaultOrderQty: defaultOrderQtyByMarket.CN,
     defaultOrderQtyByMarket,
+    economicFilter: normalizeEconomicFilter(merged.economicFilter),
     chartTimeZones: normalizeChartTimeZones(merged.chartTimeZones),
     orderType: ["market", "limit", "stop"].includes(merged.orderType)
       ? merged.orderType
@@ -490,6 +496,11 @@ export function normalizeSettings(value: Partial<AppSettings>): AppSettings {
     patternCooldownBars: Math.max(0, Math.min(100, Math.round(Number(merged.patternCooldownBars) || 0))),
     patternScanAttempts: Math.max(1, Math.min(50, Math.round(Number(merged.patternScanAttempts) || defaultAppSettings.patternScanAttempts))),
     strictModeEnabled: merged.strictModeEnabled === true,
+    riskRewardDiscipline: {
+      enabled: merged.riskRewardDiscipline?.enabled === true,
+      ratio: validRiskRewardRatio(merged.riskRewardDiscipline?.ratio)
+        ? merged.riskRewardDiscipline.ratio : defaultAppSettings.riskRewardDiscipline.ratio,
+    },
     requirePretradePlan: merged.requirePretradePlan !== false,
     requiredPretradeFields: normalizeRequiredPretradeFields(merged.requiredPretradeFields),
     sopCheckEnabled: merged.sopCheckEnabled !== false,
@@ -511,20 +522,6 @@ export function configuredDefaultOrderQuantity(
     rules,
     positiveOrderQty(requested, rules.defaultOrderQuantity ?? settings.defaultOrderQty),
   );
-}
-
-export function configuredDefaultOrderQuantityForRequest(
-  settings: AppSettings,
-  market: string | undefined,
-  instrumentId: string,
-) {
-  const key = marketOrderQtyKey(market, instrumentId);
-  const rules = resolveMarketRules(
-    key ?? marketRuleCode(market ?? ""),
-    instrumentId,
-    settings.fxAccountConfig,
-  );
-  return configuredDefaultOrderQuantity(settings, market, instrumentId, rules);
 }
 
 export {

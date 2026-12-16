@@ -223,13 +223,14 @@ export async function readSessionState(db: D1Database, sessionId: string, stored
   const before = await readHead();
   if (before?.stateJson != null) return readSessionState(db, sessionId, before.stateJson);
   const pieces: string[] = [];
-  for (let offset = 1; ; offset += 8_192) {
-    const row = await db.prepare("SELECT substr(state_json, ?, 8192) AS piece FROM training_sessions WHERE id = ?")
-      .bind(offset, sessionId).first<{ piece: string }>();
+  const pageSize = 65_536;
+  for (let offset = 1; ; offset += pageSize) {
+    const row = await db.prepare("SELECT substr(state_json, ?, ?) AS piece FROM training_sessions WHERE id = ?")
+      .bind(offset, pageSize, sessionId).first<{ piece: string }>();
     if (!row) throw new SessionStorageError("训练记录不存在", 404);
     pieces.push(row.piece);
     // SQLite substr counts Unicode code points, including supplementary ones.
-    if ([...row.piece].length < 8_192) break;
+    if ([...row.piece].length < pageSize) break;
   }
   const after = await readHead();
   if (after?.updatedAt !== before?.updatedAt) return readSessionState(db, sessionId, after?.stateJson ?? null);

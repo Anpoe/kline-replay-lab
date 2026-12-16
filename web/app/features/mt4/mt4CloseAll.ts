@@ -1,13 +1,13 @@
 import type { Mt4CommandInput, Mt4Order, Mt4Status } from "./mt4Contracts.ts";
 
-import { executeMt4Command, mt4CommandDelay } from "./mt4CommandRunner.ts";
+import { executeMt4Command, mt4CommandDelay, type Mt4BatchRequest } from "./mt4CommandRunner.ts";
 
 type Target = Pick<Mt4Order, "ticket" | "symbol" | "type" | "lots" | "openTime">;
 export type CloseAllPlan = { accountKey: string; login: string; server: string; mode: string; sessionId: string; positions: Target[] };
 export type CloseAllProgress = { total: number; closed: number; absent: number; remaining: number; currentTicket?: number };
 export type CloseAllResult = CloseAllProgress & { outcome: "complete" | "stopped"; message: string; pendingCommand?: Mt4CommandInput; currentPositions: number };
 type Options = {
-  request: (payload?: { action: "command"; command: Mt4CommandInput }, signal?: AbortSignal) => Promise<Mt4Status>;
+  request: Mt4BatchRequest;
   commandId?: () => string; signal?: AbortSignal; shouldStop?: () => boolean;
   onStatus?: (state: Mt4Status) => void; onProgress?: (progress: CloseAllProgress) => void;
   onPending?: (command: Mt4CommandInput | null) => void; isDefiniteRejection?: (error: unknown) => boolean;
@@ -44,9 +44,9 @@ export async function runCloseAll(plan: CloseAllPlan, slippage: number, options:
   let state: Mt4Status | undefined, pendingCommand: Mt4CommandInput | undefined;
   const publish = () => { progress.remaining = progress.total-progress.closed-progress.absent; options.onProgress?.({...progress}); };
   const assertRunning = () => { if (options.signal?.aborted) throw Error("已停止，已发送的指令仍需核对。"); };
-  const request = async (payload?: {action:"command";command:Mt4CommandInput}) => {
+  const request = async (payload?: {action:"command";command:Mt4CommandInput}, waitFor?: string) => {
     assertRunning();
-    state = await options.request(payload, options.signal ? AbortSignal.any([options.signal,AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000));
+    state = await options.request(payload, options.signal ? AbortSignal.any([options.signal,AbortSignal.timeout(7000)]) : AbortSignal.timeout(7000), waitFor);
     assertRunning(); options.onStatus?.(state); return state;
   };
   publish();

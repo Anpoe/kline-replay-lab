@@ -1,4 +1,7 @@
-import type { OverlayTemplate, Point } from "klinecharts";
+import type { OverlayFigure, OverlayTemplate, Point } from "klinecharts";
+import { drawingFill } from "./drawingStyles.ts";
+import { readDrawingOptions } from "./drawingOptions.ts";
+import { drawingTextAppearance, drawingTextLines } from "./drawingFigures.ts";
 
 // Keep the saved two diagonal anchors; the other two handles exist only on canvas.
 export function rectangleControlPoints(points: Array<Partial<Point>>) {
@@ -27,18 +30,32 @@ export const rectangleOverlay: OverlayTemplate = {
     }
     points.splice(0, points.length, ...rectangleControlPoints(points));
   },
-  createPointFigures: ({ overlay, coordinates }) => {
+  createPointFigures: ({ overlay, coordinates, bounding }) => {
     if (coordinates.length < 2) return [];
     const [start, end] = coordinates;
     const styles = overlay.styles;
+    const options = readDrawingOptions(overlay.extendData);
     const color = styles?.rect?.borderColor ?? styles?.line?.color ?? "#2962ff";
     const borderSize = styles?.rect?.borderSize ?? styles?.line?.size ?? 2;
-    return [{
+    const left = options.extendLeft ? 0 : Math.min(start.x, end.x);
+    const right = options.extendRight ? bounding.width : Math.max(start.x, end.x);
+    const top = Math.min(start.y, end.y), height = Math.abs(end.y - start.y);
+    const figures: OverlayFigure[] = [{
       type: "rect",
-      attrs: { x: Math.min(start.x, end.x), y: Math.min(start.y, end.y), width: Math.abs(end.x - start.x), height: Math.abs(end.y - start.y) },
-      styles: { style: borderSize === 0 ? "fill" : "stroke_fill", color: borderSize === 0 ? `${color}38` : styles?.rect?.color ?? `${color}24`, borderColor: color, borderSize,
+      attrs: { x: left, y: top, width: Math.max(0, right - left), height },
+      styles: { style: options.showFill === false ? "stroke" : borderSize === 0 ? "fill" : "stroke_fill",
+        color: options.fill ?? (borderSize === 0 ? drawingFill(color, 56) : styles?.rect?.color ?? drawingFill(color, 36)), borderColor: color, borderSize,
         borderStyle: styles?.rect?.borderStyle ?? "solid", borderDashedValue: styles?.rect?.borderDashedValue ?? [4, 4] },
       ignoreEvent: overlay.currentStep !== -1,
     }];
+    if (options.middle) figures.push({ type: "line", attrs: { coordinates: [{ x: left, y: top + height / 2 }, { x: right, y: top + height / 2 }] }, styles: { ...styles?.line, color } });
+    const textSize = styles?.text?.size ?? 14;
+    const lines = options.text ? drawingTextLines(options.text, textSize, options.textWrap) : [];
+    lines.forEach((text, index) => figures.push({
+      type: "text", attrs: { x: (left + right) / 2, y: top + height / 2 + (index - (lines.length - 1) / 2) * textSize * 1.3,
+        text, align: "center", baseline: "middle" },
+      styles: { ...drawingTextAppearance(options, styles?.text?.color ?? color), size: textSize },
+    }));
+    return figures;
   },
 };

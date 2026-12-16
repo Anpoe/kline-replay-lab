@@ -383,3 +383,21 @@ export function calculateDeterministicReviewMetrics(input: {
     trades,
   };
 }
+
+export type TrainingReviewState = {
+  cursor: number;
+  positions: ReviewPosition[];
+  initialCapital: number;
+  executionProfile: { spreadBps: number };
+  events: ReviewCorporateActionEvent[];
+};
+
+export function calculateTrainingReviewMetrics(state: TrainingReviewState, bars: ReviewCandle[]) {
+  return calculateDeterministicReviewMetrics({
+    bars: bars.slice(0, state.cursor + 1),
+    positions: state.positions,
+    initialCapital: state.initialCapital,
+    spreadBps: state.executionProfile.spreadBps,
+    corporateActionEvents: state.events,
+  });
+}

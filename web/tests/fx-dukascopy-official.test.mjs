@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { compressSync } from "lzma-web/sync";
 import {
   DUKASCOPY_WIDGET_CONFIG_URL,
   DukascopyOfficialClient,
@@ -14,6 +15,29 @@ function jsonResponse(payload, status = 200) {
 }
 
 const firstMinute = Date.UTC(2026, 0, 5);
+
+test("reads the public BID archive with retry, preserving prices and volume and skipping closed minutes", async () => {
+  const bytes = new Uint8Array(48);
+  const records = new DataView(bytes.buffer);
+  [0, 110000, 110000, 110000, 110000, 60, 110001, 110003, 110000, 110004].forEach((value, i) => {
+    records.setUint32(i < 5 ? i * 4 : 24 + (i - 5) * 4, value);
+  });
+  records.setFloat32(44, 2.5);
+  let attempts = 0;
+  const client = new DukascopyOfficialClient({
+    fetcher: async () => assert.fail("the widget should not be needed when the archive is available"),
+    retryBaseDelayMs: 0,
+    archiveFetcher: async (url) => {
+      assert.equal(url, "https://www.dukascopy.com/datafeed/EURUSD/2026/00/05/BID_candles_min_1.bi5");
+      if (++attempts === 1) return new Response(null, { status: 503 });
+      return new Response(Uint8Array.from(compressSync(bytes, 1)));
+    },
+  });
+  const result = await client.downloadAndParseCsv({ instrument: "EURUSD", start: "2026-01-05", end: "2026-01-05" });
+  assert.equal(attempts, 2);
+  assert.deepEqual(result.candles, [{ timestamp: firstMinute + 60_000, open: 1.10001, close: 1.10003,
+    low: 1.1, high: 1.10004, volume: 2_500_000, turnover: null }]);
+});
 
 function instrumentPayload() {
   return {

@@ -17,7 +17,7 @@ export function createNotificationSound(createContext = () => new globalThis.Aud
       oscillator = context.createOscillator(); gain = context.createGain();
       oscillator.type = 'sine'; oscillator.frequency.setValueAtTime(880, time);
       gain.gain.setValueAtTime(0.0001, time);
-      gain.gain.exponentialRampToValueAtTime(0.035, time + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.07, time + 0.015);
       gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.18);
       oscillator.connect(gain); gain.connect(context.destination);
       oscillator.onended = () => { oscillator.disconnect(); gain.disconnect(); };

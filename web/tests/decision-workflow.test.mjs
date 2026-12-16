@@ -6,6 +6,23 @@ import { validateDecisionPlan, decisionPlanStatus, commitDecisionRecord, updateD
 const value={marketState:'趋势',location:'回调位置',reasons:['顺势','关键位置'],stop:'10',target:'20',note:'等待确认'};
 const record=(id='one')=>({id,barTimestamp:1000,referencePrice:15,decision:structuredClone(value),submittedAt:'2026-10-22T00:00:00Z'});
 
+test('trade links retain older single links and restore independent manual links from saved events', () => {
+  const positions = [{ id: 'trade', decisionSubmissionId: 'one' }, { id: 'legacy', decisionSubmissionId: 'two' }];
+  const plans = [record('one'), record('two')];
+  const change = (type, decisionSubmissionIds) => ({ type, payload: { positionId: 'trade', decisionSubmissionIds } });
+  const linked = change('decision_trade_linked', ['one', 'two']);
+  const unlinked = change('decision_trade_unlinked', ['two']);
+  const cleared = change('decision_trade_unlinked', []);
+  const read = (events, records = plans) => workflow.decisionTradeLinksByPosition(positions, JSON.parse(JSON.stringify(events)), records);
+  assert.deepEqual(read([]).get('trade'), ['one']);
+  assert.deepEqual(read([linked]).get('trade'), ['one', 'two']);
+  assert.deepEqual(read([linked, unlinked]).get('trade'), ['two']);
+  assert.deepEqual(read([linked, unlinked]).get('legacy'), ['two']);
+  assert.deepEqual(read([linked, unlinked, cleared]).get('trade'), []);
+  assert.deepEqual(read([linked], [plans[1]]).get('trade'), ['two']);
+  assert.deepEqual(read([linked, { type: 'decision_trade_unlinked', payload: { positionId: 'trade' } }]).get('trade'), ['one', 'two']);
+});
+
 test('saved plan markers map lower-period plans onto the current chart and selected levels are read only', () => {
   const plan={...record(),barTimestamp:1500};
   const bars=[{timestamp:1000,high:18},{timestamp:2000,high:19}];
@@ -64,4 +81,14 @@ test('unrelated drawings never resurrect a cleared draft; changing, deleting and
   assert.deepEqual(decisionProtectionFromDrawings([position,note],[moved,note]),{stop:9,target:21});
   assert.deepEqual(decisionProtectionFromDrawings([position],[note]),{stop:undefined,target:undefined});
   assert.deepEqual(decisionProtectionFromDrawings([note],[position,note]),{stop:10,target:20});
+});
+
+test('deleting a plan removes only its linked or uniquely matched positions', () => {
+  const legacy = { name:'trainingPosition', points:[{}, {value:20}, {value:10}] };
+  const linked = { ...legacy, points:[], extendData:{decisionSubmissionId:'one'} };
+  const other = { ...legacy, extendData:{decisionSubmissionId:'two'} };
+  const rect = { ...linked, name:'rectangle' };
+  const items = [legacy,linked,other,rect];
+  assert.deepEqual(workflow.withoutDecisionPositions(items,[record()],'one'), [other,rect]);
+  assert.deepEqual(workflow.withoutDecisionPositions(items,[record(),record('two')],'one'), [legacy,other,rect]);
 });

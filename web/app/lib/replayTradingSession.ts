@@ -2,6 +2,7 @@ import { timeframeMinutes } from "./timeframeCatalog.ts";
 
 export type ReplayTradingSession = {
   enabled: boolean;
+  remindOutsideHours?: boolean;
   startTime: string;
   endTime: string;
   skipWeekends: boolean;
@@ -27,10 +28,17 @@ export function normalizeReplayTradingSession(value: unknown): ReplayTradingSess
     && stored.startTime !== stored.endTime;
   return {
     enabled: stored.enabled === true && valid,
+    ...(stored.remindOutsideHours === true ? { remindOutsideHours: true } : {}),
     startTime: valid ? stored.startTime! : DEFAULT_REPLAY_TRADING_SESSION.startTime,
     endTime: valid ? stored.endTime! : DEFAULT_REPLAY_TRADING_SESSION.endTime,
     skipWeekends: stored.skipWeekends === true,
   };
+}
+
+export function replayTradingSessionForAdvance(session?: ReplayTradingSession, manualSessionSkip = false) {
+  return session?.enabled && session.remindOutsideHours && !manualSessionSkip
+    ? { ...session, enabled: false }
+    : session;
 }
 
 function minuteOfDay(time: string) {
@@ -127,6 +135,7 @@ export function advanceReplayCursor({
   liveMode = false,
   scheduledOrderTimestamps = [],
   stepBucketKey,
+  manualSessionSkip = false,
 }: {
   bars: readonly { timestamp: number }[];
   cursor: number;
@@ -141,13 +150,20 @@ export function advanceReplayCursor({
   scheduledOrderTimestamps?: readonly number[];
   /** Group execution bars by the currently selected chart candle. */
   stepBucketKey?: (timestamp: number) => string;
+  manualSessionSkip?: boolean;
 }) {
   const end = Math.min(endCursor, bars.length - 1);
   if (cursor >= end) return cursor;
   const count = Number.isFinite(requestedCount) ? Math.max(1, Math.floor(requestedCount)) : 1;
-  const inSession = createReplayTradingSessionPredicate({ session, timeframe, timezone, sessionTimeZone, randomRun, liveMode });
+  const inSession = createReplayTradingSessionPredicate({
+    session: replayTradingSessionForAdvance(session, manualSessionSkip), timeframe, timezone, sessionTimeZone, randomRun, liveMode,
+  });
+  if (manualSessionSkip && (!session?.enabled || !session.remindOutsideHours || !inSession || inSession(bars[cursor].timestamp))) {
+    return cursor;
+  }
   let destination = Math.min(end, cursor + count);
-  if (stepBucketKey) {
+  let firstSkipped = Number.POSITIVE_INFINITY;
+  if (stepBucketKey && !manualSessionSkip) {
     const currentBucket = stepBucketKey(bars[cursor].timestamp);
     let previousBucket = currentBucket;
     let remaining = count;
@@ -160,30 +176,38 @@ export function advanceReplayCursor({
         previousBucket = bucket;
         targetCursor = undefined;
       }
-      if (bucket === currentBucket || (inSession && !inSession(bars[index].timestamp))) continue;
+      if (inSession && !inSession(bars[index].timestamp)) {
+        firstSkipped = Math.min(firstSkipped, index);
+        continue;
+      }
+      if (bucket === currentBucket) continue;
       if (targetCursor == null) remaining -= 1;
       targetCursor = index;
       if (remaining === 0) destination = index;
     }
   } else if (inSession) {
-    let remaining = count;
-    destination = end;
+    let remaining = manualSessionSkip ? 1 : count;
+    destination = manualSessionSkip ? cursor : end;
     for (let index = cursor + 1; index <= end; index += 1) {
-      if (inSession(bars[index].timestamp) && --remaining === 0) {
+      if (!inSession(bars[index].timestamp)) {
+        firstSkipped = Math.min(firstSkipped, index);
+        continue;
+      }
+      if (--remaining === 0) {
         destination = index;
         break;
       }
     }
   }
-  // Keep the existing pause before a scheduled order, provided it does not
-  // reintroduce a stop outside the user's chosen trading hours.
-  const earliestScheduledIndex = scheduledOrderTimestamps
-    .map((timestamp) => bars.findIndex((bar, index) => index > cursor && bar.timestamp >= timestamp))
-    .filter((index) => index >= 0)
-    .reduce((earliest, index) => Math.min(earliest, index), Number.POSITIVE_INFINITY);
-  if (earliestScheduledIndex > cursor + 1 && destination >= earliestScheduledIndex) {
-    const pauseCursor = earliestScheduledIndex - 1;
-    if (!inSession || inSession(bars[pauseCursor].timestamp)) return pauseCursor;
+  // Scheduled orders are cancelled at the first skipped bar. Only a scheduled
+  // fill before that boundary can pause the step.
+  const earliestScheduled = scheduledOrderTimestamps.reduce((earliest, timestamp) => (
+    Number.isFinite(timestamp) ? Math.min(earliest, timestamp) : earliest
+  ), Number.POSITIVE_INFINITY);
+  if (Number.isFinite(earliestScheduled)) {
+    for (let index = cursor + 1; index <= destination && index < firstSkipped; index += 1) {
+      if (bars[index].timestamp >= earliestScheduled) return index > cursor + 1 ? index - 1 : destination;
+    }
   }
   return destination;
 }

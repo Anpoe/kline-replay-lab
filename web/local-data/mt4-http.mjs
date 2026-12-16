@@ -1,5 +1,6 @@
 import { Mt4Error } from "./mt4-bridge.mjs";
 import { ArchiveError } from "./mt4-archive.mjs";
+import { Mt4InstallError, mt4ConnectionConfig } from "./mt4-install.mjs";
 import http from "node:http";
 
 // MT4 WebRequest builds that reject custom ports use this loopback-only HTTP receiver.
@@ -32,11 +33,11 @@ export function isMt4LoopbackHost(host) {
   try { return ["127.0.0.1", "localhost", "[::1]"].includes(new URL(`http://${host}`).hostname); } catch { return false; }
 }
 export async function handleMt4Request(bridge, request, response, startupError = null) {
-  const pathname = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+  const { pathname, searchParams } = new URL(request.url ?? "/", "http://127.0.0.1");
   if (!pathname.startsWith("/mt4/")) return false;
-  const send = (status, body, contentType = "application/json; charset=utf-8") => {
-    response.writeHead(status, { "content-type": contentType, "cache-control": "no-store", "x-content-type-options": "nosniff" });
-    response.end(typeof body === "string" ? body : JSON.stringify(body));
+  const send = (status, body, contentType = "application/json; charset=utf-8", headers = {}) => {
+    response.writeHead(status, { "content-type": contentType, "cache-control": "no-store", "x-content-type-options": "nosniff", ...headers });
+    response.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body));
   };
   try {
     const remote = request.socket.remoteAddress;
@@ -64,7 +65,7 @@ export async function handleMt4Request(bridge, request, response, startupError =
           return true;
         }
         if (action === 'bars') {
-          send(200, bridge.archive.bars({ accountKey: key, symbol, timeframe: tf, before: url.searchParams.get('before') ?? 0, after: url.searchParams.get('after') ?? 0, focus: url.searchParams.get('focus') ?? 0, limit: url.searchParams.get('limit') ?? 1000 }));
+          send(200, bridge.readArchiveBars({ accountKey: key, symbol, timeframe: tf, before: url.searchParams.get('before') ?? 0, after: url.searchParams.get('after') ?? 0, focus: url.searchParams.get('focus') ?? 0, limit: url.searchParams.get('limit') ?? 1000 }));
           return true;
         }
         const filters={accountKey:key,symbol,from:url.searchParams.get('from')??'',to:url.searchParams.get('to')??''};
@@ -78,11 +79,24 @@ export async function handleMt4Request(bridge, request, response, startupError =
       } else send(405, { error: '不支持的档案操作' });
       return true;
     }
-    if (pathname === "/mt4/status" && request.method === "GET") send(200, bridge.status());
+    if (pathname === "/mt4/status" && request.method === "GET") {
+      const waitFor = searchParams.get("waitFor");
+      if (waitFor === null) send(200, bridge.status());
+      else {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        response.once("close", abort);
+        try {
+          if (response.destroyed) abort();
+          const status = await bridge.waitForCommand(waitFor, controller.signal);
+          if (!controller.signal.aborted) send(200, status);
+        } finally { response.off("close", abort); }
+      }
+    }
     else if (pathname === "/mt4/config" && request.method === "GET") {
       if (!bridge.state.token) throw new Mt4Error("请先生成 MT4 连接配置", 409);
       if (bridge.transportError) throw new Mt4Error(bridge.transportError, 503);
-      send(200, `InpBridgeUrl=http://127.0.0.1/mt4/terminal\r\nInpPairToken=${bridge.state.token}\r\nInpAllowReal=false\r\nInpPollSeconds=1\r\n`, "text/plain; charset=utf-8");
+      send(200, mt4ConnectionConfig(bridge.state.token), "text/plain; charset=utf-8");
     } else if (request.method === "POST" && ["/mt4/ui", "/mt4/terminal", "/mt4/execution"].includes(pathname)) {
       const chunks = []; let size = 0;
       for await (const chunk of request) {
@@ -91,12 +105,18 @@ export async function handleMt4Request(bridge, request, response, startupError =
       let payload;
       try { payload = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new Mt4Error("MT4 数据格式无效"); }
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Mt4Error("MT4 请求无效");
+      if (pathname === "/mt4/ui" && payload.action === "download-ea") {
+        const { target, executable } = await bridge.prepareEa(payload);
+        send(200, executable, "application/octet-stream", { "content-disposition": `attachment; filename="${target.ea}"` });
+        return true;
+      }
       send(200, ["/mt4/terminal", "/mt4/execution"].includes(pathname)
         ? await bridge.terminal(String(request.headers.authorization ?? "").replace(/^Bearer /, ""), payload, { fast: pathname === "/mt4/execution" })
-        : await bridge.ui(payload));
+        : payload.action === "install" ? await bridge.install(payload) : await bridge.ui(payload));
     } else send(404, { error: "不支持的 MT4 请求" });
   } catch (error) {
-    send(error instanceof Mt4Error || error instanceof ArchiveError ? error.status : 503, { error: error instanceof Mt4Error || error instanceof ArchiveError ? error.message : "MT4 连接记录未能保存，请检查本机存储后重试" });
+    const known = error instanceof Mt4Error || error instanceof ArchiveError || error instanceof Mt4InstallError;
+    if (!response.destroyed) send(known ? error.status : 503, { error: known ? error.message : "MT4 连接记录未能保存，请检查本机存储后重试" });
   }
   return true;
 }

@@ -6,7 +6,7 @@ export function chartOrderLabel(choice: ChartOrderChoice) {
 }
 
 export function pendingOrderIdsAtPrice(orders: Array<{ id: string; price: number }>, price: number, tolerance: number) {
-  return orders.filter(order => Number.isFinite(order.price) && Math.abs(order.price - price) <= Math.abs(tolerance)).map(order => order.id);
+  return orders.filter(order => Number.isFinite(order.price) && order.price > 0 && Math.abs(order.price - price) <= Math.abs(tolerance)).map(order => order.id);
 }
 
 export function chartOrderChoicesAtPrice(price: number, buyReference: number, sellReference: number): ChartOrderChoice[] {

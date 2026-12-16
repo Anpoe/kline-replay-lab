@@ -15,7 +15,9 @@ test('regenerating the integrated EA preserves its native pending UI, handlers a
   assert.equal(decode(await readFile(path.join(root, 'BatchOrderPanelEA.mq4'))), decode(await readFile(source)));
   assert.deepEqual(await readFile(path.join(root, 'BatchOrderMath.mqh')), await readFile(new URL('../public/mt4/BatchOrderMath.mqh', import.meta.url)));
   const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.panelVersion, '1.15');
+  assert.equal(manifest.panelVersion, '1.19');
+  assert.equal(manifest.bridgeVersion, '1.12');
   const panel = decode(await readFile(source));
+  assert.match(panel, /#define KLINE_EA_EDITION "panel"\n#property version KLINE_EA_VERSION/);
   for (const side of ['BUY', 'SELL']) assert.ok(panel.includes(`ExecuteBatch(BO_EntryOrderType(OP_${side}, gOrderMode), 0, gPendingPrice);`));
 });

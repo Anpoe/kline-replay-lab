@@ -47,3 +47,12 @@ test('loaded tags use the saved catalogue with editing enabled', () => {
   assert.doesNotMatch(html, /信号K确认|正在读取标签/);
   assert.doesNotMatch(html, /disabled="" aria-label="编辑交易理由标签"/);
 });
+
+test('事前决策卡收起后只显示展开入口，再展开保留草稿', () => {
+  const draft = { ...props, value: { ...props.value, note: '等待回调' }, onCollapsedChange: noop };
+  const render = collapsed => renderToStaticMarkup(createElement(exports.DecisionPlanCard, { ...draft, collapsed }));
+  assert.match(render(true), /展开事前决策卡/);
+  assert.doesNotMatch(render(true), /textarea/);
+  assert.match(render(false), /收起事前决策卡/);
+  assert.match(render(false), /等待回调/);
+});

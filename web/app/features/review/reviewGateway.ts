@@ -1,6 +1,8 @@
-import { chunkSessionState, SESSION_CHUNK_PAGE } from "../../lib/sessionChunks.ts";
-import { loadTrainingCheckpoint, removeTrainingCheckpoint } from "../../lib/trainingCheckpoint.ts";
+import { createSessionStateEncoder, SESSION_CHUNK_PAGE, type PreparedSessionState } from "../../lib/sessionChunks.ts";
+import { loadPendingTrainingCheckpoint, removeTrainingCheckpoint } from "../../lib/trainingCheckpoint.ts";
 import { createUuid } from "../../lib/uuid.ts";
+import { compactReviewSessionState } from "./reviewController.ts";
+import type { ReviewSessionDetail, ReviewSessionHeader, ReviewSessionOverview } from "./reviewContracts.ts";
 
 export type ReviewGatewayFetchInit = {
   cache?: "no-store";
@@ -30,6 +32,28 @@ type SnapshotAnalysisItem = {
   snapshotId: string;
   entryTimestamps: number[];
 };
+
+type ReviewCheckpoint = {
+  id: string;
+  instrumentId: string;
+  timeframe: string;
+  updatedAt: string;
+  dataSnapshotId?: string;
+  state: Record<string, unknown>;
+  checkpointAcknowledged?: boolean;
+};
+
+async function readReviewCheckpoint(id?: string) {
+  const checkpoint = await loadPendingTrainingCheckpoint<ReviewCheckpoint>(id).catch(() => null);
+  return checkpoint?.id && checkpoint.state && !checkpoint.checkpointAcknowledged && (!id || id === checkpoint.id)
+    ? checkpoint : null;
+}
+
+function checkpointHeader(checkpoint: ReviewCheckpoint, saved?: ReviewSessionHeader): ReviewSessionHeader {
+  const { id, instrumentId, timeframe, updatedAt, dataSnapshotId } = checkpoint;
+  return { ...saved, id, instrumentId, timeframe, updatedAt, createdAt: saved?.createdAt ?? updatedAt,
+    dataSnapshotId: dataSnapshotId ?? (typeof checkpoint.state.dataSnapshotId === "string" ? checkpoint.state.dataSnapshotId : undefined) };
+}
 
 function withSignal(init: ReviewGatewayFetchInit, signal?: AbortSignal): ReviewGatewayFetchInit {
   return signal ? { ...init, signal } : init;
@@ -92,12 +116,8 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
       if (typeof session.id === "string" && typeof session.updatedAt === "string"
         && (savedVersions.get(session.id) ?? "") < session.updatedAt) savedVersions.set(session.id, session.updatedAt);
     }
-    const checkpoint = await loadTrainingCheckpoint<{
-      id: string; instrumentId: string; timeframe: string; updatedAt: string; dataSnapshotId?: string;
-      state: Record<string, unknown>;
-      checkpointAcknowledged?: boolean;
-    }>().catch(() => null);
-    if (checkpoint?.id && checkpoint.state && !checkpoint.checkpointAcknowledged && (!scope
+    const checkpoint = await readReviewCheckpoint();
+    if (checkpoint && (!scope
       || (scope.instrumentId === checkpoint.instrumentId && scope.timeframe === checkpoint.timeframe))) {
       let index = sessions.findIndex(session => session.id === checkpoint.id);
       if (index < 0) {
@@ -125,6 +145,78 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
     return sessions as T[];
   };
 
+  const loadHistoryHeaders = async (signal?: AbortSignal) => {
+    const { sessions } = await requestJson<{ sessions: ReviewSessionHeader[] }>(
+      fetcher, "/api/sessions?history=1", withSignal({ cache: "no-store" }, signal), "读取训练记录失败",
+    );
+    if (!Array.isArray(sessions)) throw new Error("读取训练记录失败");
+    return sessions;
+  };
+
+  const loadHistoryOverviews = async (ids: readonly string[], signal?: AbortSignal) => {
+    const params = new URLSearchParams({ history: "1" });
+    ids.forEach(id => params.append("overview", id));
+    const { overviews } = await requestJson<{ overviews: ReviewSessionOverview[] }>(
+      fetcher, `/api/sessions?${params}`, withSignal({ cache: "no-store" }, signal), "读取训练摘要失败",
+    );
+    if (!Array.isArray(overviews)) throw new Error("读取训练摘要失败");
+    return overviews;
+  };
+
+  const isCheckpointOutsideTrash = async (id: string, signal?: AbortSignal) => {
+    const trash = await fetcher(`/api/sessions?history=1&id=${encodeURIComponent(id)}&trash=1`,
+      withSignal({ cache: "no-store" }, signal));
+    return trash.status === 404;
+  };
+
+  const loadHistoryCheckpoint = async (headers: readonly ReviewSessionHeader[], signal?: AbortSignal) => {
+    const checkpoint = await readReviewCheckpoint();
+    if (!checkpoint || signal?.aborted) return null;
+    const saved = headers.find(header => header.id === checkpoint.id);
+    if (saved && saved.updatedAt >= checkpoint.updatedAt) return null;
+    if (!saved && !await isCheckpointOutsideTrash(checkpoint.id, signal)) return null;
+    const summary = compactReviewSessionState(checkpoint.state);
+    if (!summary) return null;
+    const header = checkpointHeader(checkpoint, saved);
+    return { header, overview: { id: header.id, updatedAt: header.updatedAt, ...summary } };
+  };
+
+  const loadSessionDetail = async (id: string, signal?: AbortSignal): Promise<ReviewSessionDetail> => {
+    const [response, checkpoint] = await Promise.all([
+      fetcher(`/api/sessions?id=${encodeURIComponent(id)}&state=1`, withSignal({ cache: "no-store" }, signal)),
+      readReviewCheckpoint(id),
+    ]);
+    const local = checkpoint;
+    if (response.status === 404 && local && await isCheckpointOutsideTrash(id, signal)) {
+      return { ...checkpointHeader(local), stateJson: JSON.stringify(local.state) };
+    }
+    await ensureOk(response, "读取训练记录失败");
+    const { session } = await response.json() as { session?: ReviewSessionDetail };
+    if (session?.id !== id || typeof session.stateJson !== "string") throw new Error("读取训练记录失败");
+    if ((savedVersions.get(id) ?? "") < session.updatedAt) savedVersions.set(id, session.updatedAt);
+    return local && session.updatedAt < local.updatedAt
+      ? { ...checkpointHeader(local, session), stateJson: JSON.stringify(local.state) }
+      : session;
+  };
+
+  const loadLastTraining = async (draft: (Partial<ReviewCheckpoint> & { baseVersion?: string }) | null, signal?: AbortSignal) => {
+    const [headers, pending] = await Promise.all([loadHistoryHeaders(signal), readReviewCheckpoint()]);
+    const latest = headers.reduce<ReviewSessionHeader | undefined>((best, item) =>
+      !item.deletedAt && (!best || item.updatedAt > best.updatedAt) ? item : best, undefined);
+    const local = draft?.id && draft.state && draft.timeframe && draft.instrumentId && draft.updatedAt
+      && (!pending || draft.updatedAt >= pending.updatedAt) ? draft as ReviewCheckpoint : pending;
+    const preferred = local?.id ?? draft?.id;
+    const saved = headers.find(item => item.id === preferred && !item.deletedAt);
+    const stale = draft?.baseVersion && local === draft && draft.baseVersion !== saved?.updatedAt;
+    if (local && !stale && (!saved || local.updatedAt > saved.updatedAt)
+      && (saved || await isCheckpointOutsideTrash(local.id, signal))) {
+      if (saved) savedVersions.set(saved.id, saved.updatedAt);
+      return { ...checkpointHeader(local, saved), stateJson: JSON.stringify(local.state) };
+    }
+    const target = saved ?? latest;
+    return target ? loadSessionDetail(target.id, signal) : null;
+  };
+
   const loadTrashSessions = async <T = unknown>(signal?: AbortSignal): Promise<T[]> => {
     const payload = await requestJson<SessionListPayload>(
       fetcher,
@@ -135,11 +227,16 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
     return Array.isArray(payload.sessions) ? payload.sessions as T[] : [];
   };
 
-  const saveSessionNow = async (session: unknown, signal?: AbortSignal) => {
-    const body = JSON.stringify(session);
+  const saveSessionNow = async (session: unknown, signal?: AbortSignal,
+    preparation?: Promise<PreparedSessionState>) => {
     const value = session as { id?: string; state?: Record<string, unknown> } | null;
+    const prepared = value?.state ? await (preparation ?? createSessionStateEncoder()(value.state)) : undefined;
+    const body = prepared ? `{${Object.entries(value!).flatMap(([key, field]) => {
+      const encoded = key === "state" ? prepared.stateJson : JSON.stringify(field);
+      return encoded === undefined ? [] : [`${JSON.stringify(key)}:${encoded}`];
+    }).join(",")}}` : JSON.stringify(session);
     if (body.length > 65_536 && value?.id && value.state) {
-      const chunks = await chunkSessionState(value.state);
+      const chunks = prepared!.chunks;
       const revision = createUuid();
       const metadata = { ...value };
       delete metadata.state;
@@ -183,7 +280,7 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: savedVersions.has(value?.id ?? "")
-        ? JSON.stringify({ ...value, expectedUpdatedAt: savedVersions.get(value!.id!) }) : body,
+        ? `${body.slice(0, -1)},"expectedUpdatedAt":${JSON.stringify(savedVersions.get(value!.id!))}}` : body,
     }, signal));
     if (!response.ok) throw Object.assign(new Error("保存训练记录失败"), { retryable: response.status !== 409 });
     const result = await response.json() as { savedAt?: string };
@@ -191,12 +288,13 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
     if (value?.id) savedChunks.delete(value.id);
   };
 
-  const saveSession = (session: unknown, signal?: AbortSignal): Promise<void> => {
+  const saveSession = (session: unknown, signal?: AbortSignal,
+    preparation?: Promise<PreparedSessionState>): Promise<void> => {
     const id = (session as { id?: string } | null)?.id ?? "";
     if (deletingSessions.has(id)) return Promise.reject(new Error("训练删除处理中，请稍后重试保存"));
     const existing = saveQueues.get(id);
     if (existing) {
-      existing.pending = () => saveSessionNow(session, signal);
+      existing.pending = () => saveSessionNow(session, signal, preparation);
       return new Promise((resolve, reject) => existing.waiters.push({ resolve, reject }));
     }
     const queue = { pending: null as (() => Promise<void>) | null, finished: Promise.resolve(),
@@ -205,7 +303,7 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
     return new Promise<void>((resolve, reject) => {
       queue.waiters.push({ resolve, reject });
       queue.finished = (async () => {
-        let job: (() => Promise<void>) | null = () => saveSessionNow(session, signal);
+        let job: (() => Promise<void>) | null = () => saveSessionNow(session, signal, preparation);
         while (job) {
           const waiters = queue.waiters.splice(0);
           try {
@@ -293,6 +391,12 @@ export function createReviewGateway(fetcher: ReviewGatewayFetch) {
 
   return {
     loadSessions,
+    loadHistoryHeaders,
+    loadHistoryOverviews,
+    loadHistoryCheckpoint,
+    loadSessionDetail,
+    loadLastTraining,
+    savedVersion: (id: string) => savedVersions.get(id),
     loadTrashSessions,
     saveSession,
     restoreSession,

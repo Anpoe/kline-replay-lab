@@ -1,4 +1,5 @@
 import { matchesBreakoutStandardDeviation, matchesStandardDeviationCondition } from "./breakoutStandardDeviation.mjs";
+import { trueRange } from "./chartIndicators.ts";
 
 export type PatternKind =
   | "breakout"
@@ -900,13 +901,7 @@ function averageTrueRangeAt(candles: PatternCandle[], index: number, period: num
   if (index - start + 1 < period) return Number.NaN;
   const ranges: number[] = [];
   for (let cursor = start; cursor <= index; cursor += 1) {
-    const current = candles[cursor];
-    const previousClose = candles[cursor - 1].close;
-    ranges.push(Math.max(
-      current.high - current.low,
-      Math.abs(current.high - previousClose),
-      Math.abs(current.low - previousClose),
-    ));
+    ranges.push(trueRange(candles[cursor], candles[cursor - 1].close));
   }
   return average(ranges);
 }

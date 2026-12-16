@@ -1,6 +1,9 @@
-import { chunkSessionState } from "./sessionChunks.ts";
+import { createSessionStateEncoder, type PreparedSessionState } from "./sessionChunks.ts";
 
-type CheckpointHead = { key: string; id: string; updatedAt: unknown; hashes: string[]; acknowledged?: boolean };
+type CheckpointHead = {
+  key: string; id: string; updatedAt: unknown; hashes: string[]; acknowledged?: boolean;
+  metadata?: Record<string, unknown>;
+};
 let pendingWrite: Promise<unknown> = Promise.resolve();
 
 function openCheckpointDb(): Promise<IDBDatabase> {
@@ -17,9 +20,14 @@ function openCheckpointDb(): Promise<IDBDatabase> {
   });
 }
 
-export function saveTrainingCheckpoint(draft: { id: string } & Record<string, unknown>): Promise<void> {
+export function saveTrainingCheckpoint(draft: { id: string } & Record<string, unknown>,
+  preparation?: Promise<PreparedSessionState>): Promise<void> {
   const write = pendingWrite.catch(() => {}).then(async () => {
-    const chunks = await chunkSessionState(draft);
+    const hasState = draft.state && typeof draft.state === "object" && !Array.isArray(draft.state);
+    const { chunks } = await (preparation ?? createSessionStateEncoder()(hasState
+      ? draft.state as Record<string, unknown> : draft));
+    const metadata = hasState ? { ...draft } : undefined;
+    if (metadata) delete metadata.state;
     const db = await openCheckpointDb();
     try {
       await new Promise<void>((resolve, reject) => {
@@ -30,17 +38,15 @@ export function saveTrainingCheckpoint(draft: { id: string } & Record<string, un
         const keep = new Set(hashes);
         const previous = heads.get("last");
         previous.onsuccess = () => {
-          for (const hash of (previous.result as CheckpointHead | undefined)?.hashes ?? []) {
+          const previousHashes = new Set((previous.result as CheckpointHead | undefined)?.hashes ?? []);
+          for (const hash of previousHashes) {
             if (!keep.has(hash)) blobs.delete(hash);
           }
+          for (const chunk of chunks) {
+            if (!previousHashes.has(chunk.hash)) blobs.put({ hash: chunk.hash, text: chunk.text });
+          }
+          heads.put({ key: "last", id: draft.id, updatedAt: draft.updatedAt, hashes, metadata } satisfies CheckpointHead);
         };
-        for (const chunk of chunks) {
-          const existing = blobs.get(chunk.hash);
-          existing.onsuccess = () => {
-            if (!existing.result) blobs.put({ hash: chunk.hash, text: chunk.text });
-          };
-        }
-        heads.put({ key: "last", id: draft.id, updatedAt: draft.updatedAt, hashes } satisfies CheckpointHead);
         transaction.oncomplete = () => resolve();
         transaction.onabort = () => reject(transaction.error ?? new Error("浏览器保存点未完成"));
         transaction.onerror = () => {};
@@ -53,21 +59,24 @@ export function saveTrainingCheckpoint(draft: { id: string } & Record<string, un
   return write;
 }
 
-export async function loadTrainingCheckpoint<T>(): Promise<T | null> {
+export async function loadPendingTrainingCheckpoint<T>(sessionId?: string): Promise<T | null> {
   if (typeof indexedDB === "undefined") return null;
   const db = await openCheckpointDb();
   try {
-    const checkpoint = await new Promise<T | null>((resolve, reject) => {
+    const checkpoint = await new Promise<T | null | undefined>((resolve, reject) => {
       const transaction = db.transaction(["heads", "chunks"], "readonly");
       const request = transaction.objectStore("heads").get("last");
       const pieces: string[] = [];
       let hasHead = false;
-      let acknowledged = false;
+      let skip = false;
+      let metadata: Record<string, unknown> | undefined;
       request.onsuccess = () => {
         const head = request.result as CheckpointHead | undefined;
         if (!head) return;
         hasHead = true;
-        acknowledged = head.acknowledged === true;
+        skip = head.acknowledged === true || (sessionId !== undefined && head.id !== sessionId);
+        if (skip) return;
+        metadata = head.metadata;
         for (const [index, hash] of head.hashes.entries()) {
           const part = transaction.objectStore("chunks").get(hash);
           part.onsuccess = () => {
@@ -77,9 +86,13 @@ export async function loadTrainingCheckpoint<T>(): Promise<T | null> {
         }
       };
       transaction.oncomplete = () => {
+        if (skip) {
+          resolve(null);
+          return;
+        }
         try {
-          const draft = hasHead ? JSON.parse(pieces.join("")) as T : null;
-          resolve(draft && typeof draft === "object" ? { ...draft, checkpointAcknowledged: acknowledged } : draft);
+          const content = hasHead ? JSON.parse(pieces.join("")) : undefined;
+          resolve(content && metadata ? { ...metadata, state: content } as T : content ?? undefined);
         }
         catch (error) { reject(error); }
       };
@@ -88,7 +101,7 @@ export async function loadTrainingCheckpoint<T>(): Promise<T | null> {
     });
     // Read the existing browser checkpoint until the first chunked save has
     // committed. Importing it never removes the original recovery copy.
-    if (checkpoint !== null) return checkpoint;
+    if (checkpoint !== undefined) return checkpoint;
     try {
       const legacy = localStorage.getItem("kline-replay-lab:last-training");
       return legacy ? JSON.parse(legacy) as T : null;

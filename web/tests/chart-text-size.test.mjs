@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
-import { interpolatedDrawingIndex, remapReplayDrawingPoints } from '../app/lib/timeframeView.ts';
+import { interpolatedDrawingIndex, interpolatedDrawingTimestamp, remapReplayDrawingPoints } from '../app/lib/timeframeView.ts';
+import { annotationNeedsShapeHandles, drawingHasText, isArrowAnnotation, usesFreeAnnotationPosition } from '../app/lib/drawingCatalog.ts';
+import { drawingToolGroups } from '../app/components/chartDrawingTools.ts';
+import { enableFreeAnnotationMovement, placeFreeAnnotationPoint } from '../app/lib/chartDrawingGestures.ts';
+import * as drawingStyles from '../app/lib/drawingStyles.ts';
 
 const source = readFileSync(new URL('../app/components/KLineReplayChart.tsx', import.meta.url), 'utf8');
 const parsed = ts.createSourceFile('chart.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -58,38 +62,80 @@ test('moving a whole text box preserves size and resizing respects readable boun
 
 test('text positions keep sub-bar timestamps through timeframe remapping, saving and paging', () => {
   const bars = [{ timestamp: 1000 }, { timestamp: 2000 }, { timestamp: 5000 }];
-  for (const [timestamp, expected] of [[1500, 0.5], [3500, 1.5], [8000, 3], [500, -0.5]]) assert.equal(interpolatedDrawingIndex(bars, timestamp), expected);
-  const drawing = { name: 'trainingTextBox', points: [{ timestamp: 3500, dataIndex: 1.5, value: 10 }] };
-  const mapped = remapReplayDrawingPoints(drawing, bars, [{ timestamp: 1000 }, { timestamp: 6000 }], 0, 100);
-  assert.deepEqual(mapped.points, [{ timestamp: 3500, dataIndex: 100.5, value: 10 }]);
-  assert.equal(JSON.parse(JSON.stringify(mapped)).points[0].timestamp, 3500);
+  for (const [timestamp, expected] of [[1500, 0.5], [3500, 1.5], [8000, 3], [500, -0.5]]) {
+    assert.equal(interpolatedDrawingIndex(bars, timestamp), expected);
+    assert.equal(interpolatedDrawingTimestamp(bars, expected), timestamp);
+  }
+  assert.equal(interpolatedDrawingTimestamp(bars.slice(0, 1), 0.05), undefined);
+  const drawing = { points: [{ timestamp: 3500, dataIndex: 1.5, value: 10 }] };
+  for (const name of ['trainingTextBox', 'trainingText', 'trainingPin', 'trainingCallout', 'trainingImage']) {
+    const mapped = remapReplayDrawingPoints({ ...drawing, name }, bars, [{ timestamp: 1000 }, { timestamp: 6000 }], 0, 100);
+    assert.deepEqual(mapped.points, [{ timestamp: 3500, dataIndex: 100.5, value: 10 }]);
+    assert.equal(JSON.parse(JSON.stringify(mapped)).points[0].timestamp, 3500);
+  }
   assert.equal(interpolatedDrawingIndex([{ timestamp: 0 }, ...bars], 3500), 2.5);
   const line = remapReplayDrawingPoints({ ...drawing, name: 'segment' }, bars, [{ timestamp: 1000 }, { timestamp: 6000 }]);
-  assert.equal(line.points[0].timestamp, 1000, 'line magnet and snapping behavior stays unchanged');
+  assert.deepEqual(line.points[0], { timestamp: 3500, dataIndex: 0.5, value: 10 });
 });
 
-test('free text movement enables the existing native sub-bar path and disables price magnets only for text', () => {
-  const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'enableTextBoxFreeMovement');
-  const enable = new Function(ts.transpileModule(declaration.getText(parsed) + '\nreturn enableTextBoxFreeMovement;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText)();
-  const text = { name: 'trainingTextBox', drawingMode: 'step', mode: 'strong_magnet' };
-  enable(text);
-  assert.equal(text.drawingMode, 'continuous');assert.equal(text.mode, 'normal');
-  const line = { ...text, name: 'segment', drawingMode: 'step', mode: 'strong_magnet' };
-  enable(line);assert.equal(line.drawingMode, 'step');assert.equal(line.mode, 'strong_magnet');
+test('markers move continuously and only annotations with adjustable geometry keep handles', () => {
+  const tools = drawingToolGroups.find(group => group.id === 'text').tools.map(tool => tool.name);
+  for (const name of [...tools, 'trainingTextBox', 'trainingTextNote']) {
+    const keepsHandles = annotationNeedsShapeHandles(name);
+    const points = keepsHandles ? [{ dataIndex: 2 }, { dataIndex: 4 }] : [{ dataIndex: 2 }];
+    const marker = { name, points, drawingMode: 'step', mode: 'strong_magnet', needDefaultPointFigure: true };
+    assert.equal(usesFreeAnnotationPosition(name), true);
+    enableFreeAnnotationMovement(marker);
+    assert.deepEqual(marker, { name, points, drawingMode: 'continuous', mode: 'normal', needDefaultPointFigure: keepsHandles });
+  }
+  const line = { name: 'segment', drawingMode: 'step', mode: 'strong_magnet', needDefaultPointFigure: true };
+  enableFreeAnnotationMovement(line);
+  assert.deepEqual(line, { name: 'segment', drawingMode: 'step', mode: 'strong_magnet', needDefaultPointFigure: true });
+});
+
+test('one-pixel placement uses a fractional bar index and signposts keep the label vertically aligned', () => {
+  const chart = { getBarSpace: () => ({ bar: 20 }), convertToPixel: () => ({ x: 80 }) };
+  const overlay = { name: 'trainingText', points: [{ dataIndex: 4, timestamp: 100, value: 45.6789 }] };
+  placeFreeAnnotationPoint(chart, overlay, 81);
+  assert.deepEqual(overlay.points[0], { dataIndex: 4.05, timestamp: undefined, value: 45.6789 });
+  const signpost = { name: 'trainingSignpost', points: [overlay.points[0], { ...overlay.points[0], value: 49 }] };
+  placeFreeAnnotationPoint(chart, signpost, 130);
+  assert.equal(signpost.points[1].dataIndex, 4.05);
 });
 
 const nodeRequire = createRequire(import.meta.url);
 const barCode = ts.transpileModule(readFileSync(new URL('../app/components/DrawingPropertyBar.tsx', import.meta.url), 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 function controls() {
-  let draft = null;
+  let stateIndex = 0, styles = { text: { size: 18 } };
+  const drafts = [];
   const exports = {}, values = [];
-  new Function('require', 'exports', barCode)(id => id === 'react' ? { useRef: () => ({current:null}), useId: () => 'size-hint', useState: () => [draft, value => { draft = value; }] } : id.includes('chartDrawingTools') ? { drawingLabel: () => '文字标记' } : nodeRequire(id), exports);
+  new Function('require', 'exports', barCode)(id => {
+    if (id === 'react') return {
+      useRef: () => ({ current: null }), useId: () => 'size-hint',
+      useState: initial => {
+        const index = stateIndex++;
+        return [drafts[index] ?? initial, value => { drafts[index] = value; }];
+      },
+    };
+    if (id === '../lib/drawingTradeLinks') return nodeRequire('../app/lib/drawingTradeLinks.ts');
+    if (id === './floatingBars') return nodeRequire('../app/components/floatingBars.ts');
+    if (id.includes('chartDrawingTools')) return { drawingLabel: () => '文字标记' };
+    if (id.includes('drawingCatalog')) return { drawingHasText, isArrowAnnotation };
+    if (id.includes('drawingStyles')) return drawingStyles;
+    if (id.includes('DrawingSettings')) return { DrawingSettings: () => null };
+    return nodeRequire(id);
+  }, exports);
   const render = () => {
-    const tree = exports.DrawingPropertyBar({ drawing: { id: 'text', name: 'trainingTextBox' }, textSize: values.at(-1) ?? 18, text: '支撑', color: '#ffffff', lineWidth: 1, onTextSize: value => values.push(value) });
+    stateIndex = 0;
+    const tree = exports.DrawingPropertyBar({
+      drawing: { id: 'text', name: 'trainingTextBox', styles, extendData: { text: '支撑' } },
+      defaultColor: '#ffffff', defaultWidth: 1,
+      onUpdate: update => { styles = update.styles; values.push(styles.text.size); },
+    });
     const inputs = [];
     const visit = node => { if (Array.isArray(node)) node.forEach(visit); else if (node?.props) { if (node.type === 'input') inputs.push(node.props); visit(node.props.children); } };
     visit(tree);
-    return { range: inputs.find(p => p.type === 'range'), number: inputs.find(p => p.type === 'number') };
+    return { range: inputs.find(p => p['aria-label'] === '连续调节文字大小'), number: inputs.find(p => p['aria-label'] === '文字大小') };
   };
   return { render, values };
 }

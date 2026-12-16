@@ -1,6 +1,6 @@
 "use client";
 import type { ReactNode, Ref } from "react";
-import { ListChecks, Pencil, Save, Sparkles, Trash2, TrendingUp, X } from "lucide-react";
+import { PanelRightClose, PanelRightOpen, ListChecks, Pencil, Save, Sparkles, Trash2, TrendingUp, X } from "lucide-react";
 import { decisionPlanStatus } from "../lib/decisionWorkflow";
 import { decisionPlanScore, type DecisionPlanValue } from "../lib/decisionPlan";
 
@@ -11,20 +11,28 @@ export type ReasonTagEditorControls = {
 };
 export type ReasonTagsState = "loading" | "error" | "ready";
 export function DecisionPlanCard({ value, onChange, reasonTags, reasonEditor, title = "事前决策卡", hint, notice,
-  context, status, history, footer, className = "decision-panel", id, panelRef, reasonTagsState = "ready", onRetryReasonTags,
+  collapsed, onCollapsedChange, context, status, history, footer, className = "decision-panel", id, panelRef, reasonTagsState = "ready", onRetryReasonTags,
   hidePrice = false, selectedPrice, onPickPrice, onDrawPosition, hasPosition, drawingDisabled, submitLabel, submitDisabled, onSubmit, onDelete }: {
   value: DecisionPlanValue; onChange: (changes: Partial<DecisionPlanValue>) => void; reasonTags: readonly string[]; reasonEditor: ReasonTagEditorControls;
   reasonTagsState?: ReasonTagsState; onRetryReasonTags?: () => void;
+  collapsed?: boolean; onCollapsedChange?: (collapsed: boolean) => void;
   title?: string; hint?: string; notice?: string; context?: ReactNode; status?: ReactNode; history?: ReactNode; footer?: ReactNode;
   className?: string; id?: string; panelRef?: Ref<HTMLElement>; hidePrice?: boolean;
   selectedPrice?: string | null; onPickPrice: (kind: "stop-loss" | "take-profit") => void; onDrawPosition: () => void;
   hasPosition?: boolean; drawingDisabled?: boolean; submitLabel: string; submitDisabled?: boolean; onSubmit: () => void; onDelete?: () => void;
 }) {
+  if (collapsed) return <button type="button" id={id} className="decision-expand" aria-expanded={false}
+    aria-label="展开事前决策卡" title="展开事前决策卡" onClick={() => onCollapsedChange?.(false)}>
+    <PanelRightOpen size={16} /><span>事前决策</span>
+  </button>;
   const editor = reasonEditor;
   const tagsUnavailable = reasonTagsState !== "ready";
   const mode = (next: "edit" | "delete") => { editor.onMode(editor.mode === next ? "" : next); editor.onCancelEdit(); };
   return <aside className={`${className} shared-decision-card`} id={id} ref={panelRef} aria-label="事前决策卡" data-shared-decision-card>
-    <header className="panel-title"><div><h2 title={hint}>{title}</h2><strong title="市场、位置、止损和目标各15分，前两个独立理由各20分；衡量填写完整度" aria-label={`决策完成度 ${decisionPlanScore(value)}%`}>{decisionPlanScore(value)}%</strong></div>{notice && <p>{notice}</p>}</header>
+    <header className="panel-title"><div><h2 title={hint}>{title}</h2><strong title="市场、位置、止损和目标各15分，前两个独立理由各20分；衡量填写完整度" aria-label={`决策完成度 ${decisionPlanScore(value)}%`}>{decisionPlanScore(value)}%</strong>
+      {onCollapsedChange && <button type="button" className="decision-collapse" aria-expanded={true}
+        aria-label="收起事前决策卡" title="收起事前决策卡" onClick={() => onCollapsedChange(true)}><PanelRightClose size={16} /></button>}
+    </div>{notice && <p>{notice}</p>}</header>
     {context}
     <div className="decision-form-fields"><label>市场状态<select aria-label="市场状态" value={value.marketState} onChange={e => onChange({ marketState: e.target.value })}>
       <option value="">请选择市场状态</option>{["趋势", "宽通道", "震荡区间", "突破模式", "反转尝试"].map(v => <option key={v}>{v}</option>)}</select></label>

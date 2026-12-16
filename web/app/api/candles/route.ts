@@ -26,26 +26,33 @@ function isLocalCnSource(source: string) {
 
 type ImportedBar = Partial<SeedCandle> & { timestamp?: number | string };
 
-async function seedIfNeeded() {
+let samplePreparation: Promise<void> | undefined;
+
+function seedIfNeeded() {
+  samplePreparation ??= prepareSampleData().catch((error) => {
+    samplePreparation = undefined;
+    throw error;
+  });
+  return samplePreparation;
+}
+
+async function prepareSampleData() {
   const db = getRawDb();
-  const seeded = await db.prepare("SELECT value FROM app_metadata WHERE key = 'sample_data_seeded'").first();
-  if (seeded) {
-    for (const instrument of SAMPLE_INSTRUMENTS) {
+  const seeded = await db.prepare("SELECT value FROM app_metadata WHERE key = 'sample_data_seeded'").first<{ value: string }>();
+  if (seeded?.value === "2") return;
+  const count = seeded ? null : await db.prepare("SELECT COUNT(*) AS count FROM instruments").first<{ count: number }>();
+  const markPrepared = db.prepare("INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('sample_data_seeded', '2')");
+  if (seeded || (count?.count ?? 0) > 0) {
+    await db.batch([...SAMPLE_INSTRUMENTS.flatMap((instrument) => {
       const adjustmentType = defaultAdjustmentTypeForMarket(instrument.market);
-      await db.prepare(`UPDATE candles SET adjustment_type = ?
+      if (adjustmentType === "none") return [];
+      return [db.prepare(`UPDATE candles SET adjustment_type = ?
         WHERE instrument_id = ? AND source = 'sample' AND adjustment_type = 'none'`)
-        .bind(adjustmentType, instrument.id)
-        .run();
-      await db.prepare(`UPDATE candle_coverage SET adjustment_type = ?
+        .bind(adjustmentType, instrument.id),
+      db.prepare(`UPDATE candle_coverage SET adjustment_type = ?
         WHERE instrument_id = ? AND source = 'sample' AND adjustment_type = 'none'`)
-        .bind(adjustmentType, instrument.id)
-        .run();
-    }
-    return;
-  }
-  const count = await db.prepare("SELECT COUNT(*) AS count FROM instruments").first<{ count: number }>();
-  if ((count?.count ?? 0) > 0) {
-    await db.prepare("INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('sample_data_seeded', '1')").run();
+        .bind(adjustmentType, instrument.id)];
+    }), markPrepared]);
     return;
   }
 
@@ -114,7 +121,7 @@ async function seedIfNeeded() {
         .run();
     }
   }
-  await db.prepare("INSERT OR REPLACE INTO app_metadata (key, value) VALUES ('sample_data_seeded', '1')").run();
+  await markPrepared.run();
   });
 }
 
@@ -135,11 +142,89 @@ function isValidBar(bar: ImportedBar) {
   );
 }
 
+type CoverageRow = Record<string, unknown>;
+type CoverageGroup = { timeframe: string; barCount: number; hasNonSampleData: number };
+
+async function readCoverage(url: URL, requestedMarket: string) {
+  const page = Math.max(1, Math.trunc(Number(url.searchParams.get("page")) || 1));
+  const pageSize = Math.min(200, Math.max(20, Math.trunc(Number(url.searchParams.get("pageSize")) || 100)));
+  const query = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+  const offset = (page - 1) * pageSize;
+  let databasePage: CoverageRow[] = [];
+  let databaseTotal = 0;
+  let groups: CoverageGroup[] = [];
+  if (requestedMarket !== "CN") {
+    const db = getRawDb();
+    const markets = requestedMarket === "FX" ? ["FX", "FOREX"]
+      : requestedMarket === "GOLD" ? ["GOLD", "METAL"]
+        : requestedMarket ? [requestedMarket] : [];
+    const from = `FROM instruments i JOIN candle_coverage c ON c.instrument_id = i.id
+      WHERE UPPER(i.market) NOT IN ('CN', 'A股')
+        AND CASE UPPER(TRIM(i.market))
+          WHEN 'CN' THEN c.adjustment_type = ? WHEN 'A股' THEN c.adjustment_type = ?
+          WHEN 'US' THEN c.adjustment_type = ? WHEN '美股' THEN c.adjustment_type = ?
+          ELSE 1 END
+        ${markets.length ? `AND UPPER(i.market) IN (${markets.map(() => "?").join(",")})` : ""}`;
+    const cnAdjustment = defaultAdjustmentTypeForMarket("CN");
+    const usAdjustment = defaultAdjustmentTypeForMarket("US");
+    const scope = [cnAdjustment, cnAdjustment, usAdjustment, usAdjustment, ...markets];
+    const columns = `i.id, i.symbol, i.name, i.market, i.timezone, i.price_precision AS pricePrecision,
+      c.timeframe, c.bar_count AS barCount, c.first_timestamp AS firstTimestamp,
+      c.last_timestamp AS lastTimestamp, c.adjustment_type AS adjustmentType, c.source`;
+    const order = "ORDER BY i.market, i.symbol, c.timeframe, i.id, c.adjustment_type, c.source";
+    // SQLite folds ASCII only. Keep the existing search semantics for cased Unicode names.
+    const unicodeSearch = [...query].some(character => character.charCodeAt(0) > 127 && character !== character.toUpperCase());
+    const search = query && !unicodeSearch ? `AND (${["i.id", "i.name", "c.source", "i.market", "c.timeframe"]
+      .map(column => `INSTR(LOWER(${column}), ?) > 0`).join(" OR ")})` : "";
+    const matches = search ? [...scope, query, query, query, query, query] : scope;
+    const statements = [
+      db.prepare(`SELECT c.timeframe, SUM(c.bar_count) AS barCount,
+        MAX(CASE WHEN c.bar_count > 0 AND c.source <> 'sample' THEN 1 ELSE 0 END) AS hasNonSampleData
+        ${from} GROUP BY c.timeframe`).bind(...scope),
+      db.prepare(`SELECT COUNT(*) AS total ${from} ${search}`).bind(...matches),
+      db.prepare(`SELECT ${columns} ${from} ${search} ${order}${unicodeSearch ? "" : " LIMIT ? OFFSET ?"}`)
+        .bind(...matches, ...(unicodeSearch ? [] : [pageSize, offset])),
+    ];
+    const [summary, count, rows] = await db.batch(statements);
+    groups = summary.results as CoverageGroup[];
+    if (unicodeSearch) {
+      const matchingRows = (rows.results as CoverageRow[]).filter(row =>
+        [row.id, row.name, row.source, row.market, row.timeframe]
+          .some(value => String(value ?? "").toLowerCase().includes(query)));
+      databaseTotal = matchingRows.length;
+      databasePage = matchingRows.slice(offset, offset + pageSize);
+    } else {
+      databaseTotal = Number((count.results[0] as { total: number } | undefined)?.total ?? 0);
+      databasePage = rows.results as CoverageRow[];
+    }
+  }
+  const localOffset = Math.max(0, offset - databaseTotal);
+  const localLimit = pageSize - databasePage.length;
+  const local = !requestedMarket || requestedMarket === "CN" ? await readLocalDataJson<{
+    coverage: CoverageRow[];
+    total: number;
+    summary: { barCount: number; timeframes: string[] };
+  }>(`/coverage?offset=${localOffset}&limit=${Math.max(1, localLimit)}&q=${encodeURIComponent(query)}`) : null;
+  const timeframes = new Set<string>(groups.map(group => group.timeframe).filter(isSupportedTimeframe));
+  for (const timeframe of normalizeTimeframeCoverage(local?.summary.timeframes)) timeframes.add(timeframe);
+  return Response.json({
+    coverage: [...databasePage, ...(local?.coverage ?? []).slice(0, localLimit)],
+    total: databaseTotal + Number(local?.total ?? 0),
+    summary: {
+      barCount: groups.reduce((sum, group) => sum + Number(group.barCount), 0) + Number(local?.summary.barCount ?? 0),
+      timeframeCount: timeframes.size,
+      hasNonSampleData: groups.some(group => group.hasNonSampleData === 1) || Number(local?.summary.barCount ?? 0) > 0,
+    },
+  });
+}
+
 export async function GET(request: Request) {
-  await ensureSchema();
-  await seedIfNeeded();
   const url = new URL(request.url);
   const coverage = url.searchParams.get("coverage");
+  const coverageMarket = (url.searchParams.get("market") ?? "").trim().toUpperCase();
+  if (coverage === "1" && coverageMarket === "CN") return readCoverage(url, coverageMarket);
+  await ensureSchema();
+  await seedIfNeeded();
   const instruments = url.searchParams.get("instruments");
   const db = getRawDb();
 
@@ -185,71 +270,7 @@ export async function GET(request: Request) {
     return Response.json({ instruments: [...merged.values()], clearedMarkets: cleared.results.map((row) => row.key.slice("market_data_cleared:".length)) });
   }
 
-  if (coverage === "1") {
-    const rows = await db
-      .prepare(`SELECT i.id, i.symbol, i.name, i.market, i.timezone, i.price_precision AS pricePrecision,
-        c.timeframe, c.bar_count AS barCount, c.first_timestamp AS firstTimestamp,
-        c.last_timestamp AS lastTimestamp, c.adjustment_type AS adjustmentType, c.source
-        FROM instruments i
-        JOIN candle_coverage c ON c.instrument_id = i.id
-        ORDER BY i.market, i.symbol, c.timeframe`)
-      .all();
-    const page = Math.max(1, Number(url.searchParams.get("page") ?? 1));
-    const pageSize = Math.min(200, Math.max(20, Number(url.searchParams.get("pageSize") ?? 100)));
-    const query = (url.searchParams.get("q") ?? "").trim().toLowerCase();
-    const requestedMarket = (url.searchParams.get("market") ?? "").trim().toUpperCase();
-    const matchesMarket = (market: unknown) => {
-      const normalized = String(market ?? "").toUpperCase();
-      if (!requestedMarket) return true;
-      if (requestedMarket === "FX") return normalized === "FX" || normalized === "FOREX";
-      if (requestedMarket === "GOLD") return normalized === "GOLD" || normalized === "METAL";
-      return normalized === requestedMarket;
-    };
-    const allDatabaseRows = (rows.results as Array<Record<string, unknown>>).filter((item) => {
-      if (["CN", "A股"].includes(String(item.market ?? "").toUpperCase())) return false;
-      const expected = defaultAdjustmentTypeForMarket(String(item.market ?? ""));
-      return expected === "none" || String(item.adjustmentType ?? "") === expected;
-    });
-    const marketDatabaseRows = allDatabaseRows.filter((item) => matchesMarket(item.market));
-    const databaseRows = marketDatabaseRows.filter((item) =>
-      !query ||
-      String(item.id ?? "").toLowerCase().includes(query) ||
-      String(item.name ?? "").toLowerCase().includes(query) ||
-      String(item.source ?? "").toLowerCase().includes(query) ||
-      String(item.market ?? "").toLowerCase().includes(query) ||
-      String(item.timeframe ?? "").toLowerCase().includes(query));
-    const offset = (page - 1) * pageSize;
-    const databasePage = databaseRows.slice(offset, offset + pageSize);
-    const localOffset = Math.max(0, offset - databaseRows.length);
-    const localLimit = Math.max(0, pageSize - databasePage.length);
-    const includeLocalTdx = !requestedMarket || requestedMarket === "CN";
-    const local = localLimit && includeLocalTdx
-      ? await readLocalDataJson<{
-          coverage: Array<Record<string, unknown>>;
-          total: number;
-          summary: { instrumentCount: number; barCount: number; timeframes: string[] };
-        }>(`/coverage?offset=${localOffset}&limit=${localLimit}&q=${encodeURIComponent(query)}`)
-      : null;
-    const databaseBarCount = marketDatabaseRows.reduce((sum, item) => sum + Number(item.barCount ?? 0), 0);
-    const databaseHasNonSampleData = marketDatabaseRows.some((item) => (
-      Number(item.barCount ?? 0) > 0 && String(item.source ?? "") !== "sample"
-    ));
-    const databaseTimeframes = new Set<string>(
-      marketDatabaseRows
-        .map((item) => String(item.timeframe))
-        .filter((timeframe) => isSupportedTimeframe(timeframe)),
-    );
-    for (const timeframe of normalizeTimeframeCoverage(local?.summary.timeframes)) databaseTimeframes.add(timeframe);
-    return Response.json({
-      coverage: [...databasePage, ...(local?.coverage ?? [])],
-      total: databaseRows.length + Number(local?.total ?? 0),
-      summary: {
-        barCount: databaseBarCount + Number(local?.summary.barCount ?? 0),
-        timeframeCount: databaseTimeframes.size,
-        hasNonSampleData: databaseHasNonSampleData || Number(local?.summary.barCount ?? 0) > 0,
-      },
-    });
-  }
+  if (coverage === "1") return readCoverage(url, coverageMarket);
 
   const instrumentId = url.searchParams.get("instrument") ?? "600519.SH";
   let page;
