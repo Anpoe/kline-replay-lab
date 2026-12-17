@@ -336,6 +336,7 @@ import {
 } from "../lib/fxTrading";
 import {
   calculateTrainingReviewMetrics,
+  refreshReviewEvidence,
   type DeterministicReviewMetrics,
 } from "../lib/reviewMetrics";
 import { calculateRiskSizedQuantity, estimateStopLossRisk, inferRiskSizingSide } from "../lib/riskSizing";
@@ -1954,7 +1955,7 @@ export function TrainingWorkbench() {
   const [selectedDecisionId, setSelectedDecisionId] = useState("");
   const [selectedTradeId, setSelectedTradeId] = useState("");
   const [hiddenChartMarkers, setHiddenChartMarkers] = useState<readonly ChartMarkerCategory[]>(noHiddenChartMarkers);
-  const [reviewDecisionFocus, setReviewDecisionFocus] = useState({ id: '', nonce: 0 });
+  const [reviewDecisionFocus, setReviewDecisionFocus] = useState<{id: string; nonce: number; timestamp?: number; tradeId?: string; session?: string}>({ id: '', nonce: 0 });
   const [tradeLinkTarget, setTradeLinkTarget] = useState("");
   const [decisionTarget, setDecisionTarget] = useState<CandleContextTarget | null>(null);
   const [backfillAssociation, setBackfillAssociation] = useState<"associate" | "none">("associate");
@@ -2930,14 +2931,6 @@ export function TrainingWorkbench() {
   const reviewState = reviewedSession?.state ?? trainingState;
   const reviewTradeDecisionLinks = useMemo(() => decisionTradeLinksByPosition(reviewState.positions, reviewState.events, reviewState.decisionSubmissions),
     [reviewState.positions, reviewState.events, reviewState.decisionSubmissions]);
-  const reviewTradeCountByPlan = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const planIds of reviewTradeDecisionLinks.values()) {
-      for (const id of planIds) counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-    return counts;
-  }, [reviewTradeDecisionLinks]);
-  const reviewMetrics = reviewedSession ? reviewedSession.state.reviewMetrics : currentReviewMetrics;
   const reviewClosedPositions = reviewState.positions.filter((position) => position.status === "closed");
   const reviewRealizedPnl = reviewClosedPositions.reduce((sum, position) => sum + (position.realizedPnl ?? 0), 0);
   const reviewDividendIncome = cashDividendIncomeFromEvents(reviewState.events);
@@ -2984,8 +2977,13 @@ export function TrainingWorkbench() {
       const absoluteCursor = reviewedSession.state.cursor + (reviewedSession.state.dataIndexOffset ?? 0);
       cursorIndex = absoluteCursor - reviewPreviewSnapshot.dataIndexOffset;
     }
-    return cursorIndex >= 0 ? sourceBars.slice(0, Math.min(sourceBars.length, cursorIndex + 1)) : sourceBars;
+    return cursorIndex >= 0 ? sourceBars.slice(0, Math.min(sourceBars.length, cursorIndex + 1)) : [];
   }, [reviewPreviewSnapshot, reviewedSession, visibleBars]);
+  const reviewMetrics = useMemo(() => {
+    if (!reviewedSession) return currentReviewMetrics;
+    return refreshReviewEvidence(reviewedSession.state.reviewMetrics, reviewedSession.state, reviewPreviewBars);
+  }, [currentReviewMetrics, reviewedSession, reviewPreviewBars]);
+  const reviewFocusKey = reviewedSession?.session.id ?? sessionId;
   const reviewPreviewInstrument = reviewedSession
     ? reviewPreviewSnapshot?.instrument ?? {
         ...instrument,
@@ -12811,12 +12809,20 @@ export function TrainingWorkbench() {
         {view === "review" && (
           <section className="content-page review-page">
             <ReviewPanel
+              key={reviewFocusKey}
               title={reviewTitle}
+              bars={reviewPreviewBars}
+              positions={reviewState.positions}
+              actions={reviewPreviewCorporateActionMarkers}
+              events={reviewState.events}
+              spreadBps={reviewState.executionProfile.spreadBps}
+              chartError={reviewedSession ? reviewChartError : chartLoadError}
+              onPreview={(tradeId, timestamp) => setReviewDecisionFocus(previous => ({ id: "", nonce: previous.nonce + 1, timestamp, tradeId, session: reviewFocusKey }))}
               summary={reviewPanelSummary}
               hasReviewedSession={Boolean(reviewedSession)}
               resultWarning={reviewQuantityWarning}
               reviewMetrics={reviewMetrics}
-              metricsLoading={showCurrentReview && !currentReviewMetrics}
+              metricsLoading={reviewChartLoading || (showCurrentReview && !currentReviewMetrics)}
               timeframe={reviewedSession?.session.timeframe ?? timeframe}
               onOpenPatternFilters={openPatternFiltersPanel}
               onOpenSettings={() => openSettingsPanel()}
@@ -12848,24 +12854,25 @@ export function TrainingWorkbench() {
                 initialDrawings={reviewState.drawings}
                 tradeMarkers={reviewPreviewTradeMarkers}
                 decisionMarkers={reviewPreviewDecisionMarkers}
-                decisionRecords={reviewState.decisionSubmissions} selectedDecisionId={reviewDecisionFocus.id} focusNonce={reviewDecisionFocus.nonce}
+                evidenceTradeId={reviewDecisionFocus.session === reviewFocusKey ? reviewDecisionFocus.tradeId : undefined}
+                evidenceTime={reviewDecisionFocus.session === reviewFocusKey ? reviewDecisionFocus.timestamp : undefined}
+                decisionRecords={reviewState.decisionSubmissions}
+                selectedDecisionId={reviewDecisionFocus.session === reviewFocusKey ? reviewDecisionFocus.id : ""}
+                focusNonce={reviewDecisionFocus.nonce}
                 decisionTradeLinks={reviewTradeDecisionLinks}
-                onDecisionSelect={id => setReviewDecisionFocus(previous => ({ id, nonce: previous.nonce + 1 }))}
+                onTradeSelect={tradeId => setReviewDecisionFocus(previous => ({
+                  id: "", tradeId, session: reviewFocusKey, nonce: previous.nonce + 1,
+                }))}
+                onDecisionSelect={id => setReviewDecisionFocus(previous => ({
+                  id, session: reviewFocusKey, nonce: previous.nonce + 1,
+                  tradeId: previous.session === reviewFocusKey ? previous.tradeId : undefined,
+                }))}
                 hiddenChartMarkers={hiddenChartMarkers} onChartMarkersChange={setHiddenChartMarkers}
                 corporateActionMarkers={reviewPreviewCorporateActionMarkers}
                 corporateActionsError={reviewedSession ? reviewChartStateForSession?.corporateActionsError : corporateActionsError}
                 onCorporateActionSelect={setSelectedCorporateActionId}
                 loading={reviewedSession ? reviewChartLoading : loading}
                 error={reviewedSession ? reviewChartError : chartLoadError}
-              />
-              <DecisionHistory records={reviewState.decisionSubmissions} expanded
-                dateLabel={timestamp => formatDate(timestamp, reviewedSession?.session.timeframe ?? timeframe, reviewChartTimeZone)}
-                priceLabel={value => value.toFixed(instrument.pricePrecision)}
-                onLocate={record => setReviewDecisionFocus(previous => ({ id: record.id, nonce: previous.nonce + 1 }))}
-                linkedTrades={record => {
-                  const count = reviewTradeCountByPlan.get(record.id);
-                  return <span className="decision-history-linked">{count ? `已关联 ${count} 笔交易` : '尚未关联交易'}</span>;
-                }}
               />
               </div>
               <div className="review-module-stack">

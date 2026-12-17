@@ -1187,13 +1187,17 @@ type AnnotationEditor = {
   complete: (value: string | null) => void;
 };
 
-function syncDrawingVisibility(chart: Chart, hidden: readonly ChartMarkerCategory[], timeframe?: string, decisions?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string }) {
+function syncDrawingVisibility(chart: Chart, hidden: readonly ChartMarkerCategory[], timeframe?: string, decisions?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string; keepUnlinked?: boolean; linkedPlans?: ReadonlySet<string> }) {
   for (const overlay of chart.getOverlays({ groupId: USER_DRAWING_GROUP })) {
     if (overlay.currentStep !== -1) continue;
     const periods = timeframe && readDrawingOptions(overlay.extendData).timeframes;
     const keys = drawingTradeKeys(overlay);
-    const hiddenPlan = keys.length ? !keys.includes(decisions?.selectedTradeKey ?? "") : decisions && overlay.name === "trainingPosition"
-      && !decisionDrawingPlanIds(overlay, decisions.records).some(id => decisions.selectedIds.includes(id));
+    let hiddenPlan = keys.length > 0 && !keys.includes(decisions?.selectedTradeKey ?? "");
+    if (!keys.length && decisions && overlay.name === "trainingPosition") {
+      const ids = decisionDrawingPlanIds(overlay, decisions.records);
+      hiddenPlan = !ids.some(id => decisions.selectedIds.includes(id))
+        && !(decisions.keepUnlinked && (!ids.length || ids.some(id => !decisions.linkedPlans?.has(id))));
+    }
     if (hiddenPlan || hidden.includes(drawingMarkerCategory(overlay.name)) || (Array.isArray(periods) && !periods.includes(timeframe!))) {
       if (!overlay.visible) continue;
       temporarilyHiddenDrawings.add(overlay);
@@ -1298,7 +1302,7 @@ export function KLineReplayChart({
   clearNonce,
   tradeMarkers: sourceTradeMarkers,
   decisionMarkers: sourceDecisionMarkers,
-  decisionContext,
+  decisionContext: sourceDecisionContext,
   drawingTradeSelection,
   decisionCards = EMPTY_MARKERS,
   corporateActionMarkers: sourceCorporateActionMarkers,
@@ -1355,7 +1359,7 @@ export function KLineReplayChart({
   clearNonce: number;
   tradeMarkers: TradeMarker[];
   decisionMarkers: DecisionMarker[];
-  decisionContext?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string; tradePlans?: TradePlans };
+  decisionContext?: { records: readonly DecisionRecord[]; selectedIds: readonly string[]; selectedTradeKey?: string; tradePlans?: TradePlans; keepUnlinked?: boolean };
   drawingTradeSelection?: DrawingTradeSelection;
   decisionCards?: DecisionChartCard[];
   corporateActionMarkers: CorporateActionMarker[];
@@ -1398,7 +1402,9 @@ export function KLineReplayChart({
     const marker = sourceTradeMarkers.find(item => item.id === id);
     if (marker) drawingTradeSelection.toggle(marker.tradeKey ?? marker.id);
   } : selectTrade, [drawingTradeSelection, selectTrade, sourceTradeMarkers]);
-  const links = useMemo(() => chartLinkIndex(drawings, decisionContext?.tradePlans), [drawings, decisionContext?.tradePlans]);
+  const links = useMemo(() => chartLinkIndex(drawings, sourceDecisionContext?.tradePlans), [drawings, sourceDecisionContext?.tradePlans]);
+  const decisionContext = useMemo(() => sourceDecisionContext?.keepUnlinked
+    ? { ...sourceDecisionContext, linkedPlans: links.linkedPlans } : sourceDecisionContext, [sourceDecisionContext, links]);
   const inspection = useMemo(() => {
     const plans = sourceDecisionMarkers.filter(plan => !links.linkedPlans.has(plan.id) || decisionContext?.selectedIds.includes(plan.id));
     const trades = sourceTradeMarkers.map(marker => {
@@ -1407,7 +1413,8 @@ export function KLineReplayChart({
       return linkBadge ? { ...marker, linkBadge } : marker;
     });
     return decisionTradeChartView(trades, plans, baseProtectionLines,
-    tradeSelectionMode ? undefined : inspectedTradeId, decisionContext?.selectedIds);
+      tradeSelectionMode ? undefined : inspectedTradeId,
+      decisionContext?.keepUnlinked ? plans.map(plan => plan.id) : decisionContext?.selectedIds);
   }, [links, drawingTradeSelection, sourceTradeMarkers, sourceDecisionMarkers, baseProtectionLines, tradeSelectionMode, inspectedTradeId, decisionContext]);
   const showPendingOrderLines = !inspectedTradeId && !hiddenChartMarkers.includes("pending");
   const showPositionLines = !inspectedTradeId && !hiddenChartMarkers.includes("positions");

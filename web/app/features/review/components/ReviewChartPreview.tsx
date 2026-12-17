@@ -51,6 +51,9 @@ type ReviewChartPreviewProps = {
   initialDrawings: PersistedDrawing[];
   tradeMarkers: TradeMarker[];
   decisionMarkers: DecisionMarker[];
+  evidenceTime?: number;
+  evidenceTradeId?: string;
+  onTradeSelect: (id?: string) => void;
   decisionRecords?: DecisionRecord[]; selectedDecisionId?: string; onDecisionSelect?: (id: string) => void; focusNonce?: number;
   decisionTradeLinks?: ReadonlyMap<string, readonly string[]>;
   hiddenChartMarkers: readonly ChartMarkerCategory[];
@@ -75,7 +78,7 @@ export function ReviewChartPreview({
   initialDrawings,
   tradeMarkers: sourceTradeMarkers,
   decisionMarkers,
-  decisionRecords = [], selectedDecisionId = '', onDecisionSelect = () => undefined, focusNonce,
+  evidenceTime, evidenceTradeId, onTradeSelect, decisionRecords = [], selectedDecisionId = '', onDecisionSelect = () => undefined, focusNonce,
   decisionTradeLinks,
   hiddenChartMarkers, onChartMarkersChange,
   corporateActionMarkers: sourceCorporateActionMarkers = [],
@@ -110,13 +113,18 @@ export function ReviewChartPreview({
     : sourceCorporateActionMarkers, [bars, selectedTimeframe, sourceCorporateActionMarkers]);
   const atrLegend = useMemo(() => atrSettings.enabled ? formatAtrLegend(atrSettings, bars, instrument.pricePrecision) : undefined,
     [atrSettings, bars, instrument.pricePrecision]);
-  const [selectedTradeId, setSelectedTradeId] = useState('');
-  const [tradeFocusNonce, setTradeFocusNonce] = useState(0);
-  const selectedIds = useMemo(() => selectedDecisionId ? [selectedDecisionId] : selectedTradeId ? decisionTradeLinks?.get(selectedTradeId) ?? [] : [], [decisionTradeLinks, selectedDecisionId, selectedTradeId]);
-  const selectedDecisions = decisionRecords.filter(record => selectedIds.includes(record.id) && record.barTimestamp <= cutoffTimestamp);
+  const selectedTradeId = evidenceTradeId && tradeMarkers.some(trade => trade.id === evidenceTradeId)
+    ? evidenceTradeId : undefined;
+  const evidenceBar = useMemo(() => evidenceTime == null ? undefined
+    : bars[findTimeframeViewCursor(bars, evidenceTime)], [bars, evidenceTime]);
+  const selectedIds = useMemo(() => {
+    const linked = selectedTradeId ? decisionTradeLinks?.get(selectedTradeId) ?? [] : [];
+    return selectedDecisionId && !linked.includes(selectedDecisionId) ? [...linked, selectedDecisionId] : linked;
+  }, [decisionTradeLinks, selectedDecisionId, selectedTradeId]);
+  const selectedDecisions = decisionRecords.filter(record => record.id === selectedDecisionId && record.barTimestamp <= cutoffTimestamp);
   const planChart = useMemo(() => decisionChartView(decisionRecords, bars, {
-    selectedIds, currentTimestamp: cutoffTimestamp, periodMs: timeframeLookbackMs(timeframe) ?? undefined,
-  }), [bars, cutoffTimestamp, decisionRecords, selectedIds, timeframe]);
+    selectedId: selectedDecisionId, currentTimestamp: cutoffTimestamp, periodMs: timeframeLookbackMs(timeframe) ?? undefined,
+  }), [bars, cutoffTimestamp, decisionRecords, selectedDecisionId, timeframe]);
   const [selectedCorporateActionId, setSelectedCorporateActionId] = useState("");
   const selectedCorporateAction = corporateActionMarkers.find(action => action.id === selectedCorporateActionId);
   const [drawingRequest, setDrawingRequest] = useState<DrawingRequest>(null);
@@ -265,18 +273,19 @@ export function ReviewChartPreview({
             clearNonce={clearNonce}
             tradeMarkers={tradeMarkers}
             decisionMarkers={decisionRecords.length ? planChart.markers : decisionMarkers}
-            decisionContext={{ records: decisionRecords, selectedIds, tradePlans: decisionTradeLinks, selectedTradeKey: selectedTradeId }}
-            onTradeSelect={id => { setSelectedTradeId(id); setTradeFocusNonce(value => value + 1); onDecisionSelect(''); }}
+            decisionContext={{ records: decisionRecords, selectedIds, tradePlans: decisionTradeLinks, selectedTradeKey: selectedTradeId, keepUnlinked: true }}
+            onTradeSelect={id => onTradeSelect(id)}
             decisionCards={selectedDecisions.map(record => ({ id: record.id, content: <DecisionDetails record={record} planLabel={planChart.markers.find(marker => marker.id === record.id)?.label}
               dateLabel={timestamp => new Date(timestamp).toLocaleString('zh-CN', { timeZone: displayTimezone, hour12: false })}
               priceLabel={price => price.toFixed(instrument.pricePrecision)}
-              onClose={() => { setSelectedTradeId(''); onDecisionSelect(''); }} onLocate={() => { setSelectedTradeId(''); onDecisionSelect(record.id); }} /> }))}
+              onClose={() => onDecisionSelect('')} onLocate={() => onDecisionSelect(record.id)} /> }))}
             corporateActionMarkers={corporateActionMarkers}
             protectionLines={planChart.protectionLines}
             hiddenChartMarkers={hiddenChartMarkers}
-            focusTimestamp={planChart.markers.find(marker => marker.id === selectedDecisionId)?.timestamp} focusNonce={selectedTradeId && !selectedDecisionId ? tradeFocusNonce : focusNonce}
-            onTradeInspectionClose={() => { setSelectedTradeId(""); onDecisionSelect(""); }}
-            focusTradeId={selectedTradeId || undefined}
+            focusTimestamp={evidenceBar?.timestamp ?? planChart.markers.find(marker => marker.id === selectedDecisionId)?.timestamp} focusNonce={focusNonce}
+            inspectedTradeId={selectedTradeId}
+            onTradeInspectionClose={() => onTradeSelect()}
+            focusTradeId={evidenceTime == null && !selectedDecisionId ? selectedTradeId : undefined}
             priceSelectionMode={null}
             drawings={chartDrawings}
             selectedDrawingId={selectedDrawingId}
@@ -284,7 +293,7 @@ export function ReviewChartPreview({
             hideDate={false}
             hidePrice={false}
             enableCandleContextMenu={false}
-      onDecisionSelect={id => { setSelectedTradeId(''); onDecisionSelect(id); }}
+            onDecisionSelect={onDecisionSelect}
       onCorporateActionSelect={(id) => {
         setSelectedCorporateActionId(id);
         onCorporateActionSelect(id);

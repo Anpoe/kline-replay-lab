@@ -64,9 +64,9 @@ test("ships the K-line training workbench instead of the starter", async () => {
   assert.match(workbench, /decision_deleted/);
   assert.match(workbench, /编辑事前决策/);
   assert.match(workbench, /DecisionLinkedTradeSummary/);
-  assert.match(workbench, /关联交易/);
   const decisionReview = await readFile(new URL("app/components/DecisionReview.tsx", root), "utf8");
   assert.match(workbench, /<DecisionTradeSummary/);
+  assert.match(decisionReview, /<span>关联交易<\/span>/);
   assert.match(decisionReview, /跳到交易/);
   assert.match(decisionReview, /title="跳到入场 K 线"/);
   assert.match(decisionReview, /title="跳到出场 K 线"/);
@@ -328,6 +328,9 @@ test("renders the review heading only inside the review feature", async () => {
 
   assert.doesNotMatch(reviewSection, /<div className="page-heading">/);
   assert.match(reviewPanel, /<div className="page-heading">/);
+  assert.match(reviewSection, /<ReviewChartPreview/);
+  assert.match(reviewSection, /decisionRecords=\{reviewState.decisionSubmissions\}/);
+  assert.doesNotMatch(reviewSection, /<DecisionHistory/);
 });
 
 test("keeps large review history responsive while preserving full-list access", async () => {

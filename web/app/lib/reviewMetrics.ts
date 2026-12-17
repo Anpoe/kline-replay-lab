@@ -25,7 +25,7 @@ function unitsAt(position: ReviewPosition, timestamp: number, actions: ReviewAct
   return { entryPrice: position.entryPrice * futureRatio, qty: position.qty / futureRatio, dividend };
 }
 
-export const REVIEW_METRICS_VERSION = "2026.10-v4";
+export const REVIEW_METRICS_VERSION = "2026.12-v5";
 
 export type ReviewCandle = {
   timestamp: number;
@@ -51,6 +51,7 @@ export type ReviewPosition = {
   entryFee?: number;
   exitFee?: number;
   totalFees?: number;
+  takeProfit?: number;
   initialRisk?: number;
   exitReason?: string;
   intrabarAmbiguous?: boolean;
@@ -142,7 +143,9 @@ function tradeMetric(
   const exitIndex = findBarIndex(bars, position.exitTimestamp);
   const evidenceComplete = entryIndex >= 0 && exitIndex >= entryIndex;
   const rangeStartIndex = entryIndex + (position.entryIntrabar ? 1 : 0);
-  const range = evidenceComplete ? bars.slice(rangeStartIndex, exitIndex + 1) : [];
+  // A protective fill can precede either extreme of its candle.
+  const protective = position.exitReason === "stop_loss" || position.exitReason === "take_profit";
+  const range = evidenceComplete ? bars.slice(rangeStartIndex, protective ? exitIndex : exitIndex + 1) : [];
   let mfe = 0;
   let mae = 0;
   let mfeTimestamp = position.entryTimestamp;
@@ -161,7 +164,7 @@ function tradeMetric(
     ) ?? 0) + units.dividend;
   };
 
-  if (evidenceComplete && position.entryIntrabar) {
+  if (evidenceComplete && position.entryIntrabar && (!protective || entryIndex < exitIndex)) {
     const entryClose = pnlAt(bars[entryIndex].close, bars[entryIndex].timestamp);
     if (entryClose > mfe) mfe = entryClose;
     if (entryClose < mae) mae = entryClose;
@@ -179,6 +182,16 @@ function tradeMetric(
     if (adverse < mae) {
       mae = adverse;
       maeTimestamp = bar.timestamp;
+    }
+  }
+
+  if (evidenceComplete && protective) {
+    const units = unitsAt(position, position.exitTimestamp, holdingActions);
+    const fill = accountPnl(units.entryPrice, position.exitPrice, units.qty, position.side, position.instrumentEconomics);
+    if (fill != null) {
+      const result = fill + units.dividend;
+      if (result > mfe) { mfe = result; mfeTimestamp = position.exitTimestamp; }
+      if (result < mae) { mae = result; maeTimestamp = position.exitTimestamp; }
     }
   }
 
@@ -306,6 +319,34 @@ function equityDrawdown(
   return { maxDrawdown, maxDrawdownPct, maxUnderwaterBars, peakTimestamp: drawdownPeakTimestamp, troughTimestamp };
 }
 
+function reviewActions(events: ReviewCorporateActionEvent[] = []) {
+  const seen = new Set<string>();
+  return events.flatMap(event => {
+    if (event.type !== CORPORATE_ACTION_APPLIED_EVENT_TYPE || !Number.isFinite(event.barTimestamp)) return [];
+    const id = String(event.payload?.eventId ?? "");
+    if (!id || seen.has(id)) return [];
+    const ratio = 1 + Number(event.payload?.bonusSharesPer10 ?? 0) / 10;
+    const cashPerShare = Number(event.payload?.cashPer10 ?? 0) / 10;
+    if (!Number.isFinite(ratio) || ratio < 1 || !Number.isFinite(cashPerShare) || cashPerShare < 0) return [];
+    seen.add(id);
+    return [{ timestamp: event.barTimestamp!, ratio, cashPerShare, positionIds: Array.isArray(event.payload?.positionIds) ? event.payload.positionIds.filter((value): value is string => typeof value === "string") : [] }];
+  }).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+// Older snapshots included the full protective exit candle. Keep their account totals intact.
+export function refreshReviewEvidence(saved: DeterministicReviewMetrics | undefined, state: TrainingReviewState, bars: ReviewCandle[]) {
+  if (!saved || saved.version === REVIEW_METRICS_VERSION) return saved;
+  const actions = reviewActions(state.events);
+  const positions = new Map(state.positions.map(p => [p.id, p]));
+  const trades = saved.trades.map(trade => {
+    if (trade.exitReason !== "stop_loss" && trade.exitReason !== "take_profit") return trade;
+    const position = positions.get(trade.positionId);
+    return (position && tradeMetric(position, bars, DEFAULT_HORIZONS, state.executionProfile.spreadBps, actions))
+      ?? { ...trade, evidenceComplete: false };
+  });
+  return { ...saved, trades, evidenceComplete: trades.every(t => t.evidenceComplete) };
+}
+
 export function calculateDeterministicReviewMetrics(input: {
   bars: ReviewCandle[];
   positions: ReviewPosition[];
@@ -321,17 +362,7 @@ export function calculateDeterministicReviewMetrics(input: {
     .map((value) => Math.max(1, Math.round(value)))
     .filter((value, index, values) => values.indexOf(value) === index)
     .sort((left, right) => left - right);
-  const seen = new Set<string>();
-  const actions = (input.corporateActionEvents ?? []).flatMap(event => {
-    if (event.type !== CORPORATE_ACTION_APPLIED_EVENT_TYPE || !Number.isFinite(event.barTimestamp)) return [];
-    const id = String(event.payload?.eventId ?? "");
-    if (!id || seen.has(id)) return [];
-    const ratio = 1 + Number(event.payload?.bonusSharesPer10 ?? 0) / 10;
-    const cashPerShare = Number(event.payload?.cashPer10 ?? 0) / 10;
-    if (!Number.isFinite(ratio) || ratio < 1 || !Number.isFinite(cashPerShare) || cashPerShare < 0) return [];
-    seen.add(id);
-    return [{ timestamp: event.barTimestamp!, ratio, cashPerShare, positionIds: Array.isArray(event.payload?.positionIds) ? event.payload.positionIds.filter((value): value is string => typeof value === "string") : [] }];
-  }).sort((a, b) => a.timestamp - b.timestamp);
+  const actions = reviewActions(input.corporateActionEvents);
   const trades = input.positions
     .map((position) => tradeMetric(position, bars, horizons, Math.max(0, finite(input.spreadBps)), actions))
     .filter((metric): metric is DeterministicTradeMetric => Boolean(metric))
