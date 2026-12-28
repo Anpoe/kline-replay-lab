@@ -6,13 +6,19 @@
 
 自选看盘统一进入实时模拟，可查看最新可用行情并直接模拟下单。四个市场的账户分别保存，外汇与黄金按手数、合约和保证金计算；历史回放训练继续独立运行。
 
+## 行情更新与经济事件
+
+在「设置 → 数据」开启每日启动或定时检查。使用通达信日线时，盘中先补历史，后台任务在收盘后再检查当天行情。电脑关机或后台任务停止期间无法拉取。主动暂停后可在数据页继续维护。
+
+「设置 → 图表与回放 → 经济事件」显示更新状态，可手动重试。日程来自 Forex Factory 本周日历和历史档案，全年数据来自 [forfac](https://github.com/janickfarrell/forfac)。当全年数据连续四天没有新公布值时，页面提示近期实际值不全。部分指标可从统计机构和央行的公告补齐，覆盖范围见[经济事件来源说明](经济事件来源说明.md)。未核实的数值保持空白，回放到公布时间后才显示实际值。
+
 ## MT4 连接
 
 在「设置 → 基本设置」的训练回收站下方开启「显示 MT4 面板」并保存，左侧即可进入「MT4」。连接同一台电脑上的 MT4 后，可查看终端行情、K 线、账户、持仓和历史档案，并发送下单、撤单、平仓及保护价修改。先登录模拟账户，按页面「连接设置」下载 EA 与配置，安装后验证连接并开启模拟交易。完整步骤见 [MT4 使用说明](web/public/mt4/使用说明.md)。
 
 实盘默认关闭，后续需要在 MT4 与训练营分别明确开启。历史回放训练继续使用独立的模拟账户。断线或执行结果未知时，请先在 MT4 核对，程序不会自动重复下单。
 
-> 当前版本：`v0.1.20`<br>
+> 当前版本：`v0.1.21`<br>
 > [下载最新版本（GitHub Releases）](https://github.com/Anpoe/kline-replay-lab/releases/latest)
 
 ## 给普通用户：三分钟开始使用
@@ -198,7 +204,7 @@ npm run verify
 生成正式发布包时请传入语义化版本号，例如：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File launcher\build-release.ps1 -ReleaseVersion 0.1.16
+powershell -ExecutionPolicy Bypass -File launcher\build-release.ps1 -ReleaseVersion 0.1.21
 ```
 
 开发时通常需要分别启动本地数据服务和 WebUI：

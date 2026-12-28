@@ -1,4 +1,4 @@
-import type { DecisionPlanValue } from './decisionPlan.ts';
+import { answeredCount, planQuestions, type DecisionPlanValue } from './decisionPlan.ts';
 import type { ProtectionLine } from './tradeProtection.ts';
 import { positionPointIndices } from './positionDrawing.ts';
 
@@ -66,7 +66,7 @@ export function decisionChartView(records: readonly DecisionRecord[], bars: { ti
   return { markers, protectionLines };
 }
 export function hasDecisionPlanContent(value: DecisionPlanValue) {
-  return Boolean([value.marketState, value.location, value.stop, value.target, value.note].some(v => v.trim()) || value.reasons.some(v => v.trim()));
+  return (value.template === "nine" && answeredCount(value) > 0) || Boolean([value.marketState, value.location, value.stop, value.target, value.note].some(v => v.trim()) || value.reasons.some(v => v.trim()));
 }
 export function validateDecisionPlan(value: DecisionPlanValue): DecisionPlanValue {
   if (!hasDecisionPlanContent(value)) throw new Error('决策内容为空，请先填写计划。');
@@ -76,6 +76,10 @@ export function validateDecisionPlan(value: DecisionPlanValue): DecisionPlanValu
   return { ...value, reasons: [...value.reasons] };
 }
 export function decisionPlanStatus(value: DecisionPlanValue) {
+  if (value.template === "nine") {
+    const count = answeredCount(value);
+    return count === planQuestions.length ? "计划已填写" : `已回答 ${count} / ${planQuestions.length} 题`;
+  }
   if (new Set(value.reasons.filter(v => v.trim())).size < 2) return '再找一个独立理由';
   if (!value.marketState.trim() || !value.location.trim()) return '待补市场 / 位置';
   if (!value.stop.trim() || !value.target.trim()) return '待补止损 / 目标';
@@ -125,7 +129,8 @@ export function createEmptyDecisionPlan(): DecisionPlanValue {
   return { marketState: '', location: '', reasons: [], stop: '', target: '', note: '' };
 }
 export function draftAfterDecisionSaved(current: DecisionPlanValue, submitted: DecisionPlanValue): DecisionPlanValue {
-  const same = current.marketState === submitted.marketState && current.location === submitted.location
+  const same = current.template === submitted.template && JSON.stringify(current.answers) === JSON.stringify(submitted.answers)
+    && current.marketState === submitted.marketState && current.location === submitted.location
     && current.stop === submitted.stop && current.target === submitted.target && current.note === submitted.note
     && JSON.stringify(current.reasons) === JSON.stringify(submitted.reasons);
   return same ? createEmptyDecisionPlan() : current;

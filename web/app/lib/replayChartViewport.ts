@@ -93,6 +93,13 @@ export function restoreReplayChartAnchor(chart: Chart, paneId: string, anchor: N
   if (!width || !bars.length || anchor.timestamp < bars[0].timestamp || anchor.timestamp > bars.at(-1)!.timestamp) return false;
   const pixel = chart.convertToPixel({ timestamp: anchor.timestamp }, { paneId });
   if (Array.isArray(pixel) || pixel.x == null) return false;
-  chart.scrollByDistance(anchor.fraction * width - pixel.x, 0);
+  // Continuous drawing locks gestures, including programmatic scrolling.
+  const locked = !chart.isScrollEnabled();
+  try {
+    if (locked) chart.setScrollEnabled(true);
+    chart.scrollByDistance(anchor.fraction * width - pixel.x, 0);
+  } finally {
+    if (locked) chart.setScrollEnabled(false);
+  }
   return true;
 }

@@ -228,7 +228,7 @@ export function ProviderSettingsPanel({ searchQuery = "" }: { searchQuery?: stri
 
       {matchesSection("启动自动更新 每日启动自动检查更新 A股 美股 外汇 黄金") && (<article data-provider-section="0" className="provider-setting-card auto-update-setting-card">
         <div className="provider-setting-title">
-          <div><RefreshCw size={17} /><span><strong>每日启动自动检查更新</strong><SettingsHelp label="启动自动更新说明"><span>只处理已经存在历史数据的市场</span><span>启动后先检查 A 股、美股和外汇的最新已收盘数据；已经是最新就跳过，不会为没有历史数据的市场创建初始化任务。</span></SettingsHelp></span></div>
+          <div><RefreshCw size={17} /><span><strong>每日启动自动检查更新</strong><SettingsHelp label="启动自动更新说明"><span>只处理已经存在历史数据的市场</span><span>启动后检查已收盘的行情。通达信日线在盘中补齐历史后，后台任务会在收盘后再检查当天行情。</span></SettingsHelp></span></div>
           <button
             type="button"
             className="indicator-switch"
@@ -249,7 +249,7 @@ export function ProviderSettingsPanel({ searchQuery = "" }: { searchQuery?: stri
 
       {matchesSection("定时更新 每日定时检查更新 每日检查时间 系统时间 A股 美股 外汇 黄金") && (<article data-provider-section="1" className="provider-setting-card auto-update-setting-card">
         <div className="provider-setting-title">
-          <div><Clock size={17} /><span><strong>每日定时检查更新</strong><SettingsHelp label="定时更新说明"><span>错过时间启动时会立即检查</span><span>后台任务会在每天到达此时间后检查 A 股、美股和外汇；软件在此时间之后启动则立即执行，全天只执行一次。</span></SettingsHelp></span></div>
+          <div><Clock size={17} /><span><strong>每日定时检查更新</strong><SettingsHelp label="定时更新说明"><span>错过时间启动时会立即检查</span><span>每天按系统时间检查已有行情。通达信日线若在收盘前完成检查，后台任务会在收盘后补查。</span></SettingsHelp></span></div>
           <button
             type="button"
             className="indicator-switch"

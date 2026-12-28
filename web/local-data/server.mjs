@@ -307,6 +307,7 @@ const server = http.createServer(async (request, response) => {
         maintenanceTask: await store.startCnMaintenance({
           mode: payload.mode,
           token: payload.token,
+          automatic: payload.automatic === true,
           repairDays: payload.repairDays,
         }),
       });

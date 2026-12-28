@@ -36,7 +36,7 @@ test('recreating a replay restores the zoom and the same candle at its previous 
     assert.equal(readReplayChartPeriod('session', 'EURUSD.FX'), '5m');
     assert.equal(readReplayChartPeriod('different-session', 'EURUSD.FX'), null);
     const moves = [];
-    const recreated = { ...previous, convertToPixel: () => ({ x: 317 }), scrollByDistance: distance => moves.push(distance) };
+    const recreated = { ...previous, isScrollEnabled: () => true, convertToPixel: () => ({ x: 317 }), scrollByDistance: distance => moves.push(distance) };
     assert.equal(restoreReplayChartAnchor(recreated, 'candle_pane', saved.anchor), true);
     assert.deepEqual(moves, [106]);
     assert.equal(restoreReplayChartAnchor(recreated, 'candle_pane', { ...saved.anchor, timestamp: 0 }), false);
@@ -100,4 +100,24 @@ test('open trades end at revealed data and gaps use candle counts instead of ela
   assert.equal(aggregated.from, 0); assert.equal(aggregated.to, 2); assert.ok(aggregated.min < 80);
   assert.equal(tradeViewportPlacement([], { entryTimestamp: 1, entryPrice: 1 }, 500, 16), null);
   assert.equal(tradeViewportPlacement(bars, { entryTimestamp: 2000000, entryPrice: 1 }, 500, 16), null);
+});
+
+test('a refreshed chart restores the historical candle while continuous drawing keeps scrolling locked', () => {
+  let enabled = false;
+  let x = -7600;
+  const chart = {
+    getSize: () => ({ width: 1000 }),
+    getDataList: () => [1, 2, 3, 4].map(timestamp => ({ timestamp })),
+    convertToPixel: ({ timestamp }) => { assert.equal(timestamp, 2); return { x }; },
+    isScrollEnabled: () => enabled,
+    setScrollEnabled: value => { enabled = value; },
+    scrollByDistance: distance => { if (enabled) x += distance; },
+  };
+  const anchor = { timestamp: 2, fraction: 0.4 };
+  assert.equal(restoreReplayChartAnchor(chart, 'candle_pane', anchor), true);
+  assert.equal(x, 400);
+  assert.equal(enabled, false);
+  chart.scrollByDistance = () => { throw Error('disposed'); };
+  assert.throws(() => restoreReplayChartAnchor(chart, 'candle_pane', anchor), /disposed/);
+  assert.equal(enabled, false);
 });

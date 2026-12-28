@@ -1286,6 +1286,7 @@ export function KLineReplayChart({
   calendarClock,
   calendarServerOffset,
   liveUpdates = false,
+  followNewBars = true,
   bars,
   volumeSourceBars,
   dataIndexOffset,
@@ -1343,6 +1344,7 @@ export function KLineReplayChart({
   calendarClock?: number | null;
   calendarServerOffset?: number;
   liveUpdates?: boolean;
+  followNewBars?: boolean;
   bars: KLineData[];
   volumeSourceBars?: readonly KLineData[];
   dataIndexOffset: number;
@@ -2255,11 +2257,9 @@ export function KLineReplayChart({
     preservedBarSpaceRef.current = barSpaceBeforeUpdate;
     const previouslyApplied = appliedBarsRef.current;
     const previousLastTimestamp = previouslyApplied.at(-1)?.timestamp;
-    const visibleBefore = chart.getVisibleRange();
-    const anchorIndex = Math.max(0, Math.min(previouslyApplied.length - 1, Math.floor((visibleBefore.from + visibleBefore.to) / 2)));
-    const anchorTimestamp = previouslyApplied[anchorIndex]?.timestamp;
-    const anchorPoint = anchorTimestamp == null ? undefined : chart.convertToPixel({ timestamp: anchorTimestamp }, { paneId: PRICE_INDICATOR_PANE });
-    const anchorX = (Array.isArray(anchorPoint) ? anchorPoint[0] : anchorPoint)?.x;
+    const anchor = !followLatestRef.current && previouslyApplied.length
+      ? captureChartViewport(chart, PRICE_INDICATOR_PANE, shiftPercentRef.current, false)?.anchor
+      : undefined;
     const rebased = previouslyApplied.length > 0 && bars.length > 0 && previouslyApplied[0].timestamp !== bars[0].timestamp;
     const rebaseDrawingIndexes = () => {
       if (!rebased) return;
@@ -2270,16 +2270,16 @@ export function KLineReplayChart({
       }));
     };
     const restoreViewport = () => {
-      // A new current candle returns to the handle; same-bar quotes preserve manual panning.
-      if (!focusTimestamp && bars.length && previousLastTimestamp !== bars.at(-1)?.timestamp) followLatestRef.current = true;
+      // Replay follows each step. Observation keeps a manually selected range.
+      if (followNewBars && !focusTimestamp && bars.length && previousLastTimestamp !== bars.at(-1)?.timestamp) followLatestRef.current = true;
       if (followLatestRef.current) { alignViewport(chart); return; }
-      if (anchorTimestamp == null || anchorX == null || !bars.some(bar => bar.timestamp === anchorTimestamp)) return;
-      const nextPoint = chart.convertToPixel({ timestamp: anchorTimestamp }, { paneId: PRICE_INDICATOR_PANE });
-      const nextX = (Array.isArray(nextPoint) ? nextPoint[0] : nextPoint)?.x;
-      if (nextX == null) return;
+      if (!anchor) return;
       applyingViewportRef.current = true;
-      chart.scrollByDistance(anchorX - nextX, 0);
-      applyingViewportRef.current = false;
+      try {
+        restoreReplayChartAnchor(chart, PRICE_INDICATOR_PANE, anchor);
+      } finally {
+        applyingViewportRef.current = false;
+      }
     };
     const updates = incrementalBarUpdates(previouslyApplied, bars);
     if (updates?.length === 0) return;
@@ -2308,7 +2308,7 @@ export function KLineReplayChart({
       chart.setBarSpace(barSpaceBeforeUpdate);
       rebaseDrawingIndexes(); restoreViewport();
     });
-  }, [alignViewport, bars, focusTimestamp, liveUpdates, onHistoryRange]);
+  }, [alignViewport, bars, focusTimestamp, followNewBars, liveUpdates, onHistoryRange]);
 
   useEffect(() => {
     movingAverageSettingsRef.current = movingAverageSettings;

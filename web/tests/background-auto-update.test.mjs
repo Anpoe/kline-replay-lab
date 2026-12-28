@@ -36,6 +36,79 @@ function createFakeFetch(routes) {
   return { fetchImpl, calls };
 }
 
+test("盘中通达信补齐昨日后等待收盘，重启不重复扫，收盘后只再更新 A 股", async () => {
+  let clock = "2026-12-28T06:30Z";
+  const settings = { enabled: true, scheduledEnabled: true, scheduledTime: "18:00" };
+  const { fetchImpl, calls } = createFakeFetch({
+    "GET /api/data-auto-update": { settings },
+    "POST /api/data-auto-update": ({ calls }) => {
+      const body = calls.at(-1).body;
+      if (body.action === "claim") {
+        settings.lastCheckDate = body.date;
+        return { shouldRun: true };
+      }
+      settings.lastStatus = body.status;
+      settings.lastMessage = body.message;
+      return { completed: true };
+    },
+    "GET /api/data-auto-update?scope=existing": { markets: {
+      CN: { existing: true, needsUpdate: true }, US: { existing: true, needsUpdate: true },
+    } },
+    "POST /api/data-jobs/market/sync": { run: { status: "completed" } },
+    "POST /api/cn-maintenance": { maintenanceTask: { id: "tdx" } },
+    "GET /api/cn-maintenance": ({ count }) => ({ maintenanceTask: {
+      id: "tdx", status: "completed", kind: "tdx-realtime-daily-maintenance",
+      dates: [count === 1 ? "20261225" : "20261228"], writeCompleted: true,
+    } }),
+  });
+  const run = () => createBackgroundAutoUpdateRunner({ fetchImpl, now: () => new Date(clock), timeZone: "Asia/Shanghai" }).runIfDue();
+  assert.equal((await run()).status, "deferred");
+  assert.match(settings.lastMessage, /收盘/);
+  assert.equal((await run()).claimed, false);
+  clock = "2026-12-28T07:06Z";
+  assert.equal((await run()).status, "completed");
+  const starts = calls.filter(c => c.key === "POST /api/cn-maintenance");
+  assert.equal(starts.length, 2);
+  assert.ok(starts.every(c => c.body.automatic));
+  assert.equal(calls.filter(c => c.key === "POST /api/data-jobs/market/sync").length, 1);
+});
+
+test("通达信持续推进时不超时，收盘后未收到目标日日线先重试，再明确显示缺失", async () => {
+  let recheck = false;
+  const { fetchImpl } = createFakeFetch({
+    "GET /api/data-auto-update": { settings: { enabled: true } },
+    "POST /api/data-auto-update": { shouldRun: true },
+    "GET /api/data-auto-update?scope=existing": { markets: { CN: { existing: true, needsUpdate: true } } },
+    "POST /api/cn-maintenance": { maintenanceTask: { id: "tdx" } },
+    "GET /api/cn-maintenance": ({ count }) => ({ maintenanceTask: {
+      id: "tdx", kind: "tdx-realtime-daily-maintenance", dates: ["20261228"],
+      status: count > 905 ? "completed" : "running", nextInstrumentIndex: count,
+      progress: { targetBars: 0 }, recheck,
+    } }),
+  });
+  const runner = createBackgroundAutoUpdateRunner({ fetchImpl, now: () => new Date("2026-12-28T08:00Z"), sleep: async () => {} });
+  const first = await runner.runIfDue();
+  assert.equal(first.status, "failed");
+  assert.match(first.failures[0], /未收到/);
+  recheck = true;
+  const second = await runner.runIfDue();
+  assert.deepEqual(second.updated, []);
+  assert.match(second.skipped[0], /休市/);
+});
+
+for (const task of [null, { id: "replacement", status: "completed" }, { mode: "repair", status: "completed" }]) {
+  test("任务缺失、被替换或仅为缺口修复不能算作增量成功 " + JSON.stringify(task), async () => {
+    const { fetchImpl } = createFakeFetch({
+      "GET /api/data-auto-update": { settings: { enabled: true } },
+      "POST /api/data-auto-update": { shouldRun: true },
+      "GET /api/data-auto-update?scope=existing": { markets: { CN: { existing: true, needsUpdate: true } } },
+      "POST /api/cn-maintenance": { maintenanceTask: { id: "expected" } },
+      "GET /api/cn-maintenance": { maintenanceTask: task },
+    });
+    assert.equal((await createBackgroundAutoUpdateRunner({ fetchImpl }).runIfDue()).status, "failed");
+  });
+}
+
 for (const failure of ["network", 502, 503, 504]) for (const recoveredStatus of ["running", "completed", "paused"]) {
   test(`美股批次 ${failure} 中断后读取原任务并尊重 ${recoveredStatus} 状态`, async () => {
     const { fetchImpl, calls } = createFakeFetch({

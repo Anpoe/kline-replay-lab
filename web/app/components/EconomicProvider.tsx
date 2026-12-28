@@ -57,7 +57,9 @@ export function EconomicProvider({ filter, children }: { filter: EconomicFilter;
       const time = Date.now();
       setUpdates(cached);
       setChecked(time);
-      setStatus(result.headers.get("X-Calendar-Partial") === "1" ? "部分来源更新失败" : "已更新");
+      setStatus(result.headers.get("X-Calendar-Actuals-Stale") === "1"
+        ? "近期实际值不全，将自动重试"
+        : result.headers.get("X-Calendar-Partial") === "1" ? "部分来源更新失败" : "已更新");
       try {
         localStorage.setItem(cacheKey, JSON.stringify(cached));
         localStorage.setItem(cacheKey + "-time", String(time));

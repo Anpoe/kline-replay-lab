@@ -302,6 +302,7 @@ export class TdxLocalStore {
       try {
         this.maintenanceTask = JSON.parse(await readFile(this.maintenanceTaskFile, "utf8"));
         if (["running", "queued"].includes(this.maintenanceTask.status)) {
+          this.maintenanceTask.interrupted = true;
           this.maintenanceTask.status = "paused";
           this.maintenanceTask.message = "本地服务上次退出，维护任务已安全暂停；继续时会重新连接数据源。";
           this.maintenanceTask.updatedAt = now();
@@ -448,7 +449,7 @@ export class TdxLocalStore {
     return changed;
   }
 
-  async startCnMaintenance({ mode = "incremental", repairDays = 30, token } = {}) {
+  async startCnMaintenance({ mode = "incremental", repairDays = 30, token, automatic = false } = {}) {
     if (!["incremental", "repair"].includes(mode)) throw new Error("不支持的 A 股维护模式");
     if (this.maintenanceRunning || ["queued", "running"].includes(this.maintenanceTask?.status)) {
       throw new Error("已有 A 股维护任务正在运行");
@@ -476,6 +477,20 @@ export class TdxLocalStore {
         : latestClosedRealtimeDate(this.nowProvider, "compact")
       : null;
     const historicalWindow = nativeRealtime ? null : closedCnDateWindow(this.nowProvider, days, "compact");
+    let recheck = false;
+    if (automatic && nativeRealtime) {
+      const previous = this.maintenanceTask;
+      if (previous?.status === "paused" && !previous.interrupted) {
+        throw new Error("维护已暂停，请到数据页继续维护");
+      }
+      if (previous?.kind === "tdx-realtime-daily-maintenance" && realtimeDate
+        && previous.dates?.at(-1) === realtimeDate) {
+        if (previous.status === "failed" || (previous.interrupted && previous.status === "paused")) {
+          return this.resumeCnMaintenance(token);
+        }
+        recheck = previous.status === "completed" && previous.progress?.targetBars === 0;
+      }
+    }
     const dates = nativeRealtime
       ? realtimeDate ? [realtimeDate] : []
       : mode === "incremental" && tushareMaintenance
@@ -493,6 +508,7 @@ export class TdxLocalStore {
       mode,
       status: "queued",
       deferred: false,
+      recheck,
       writeCompleted: false,
       message: dates.length
         ? tushareMaintenance
@@ -521,6 +537,7 @@ export class TdxLocalStore {
         missingRows: 0,
         processedInstruments: 0,
         totalInstruments,
+        ...(nativeRealtime && supportsHistoricalBars ? { targetBars: 0 } : {}),
         skippedInstruments: 0,
       },
       nextInstrumentIndex: 0,
@@ -579,6 +596,7 @@ export class TdxLocalStore {
       throw new Error("继续缺口修复前，请先完成日线数据源配置");
     }
     this.maintenanceTask.status = "queued";
+    this.maintenanceTask.interrupted = false;
     this.maintenanceTask.error = null;
     this.maintenanceTask.message = "维护任务已恢复。";
     await this.persistMaintenanceTask();
@@ -874,6 +892,9 @@ export class TdxLocalStore {
               continue;
             }
             this.maintenanceTask.progress.acceptedRows += 1;
+            if (timestamp === targetTimestamp && this.maintenanceTask.progress.targetBars != null) {
+              this.maintenanceTask.progress.targetBars += 1;
+            }
             const key = `${instrument.id}:${timestamp}`;
             const overlay = existingOverlay.get(key);
             const current = overlay ?? base.get(timestamp);

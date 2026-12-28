@@ -5,14 +5,14 @@ import { createRequire } from 'node:module';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
-import { decisionPlanScore } from '../app/lib/decisionPlan.ts';
+import { decisionPlanScore, planQuestions } from '../app/lib/decisionPlan.ts';
 
 const source=readFileSync(new URL('../app/components/DecisionReview.tsx',import.meta.url),'utf8');
 const parsed=ts.createSourceFile('review.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
 const body=parsed.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='DecisionDetails').getText(parsed).replace(/^export /,'');
 const code=ts.transpileModule(body+'\nreturn DecisionDetails;',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX}}).outputText;
 const noop=()=>null;
-const Details=new Function('require','exports','decisionPlanScore','Pencil','Trash2','X',code)(createRequire(import.meta.url),{},decisionPlanScore,noop,noop,noop);
+const Details=new Function('require','exports','decisionPlanScore','planQuestions','Pencil','Trash2','X',code)(createRequire(import.meta.url),{},decisionPlanScore,planQuestions,noop,noop,noop);
 const record={id:'one',barTimestamp:1000,submittedAt:'2026-11-16T08:30:00.000Z',referencePrice:100,decision:{marketState:'反转尝试',location:'关键突破位',reasons:['顺势'],stop:'90',target:'120',note:'原计划说明'}};
 const props={record,dateLabel:()=> '计划时间',priceLabel:String,onLocate:noop,onEdit:noop,onDelete:noop,onClose:noop,linkedTrades:createElement('div',{className:'trade-details'},'关联交易明细')};
 
@@ -37,4 +37,12 @@ test('chart popup uses its marker plan number beside creation time and keeps the
   assert.doesNotMatch(html,/计划时间/);
   const missing=renderToStaticMarkup(createElement(Details,{...props,record:{...record,submittedAt:''}}));
   assert.match(missing,/创建 时间未知/);assert.doesNotMatch(missing,/Invalid Date/);
+});
+
+test('九问区分问题与答案，跳过空项并保留原题号',()=>{
+  const decision={...record.decision,answers:['下跌','','不做多','','','','','','打破原防守位后再重新评估入场条件']};
+  const html=renderToStaticMarkup(createElement(Details,{...props,record:{...record,decision}}));
+  assert.match(html,/<dt><span>1<\/span>市场方向<\/dt><dd>下跌<\/dd>/);
+  assert.doesNotMatch(html,/市场节奏/);
+  assert.match(html,/long-answer"><dt><span>9<\/span>何时重新制定预案/);
 });

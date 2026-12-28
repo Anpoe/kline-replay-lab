@@ -1388,6 +1388,18 @@ button { color: inherit; }
 .decision-chart-card-head span { color: #d4af5a; font-size: 9px; letter-spacing: .14em; }
 .decision-chart-card-head strong { font-size: 12px; }
 .decision-chart-card-head button { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 20px; line-height: 1; }
+.decision-chart-tags:empty { display: none; }
+.decision-answers { container-type: inline-size; margin: 10px 0 0; font-size: 12px; line-height: 1.55; }
+.decision-answers > div { display: grid; grid-template-columns: 9.25em minmax(0, 1fr); gap: 4px 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.decision-answers .long-answer dt { grid-column: 1 / -1; }
+.decision-answers dt { display: flex; align-items: baseline; gap: 7px; color: var(--muted); }
+.decision-answers dt span { flex: none; width: 1.5em; text-align: center; font-size: 11px; font-weight: 600; color: var(--accent-strong); background: var(--accent-soft); border-radius: 4px; }
+.decision-answers dd { margin: 0; color: var(--text); font-weight: 550; overflow-wrap: anywhere; white-space: pre-wrap; }
+.decision-answers .long-answer dd { grid-column: 1 / -1; padding-left: 24px; line-height: 1.7; font-weight: 400; }
+@container (max-width: 215px) {
+  .decision-answers > div { grid-template-columns: minmax(0, 1fr); }
+  .decision-answers dd { padding-left: 24px; }
+}
 .decision-chart-tags, .decision-history-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 10px; }
 .decision-chart-tags span, .decision-history-tags span { color: #e1c57f; background: rgba(241, 200, 106, .09); border: 1px solid rgba(241, 200, 106, .18); border-radius: 99px; padding: 4px 6px; font-size: 9px; }
 .decision-chart-levels { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-top: 10px; }

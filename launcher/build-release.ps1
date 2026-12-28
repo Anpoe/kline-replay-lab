@@ -130,6 +130,7 @@ try {
     Copy-Item -LiteralPath $nativeExecutableForRelease -Destination (Join-Path $stageRoot 'KLineTrainingCamp.ControlPanel.exe') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot '启动本地网页版.bat') -Destination (Join-Path $stageRoot '启动本地网页版.bat') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot 'README.md') -Destination (Join-Path $stageRoot 'README.md') -Force
+    Copy-Item -LiteralPath (Join-Path $projectRoot '经济事件来源说明.md') -Destination (Join-Path $stageRoot '经济事件来源说明.md') -Force
     Copy-Item -LiteralPath $nodePath -Destination (Join-Path $stageRuntime 'node.exe') -Force
 
     $nodeDirectory = Split-Path -Parent $nodePath

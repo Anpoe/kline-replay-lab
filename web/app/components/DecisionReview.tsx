@@ -1,7 +1,7 @@
 'use client';
 import type { ReactNode } from 'react';
 import { Link2, Pencil, Trash2, X } from 'lucide-react';
-import { decisionPlanScore } from '../lib/decisionPlan';
+import { decisionPlanScore, planQuestions } from '../lib/decisionPlan';
 import type { DecisionRecord } from '../lib/decisionWorkflow';
 
 export type DecisionTradeView = {
@@ -57,7 +57,18 @@ export function DecisionDetails({ record, planLabel, dateLabel, priceLabel, hide
       {onClose && <button type="button" aria-label="关闭决策卡" onClick={onClose}><X size={16} /></button>}</div>
     <div className="decision-chart-tags">{!history && linkedTradeCount > 0 && <span className="decision-linked-tag">已关联交易</span>}{[value.marketState, value.location, ...value.reasons].filter(Boolean).map((text, i) => <span key={i}>{text}</span>)}</div>
     {history && <div className="decision-chart-levels"><span>参考价<strong>{hidePrice ? '已隐藏' : priceLabel(record.referencePrice)}</strong></span><span>失效 / 止损<strong>{hidePrice ? '已隐藏' : value.stop || '未填写'}</strong></span><span>第一目标<strong>{hidePrice ? '已隐藏' : value.target || '未填写'}</strong></span></div>}
-    {history && linkedTrades}{(history || value.note) && <p>{value.note || '没有填写计划说明'}</p>}
+    {history && linkedTrades}
+    {value.answers?.some(answer => answer.trim()) && <dl className="decision-answers" aria-label="交易九问">
+      {planQuestions.map(({ label }, i) => {
+        const answer = value.answers?.[i]?.trim();
+        if (!answer) return null;
+        return <div key={label} className={answer.length > 12 ? "long-answer" : undefined}>
+          <dt><span>{i + 1}</span>{label}</dt>
+          <dd>{answer}</dd>
+        </div>;
+      })}
+    </dl>}
+    {((history && !value.answers?.some(a => a.trim())) || value.note) && <p>{value.note || '没有填写计划说明'}</p>}
     {history && (onEdit || onDelete) && <div className="decision-chart-actions">{onEdit && <button type="button" className="ghost-button" onClick={onEdit}><Pencil size={14} />编辑</button>}{onDelete && <button type="button" className="danger-button" onClick={onDelete}><Trash2 size={14} />删除</button>}</div>}
   </article>;
 }

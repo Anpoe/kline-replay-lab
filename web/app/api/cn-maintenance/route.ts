@@ -23,6 +23,7 @@ async function updateMaintenance(request: Request) {
   const payload = (await request.json()) as {
     action?: "start" | "pause" | "resume";
     mode?: "incremental" | "repair";
+    automatic?: boolean;
     repairDays?: number;
   };
   const action = payload.action ?? "start";
@@ -38,6 +39,7 @@ async function updateMaintenance(request: Request) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         mode: payload.mode,
+        automatic: payload.automatic === true,
         repairDays: payload.repairDays,
         token: secrets.tushareToken ?? null,
       }),

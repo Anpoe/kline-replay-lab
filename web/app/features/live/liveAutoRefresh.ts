@@ -4,7 +4,7 @@ export type AutoUpdateCompletionSnapshot = {
 };
 
 /**
- * Returns true only when a later successful/partial background run is observed.
+ * A deferred close can also have written earlier bars or other markets.
  * An undefined previous value means the caller is establishing its baseline.
  */
 export function shouldRefreshLivePricesAfterAutoUpdate(
@@ -17,5 +17,5 @@ export function shouldRefreshLivePricesAfterAutoUpdate(
   if (previousFinishedAt === undefined || nextFinishedAt === null || nextFinishedAt === previousFinishedAt) {
     return false;
   }
-  return current?.lastStatus === "completed" || current?.lastStatus === "partial";
+  return current?.lastStatus === "completed" || current?.lastStatus === "partial" || current?.lastStatus === "deferred";
 }

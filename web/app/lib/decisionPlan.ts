@@ -1,4 +1,30 @@
-export type DecisionPlanValue = { marketState: string; location: string; reasons: string[]; stop: string; target: string; note: string };
+export const planQuestions: { label: string; choices?: string[]; hint?: string }[] = [
+  { label: "市场方向", choices: ["上涨", "下跌", "震荡"] },
+  { label: "市场节奏", choices: ["强", "次强", "弱", "不明确"] },
+  { label: "一定不要做什么", hint: "例如，不做空" },
+  { label: "交易计划", hint: "例如，等价格回踩支撑位后做多" },
+  { label: "在哪里做", hint: "例如，攻防一体位" },
+  { label: "等待什么信号", hint: "填写入场条件" },
+  { label: "用多少仓位", hint: "填写比例或手数" },
+  { label: "怎么离场", hint: "填写离场规则" },
+  { label: "何时重新制定预案", hint: "例如，打破防守位" },
+];
+
+export type PlanTemplateFields = { template?: "classic" | "nine"; answers?: string[] };
+export function normalizeTemplate(raw: { template?: unknown; answers?: unknown }): PlanTemplateFields {
+  const answers = raw.answers;
+  return {
+    ...(raw.template === "nine" || raw.template === "classic" ? { template: raw.template } : {}),
+    ...(Array.isArray(answers) ? { answers: planQuestions.map((_, i) =>
+      typeof answers[i] === "string" ? answers[i].slice(0, 400) : "") } : {}),
+  };
+}
+
+export function answeredCount(value: PlanTemplateFields) {
+  return planQuestions.filter((_, i) => value.answers?.[i]?.trim()).length;
+}
+
+export type DecisionPlanValue = PlanTemplateFields & { marketState: string; location: string; reasons: string[]; stop: string; target: string; note: string };
 export const defaultDecisionReasonTags = ["顺势", "关键位置", "突破回踩", "失败突破", "二次入场", "信号K确认"];
 export function mergeLegacyDecisionReasonTags(shared: readonly string[], legacy: readonly string[], deleted: readonly string[]) {
   const hidden = new Set(deleted);
@@ -31,5 +57,6 @@ export function mergeSavedDecisionReasonTags(incoming: Record<string, unknown>, 
   return { ...incoming, reasonTags, customReasonTags: reasonTags.filter(tag => !defaultDecisionReasonTags.includes(tag)), deletedReasonTags };
 }
 export function decisionPlanScore(value: DecisionPlanValue) {
+  if (value.template === "nine") return Math.round(100 * answeredCount(value) / planQuestions.length);
   return [value.marketState, value.location, value.stop, value.target].filter(Boolean).length * 15 + Math.min(new Set(value.reasons).size, 2) * 20;
 }

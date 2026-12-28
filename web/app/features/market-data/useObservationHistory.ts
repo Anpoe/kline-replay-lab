@@ -28,8 +28,9 @@ export function useObservationHistory(enabled: boolean, instrumentId: string, ti
   const active = enabled && state?.identity === key ? state : undefined;
   useEffect(() => {
     history.setContext(enabled ? { instrumentId, timeframe, live: true } : null, seed);
-    return () => history.dispose();
   }, [enabled, history, instrumentId, timeframe, seed]);
+  useEffect(() => () => history.dispose(), [history]);
+  useEffect(() => { if (enabled) history.update(seed); }, [enabled, history, seed]);
   const onRange = useCallback((range: { before: boolean; after: boolean }) => {
     if (range.before) void history.extend('before');
   }, [history]);

@@ -166,7 +166,7 @@ for (const mode of ['new','edit','backfill']) test(`saving a ${mode} decision cl
   assert.deepEqual(context.decision,createEmptyDecisionPlan());
   assert.equal(context.selectedDecisionId,'','successful save clears the linked-plan selection for the next draft');
   assert.equal(context.decisionSubmissions.find(item=>item.id===(mode==='edit'?'saved':'new-plan')).decision.note,'本次计划');
-  assert.equal(Boolean(context.advanced),mode==='new');
+  assert.equal(Boolean(context.advanced),false);
   if(mode!=='new')assert.equal(context.decisionDraftBeforeBackfill,null);
 });
 
@@ -265,4 +265,12 @@ test('trading while backfilling validates the preserved current plan rather than
   new Function('context',`with(context){${queueCode}}`)(context).queueOpenOrder('buy',{orderType:'limit',triggerPrice:100});
   assert.equal(rejections[0][0].code,'invalid_protective_level');
   assert.equal(rejections[0][1].stopLoss,105);
+});
+
+test('空决策不会保存或推进回放',()=>{
+  const context={editingDecisionId:'',decisionTarget:null,decision:createEmptyDecisionPlan(),
+    bars:[{timestamp:1000,close:100}],cursor:0,validateDecisionPlan,
+    setSaveState(message){context.message=message;},revealNext(){assert.fail('禁止推进');}};
+  new Function('context',`with(context){${submitCode}}`)(context).submitDecision();
+  assert.match(context.message,/为空/);
 });

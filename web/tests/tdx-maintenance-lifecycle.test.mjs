@@ -58,6 +58,37 @@ async function fixture(t, fetchDailyBars, count = 2) {
 
 const settled = store => until(() => store.getCnMaintenanceTask(), task => task && !['queued', 'running'].includes(task.status) && !store.maintenanceRunning);
 
+test('target-day coverage distinguishes stale responses from unchanged closed bars', async t => {
+  let stale = true;
+  const { store } = await fixture(t, async () => [bar(stale ? before : target)], 1);
+  for (const [recheck, bars] of [[false, 0], [true, 1], [false, 1]]) {
+    await store.startCnMaintenance({ automatic: true });
+    const task = await settled(store);
+    assert.equal(task.recheck, recheck);
+    assert.equal(task.progress.targetBars, bars);
+    stale = false;
+  }
+});
+
+test('automatic daily retry resumes only the failed target, never a manual pause', async t => {
+  const calls = [];
+  const { store } = await fixture(t, async id => {
+    calls.push(id);
+    if (calls.length === 2) throw new Error('fixture outage');
+    return [bar()];
+  });
+  const { id } = await store.startCnMaintenance({ automatic: true });
+  assert.equal((await settled(store)).status, 'failed');
+  assert.equal((await store.startCnMaintenance({ automatic: true })).id, id);
+  assert.equal((await settled(store)).status, 'completed');
+  assert.deepEqual(calls, ['000001.SZ', '000002.SZ', '000002.SZ']);
+  await store.startCnMaintenance();
+  await store.pauseCnMaintenance();
+  await settled(store);
+  await assert.rejects(store.startCnMaintenance({ automatic: true }), /暂停/);
+  assert.equal(store.getCnMaintenanceTask().status, 'paused');
+});
+
 for (const mode of ['incremental', 'repair']) {
   test(`TDX ${mode} rolls back coverage and counters when a symbol write fails midway`, async t => {
     const f = await fixture(t, async () => [bar(before - 86_400_000), bar()], 1);

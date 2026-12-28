@@ -1,4 +1,5 @@
 import { randomUUID as defaultRandomUUID } from "node:crypto";
+import { latestClosedCnDate, latestClosedRealtimeDate } from "./cn-maintenance.mjs";
 
 const DEFAULT_WEB_ORIGIN = "http://127.0.0.1:3101";
 const CN_POLL_LIMIT = 900;
@@ -208,11 +209,18 @@ export function createBackgroundAutoUpdateRunner({
     attempts,
     intervalMs,
     timeoutMessage,
+    progress,
   }) {
+    let lastProgress = 0;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       assertLease();
       const value = await read();
       if (isDone(value)) return value;
+      const next = progress?.(value);
+      if (next > lastProgress) {
+        lastProgress = next;
+        attempt = 0;
+      }
       await sleep(intervalMs);
     }
     throw new Error(timeoutMessage);
@@ -230,11 +238,13 @@ export function createBackgroundAutoUpdateRunner({
   }
 
   async function startCnUpdate() {
+    let taskId;
     try {
-      await requestJson("/api/cn-maintenance", {
+      const started = await requestJson("/api/cn-maintenance", {
         method: "POST",
-        body: JSON.stringify({ action: "start", mode: "incremental" }),
+        body: JSON.stringify({ action: "start", mode: "incremental", automatic: true }),
       });
+      taskId = started?.maintenanceTask?.id;
     } catch (error) {
       if (!/正在运行/.test(errorMessage(error))) throw error;
     }
@@ -242,7 +252,11 @@ export function createBackgroundAutoUpdateRunner({
       () => requestJson("/api/cn-maintenance"),
       (payload) => {
         const task = payload?.maintenanceTask;
-        if (!task || task.status === "completed") return true;
+        if (!task || (taskId && task.id !== taskId) || task.mode === "repair") {
+          throw new Error("无法确认 A 股每日增量任务，请到数据页查看进度");
+        }
+        taskId ??= task.id;
+        if (task.status === "completed") return true;
         if (task.status === "failed" || task.status === "paused") {
           throw new Error(task.error ?? task.message ?? "A 股自动更新未完成");
         }
@@ -250,14 +264,25 @@ export function createBackgroundAutoUpdateRunner({
       },
       {
         attempts: CN_POLL_LIMIT,
+        progress: payload => payload.maintenanceTask.nextInstrumentIndex,
         intervalMs: 900,
         timeoutMessage: "A 股自动更新等待超时，请到数据页查看任务状态",
       },
     );
-    return {
-      deferred: payload?.maintenanceTask?.deferred === true,
-      task: payload?.maintenanceTask ?? null,
-    };
+    const task = payload.maintenanceTask;
+    // Native historical bars can finish yesterday's catch-up before today's
+    // close. The target is fixed at task creation, even if it ran past 15:00.
+    const historical = task.kind === "tdx-realtime-daily-maintenance";
+    if (task.deferred === true || (historical && (
+      !latestClosedRealtimeDate(now) || task.dates?.at(-1) !== latestClosedCnDate(now, "compact")
+    ))) return "deferred";
+    // TDX has no holiday calendar. Retry a delayed publication once, without
+    // continuously scanning every instrument on a weekday exchange holiday.
+    if (historical && task.progress?.targetBars === 0) {
+      if (task.recheck) return "no-target-bars";
+      throw new Error("未收到目标日的通达信日线，已有行情已保留");
+    }
+    return "completed";
   }
 
   async function runUsUpdate() {
@@ -387,6 +412,11 @@ export function createBackgroundAutoUpdateRunner({
     }
 
     const localDate = localDateInTimeZone(now(), timeZone);
+    const waitingForClose = settings.lastStatus === "deferred" && settings.lastCheckDate === localDate;
+    if (waitingForClose && !latestClosedRealtimeDate(now)) {
+      updateState({ phase: "deferred", localDate, message: state.lastMessage });
+      return { claimed: false, reason: "waiting-for-close" };
+    }
     updateState({ localDate, message: `正在申请 ${localDate} 的自动更新任务` });
     const runToken = randomUUID();
     const claim = await requestJson("/api/data-auto-update", {
@@ -434,7 +464,8 @@ export function createBackgroundAutoUpdateRunner({
     try {
       assertLease();
       const check = await requestJson("/api/data-auto-update?scope=existing");
-      const markets = asObject(check.markets);
+      // Only CN can be deferred. Other markets already succeeded on that run.
+      const markets = waitingForClose ? { CN: check.markets.CN } : asObject(check.markets);
       const cn = asObject(markets.CN);
       const us = asObject(markets.US);
       const fx = asObject(markets.FX);
@@ -443,14 +474,17 @@ export function createBackgroundAutoUpdateRunner({
       if (cn.needsUpdate) {
         try {
           setMarket("CN", "正在执行 A 股每日增量");
-          const cnUpdate = await startCnUpdate();
-          if (cnUpdate.deferred) deferredMarkets.push("A股（尚未收市，等待收盘后重试）");
+          const result = await startCnUpdate();
+          if (result === "deferred") deferredMarkets.push("A股（收盘后自动补查当日日线）");
+          else if (result === "no-target-bars") skipped.push("A股（补查仍无目标日日线，可能休市或发布延迟，可在数据页重试）");
           else updated.push("A股");
         } catch (error) {
           const message = `A股：${errorMessage(error)}`;
           failures.push(message);
           log("error", message, { market: "CN" });
         }
+      } else if (cn.configured === false) {
+        failures.push(`A股：${cn.reason ?? "暂时无法检查本地行情"}`);
       } else if (cn.existing) {
         skipped.push(`A股（${cn.reason ?? "无需更新"}）`);
       }
@@ -504,10 +538,10 @@ export function createBackgroundAutoUpdateRunner({
       const status = failures.length
         ? (updated.length ? "partial" : "failed")
         : deferredMarkets.length
-          ? (updated.length ? "partial" : "deferred")
+          ? "deferred"
           : "completed";
       const message = [
-        updated.length ? `已更新：${updated.join("、")}` : "没有需要拉取的新数据",
+        updated.length ? `已更新：${updated.join("、")}` : deferredMarkets.length || failures.length ? "" : "没有需要拉取的新数据",
         skipped.length ? `已跳过：${skipped.join("；")}` : "",
         deferredMarkets.length ? `待收盘重试：${deferredMarkets.join("；")}` : "",
         failures.length ? `失败：${failures.join("；")}` : "",

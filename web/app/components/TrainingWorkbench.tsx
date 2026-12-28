@@ -101,7 +101,7 @@ import { DecisionDetails, DecisionHistory, DecisionTradePicker, DecisionTradeSum
 import { ChartMarkerFilter } from "./ChartMarkerFilter";
 import { drawingMarkerCategory, noHiddenChartMarkers, type ChartMarkerCategory } from "../lib/chartMarkerVisibility.mjs";
 import { DECISION_TRADE_UNLINKED, decisionTradeLinksByPosition, decisionChartView, commitDecisionRecord, ensureProtectiveDecisionRecord, decisionProtectionMatches, decisionForEntry, hasDecisionPlanContent, draftAfterDecisionSaved, decisionProtectionFromDrawings, updateDecisionRecord, withoutDecisionPositions, removeDecisionRecord, validateDecisionPlan, normalizeDecisionTag, latestEntryDecisionRecord, renameDecisionReason, type DecisionRecord } from "../lib/decisionWorkflow";
-import { decisionPlanScore, updateDeletedDecisionReasonTags, type DecisionPlanValue, type DecisionReasonTagChanges } from "../lib/decisionPlan";
+import { normalizeTemplate, decisionPlanScore, updateDeletedDecisionReasonTags, type DecisionPlanValue, type DecisionReasonTagChanges } from "../lib/decisionPlan";
 import { ChartIndicatorEditor } from "./ChartIndicatorEditor";
 import { ChartIndicatorMenu } from "./ChartIndicatorMenu";
 import { EmaOrderMenu, useEmaOrderDraft } from "./EmaOrderMenu";
@@ -1268,6 +1268,7 @@ function normalizePersistedDecision(value: unknown): Decision | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const raw = value as Partial<Decision>;
   return {
+    ...normalizeTemplate(raw),
     marketState: typeof raw.marketState === "string" ? raw.marketState : "",
     location: typeof raw.location === "string" ? raw.location : "",
     reasons: Array.isArray(raw.reasons) ? raw.reasons.filter((reason): reason is string => typeof reason === "string") : [],
@@ -2217,9 +2218,7 @@ export function TrainingWorkbench() {
       : timeframeBucketKey(timestamp, chartTimeframe as SupportedTimeframe, instrument.timezone);
   }, [chartTimeframe, timeframe, instrument.id, instrument.market, instrument.timezone]);
   const chartTrainingInteractive = showingCanonicalChart || Boolean(chartStepBucketKey);
-  const chartDrawings = useMemo(() => showingCanonicalChart ? drawings
-    : drawings.map(drawing => remapReplayDrawingPoints(drawing, bars, chartBars, snapshotDataIndexOffset)),
-  [bars, chartBars, drawings, showingCanonicalChart, snapshotDataIndexOffset]);
+  const chartDrawingInteractive = liveMode || chartTrainingInteractive;
   const alternateChartBarsAt = useCallback((cursor: number) => {
     const currentBar = bars[cursor];
     if (!currentBar) return [];
@@ -2263,6 +2262,12 @@ export function TrainingWorkbench() {
   const observationHistory = useObservationHistory(
     !loading && (liveMode), instrumentId, chartTimeframe, chartBars,
   );
+  const drawingBars = liveMode ? observationHistory.bars : chartBars;
+  const drawingOffset = liveMode ? 0 : snapshotDataIndexOffset;
+  const projectDrawings = liveMode || !showingCanonicalChart;
+  const chartDrawings = useMemo(() => projectDrawings
+    ? drawings.map(drawing => remapReplayDrawingPoints(drawing, bars, drawingBars, drawingOffset))
+    : drawings, [bars, drawingBars, drawingOffset, drawings, projectDrawings]);
   const selectedPatternPresetDraft = patternPresetDrafts.find((preset) => (
     preset.id === selectedPatternPresetId && isPatternPresetAvailable(preset)
   )) ?? patternPresetDrafts.find(isPatternPresetAvailable);
@@ -6701,6 +6706,38 @@ export function TrainingWorkbench() {
     throw new Error("美股最新日线同步等待超时，请到数据页查看任务状态");
   };
 
+  // Quote refreshes may finish after a period change. Read the current view
+  // without re-entering loadBars, which starts a new observation session.
+  const refreshObservationRef = useRef<((session: string, quote: LiveMarketResult) => Promise<void>) | null>(null);
+  useEffect(() => {
+    if (!liveMode || loading || !trainingReady || chartViewLoading) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    refreshObservationRef.current = async (session, quote) => {
+      if (session !== sessionId || quote.instrumentId !== instrumentId) return;
+      const read = async (period: string) => {
+        const page = await loadObservationPage<{ candles: KLineData[] }>(instrumentId, period, signal);
+        if (!page.candles.length) throw new Error("行情暂时无法更新，请稍后重试。");
+        return page.candles;
+      };
+      try {
+        const base = read(timeframe);
+        const [canonical, displayed] = await Promise.all([base, chartTimeframe === timeframe ? base : read(chartTimeframe)]);
+        if (signal.aborted) return;
+        setBars(canonical);
+        setCursor(canonical.length - 1);
+        setChartBars(displayed);
+        setObservationFetchedAt(Date.now());
+        setLiveContext(current => current && current.instrumentId === instrumentId
+          ? { ...current, timestamp: quote.timestamp, close: quote.close, changePct: quote.changePct } : current);
+        setChartViewError("");
+      } catch {
+        if (!signal.aborted) setChartViewError("行情更新失败，已保留当前图表。重新切回窗口可重试。");
+      }
+    };
+    return () => { controller.abort(); refreshObservationRef.current = null; };
+  }, [chartTimeframe, chartViewLoading, instrumentId, liveMode, loading, sessionId, timeframe, trainingReady]);
+
   const refreshLivePortfolioPrices = async (options: { ensureMarketData?: boolean; includePortfolios?: boolean } = {}) => {
     if (livePriceRefreshRunningRef.current) return;
     if (liveAccountCommandRunningRef.current) return;
@@ -7404,9 +7441,7 @@ export function TrainingWorkbench() {
             close: price.close,
             ...(dailyChangePct === null ? {} : { changePct: dailyChangePct }),
           };
-          setLiveContext(updated);
-          liveRequestRef.current = updated;
-          setLoadNonce((value) => value + 1);
+          await refreshObservationRef.current?.(sessionId, updated);
         }
       }
       setLivePriceRefreshedAt(Date.now());
@@ -8021,8 +8056,7 @@ export function TrainingWorkbench() {
   };
 
   const updateDecision = (field: keyof Decision, value: string | string[]) => {
-    const nextDecision = { ...decision, [field]: value } as Decision;
-    setDecision(nextDecision);
+    setDecision(previous => ({ ...previous, [field]: value }));
     setSaveState("决策草稿已更新");
   };
 
@@ -8313,15 +8347,6 @@ export function TrainingWorkbench() {
     const targetCursor = backfillTarget?.dataIndex ?? cursor;
     const targetBar = bars[targetCursor] ?? currentBar;
     if (!targetBar) return;
-    if (!hasDecisionContent(decision)) {
-      if (editingSubmission || backfillTarget) {
-        setSaveState("决策内容为空 · 未保存");
-        return;
-      }
-      setSaveState("未填写决策 · 仅揭示下一根");
-      revealNext();
-      return;
-    }
     try { validateDecisionPlan(decision); } catch (error) { setSaveState(error instanceof Error ? error.message : "决策未保存，请检查内容"); return; }
     if (editingSubmission) {
       const nextDecision: Decision = {
@@ -8386,8 +8411,7 @@ export function TrainingWorkbench() {
       return;
     }
     setDecision(current => draftAfterDecisionSaved(current, submission.decision));
-    setSaveState("决策已提交");
-    revealNext();
+    setSaveState("决策已保存");
   };
 
   const inspectSession = (session: TrainingSession, openReview = false) => {
@@ -8516,8 +8540,8 @@ export function TrainingWorkbench() {
   };
 
   const handleChartDrawingsChange = (nextDrawings: PersistedDrawing[]) => {
-    if (showingCanonicalChart) { handleDrawingsChange(nextDrawings); return; }
-    handleDrawingsChange(remapReplayDrawingEdits(nextDrawings, drawings, chartDrawings, chartBars, bars, snapshotDataIndexOffset));
+    if (!projectDrawings) { handleDrawingsChange(nextDrawings); return; }
+    handleDrawingsChange(remapReplayDrawingEdits(nextDrawings, drawings, chartDrawings, drawingBars, bars, drawingOffset));
   };
 
   const beginDrawing = (tool: DrawingTool) => {
@@ -10522,8 +10546,8 @@ export function TrainingWorkbench() {
     timeframePrevious: { enabled: view === "replay" && !loading && !chartViewLoading && currentAvailableTimeframes.length > 1, run: () => changeShortcutTimeframe(-1) },
     timeframeNext: { enabled: view === "replay" && !loading && !chartViewLoading && currentAvailableTimeframes.length > 1, run: () => changeShortcutTimeframe(1) },
     indicators: { enabled: view === "replay" && !loading, run: () => setIndicatorMenuOpen(open => !open) },
-    drawingTrend: { enabled: view === "replay" && chartTrainingInteractive && !loading && !trashPreview, run: () => beginDrawing(allDrawingTools.find(tool => tool.name === "segment")!) },
-    drawingPosition: { enabled: view === "replay" && chartTrainingInteractive && !loading && !trashPreview, run: () => beginDrawing(trainingPositionTool) },
+    drawingTrend: { enabled: view === "replay" && chartDrawingInteractive && !loading && !trashPreview, run: () => beginDrawing(allDrawingTools.find(tool => tool.name === "segment")!) },
+    drawingPosition: { enabled: view === "replay" && chartDrawingInteractive && !loading && !trashPreview, run: () => beginDrawing(trainingPositionTool) },
     drawingCursor: { enabled: view === "replay", run: () => { setDrawingRequest(null); setDrawingTextTool(null); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); } },
     drawingUndo: { enabled: view === "replay" && !trashPreview && drawingUndoStack.length > 0, run: undoDrawing },
     drawingRedo: { enabled: view === "replay" && !trashPreview && drawingRedoStack.length > 0, run: redoDrawing },
@@ -11486,7 +11510,7 @@ export function TrainingWorkbench() {
                 </div>}
                 {dockCollapsed && <div className="quick-order-host" ref={setQuickOrderHost} />}
                 {desktopLayout && replayControls}
-                <ChartDrawingRail observing={!chartTrainingInteractive} cursorActive={!drawingRequest && !drawingTextTool && !protectionPriceSelection}
+                <ChartDrawingRail observing={!chartDrawingInteractive} cursorActive={!drawingRequest && !drawingTextTool && !protectionPriceSelection}
                   onCursor={() => { setDrawingRequest(null); setDrawingTextTool(null); setSelectedDrawingId(""); setDrawingGroupOpen(""); setProtectionPriceSelection(null); }}
                   activeTool={drawingRequest?.name} groupTools={groupDrawingTools} openGroup={drawingGroupOpen} onOpenGroup={setDrawingGroupOpen}
                   onSelectTool={beginDrawing} onGroupTool={(group, tool) => setGroupDrawingTools(current => ({ ...current, [group]: tool }))}
@@ -11531,7 +11555,8 @@ export function TrainingWorkbench() {
                       onTradeInspectionClose={exitTradeInspection}
                       tradeInspectionReturnLabel="回到训练"
                       onHistoryRange={observationHistory.onRange}
-                      dataIndexOffset={showingCanonicalChart ? chartDataIndexOffset : 0}
+                      followNewBars={!liveMode}
+                      dataIndexOffset={!liveMode && showingCanonicalChart ? chartDataIndexOffset : 0}
                       symbol={hideTaskInstrument ? "BLIND" : instrument.symbol}
                       timezone={activeChartTimeZone}
                       timeframe={chartTimeframe}
@@ -11540,10 +11565,10 @@ export function TrainingWorkbench() {
                       emaOrderBand={emaTrainingScope ? emaOrderBand : undefined}
                       macdSettings={macdSettings}
                       atrLegend={atrLegend}
-                      drawingRequest={chartTrainingInteractive ? drawingRequest : null} keepDrawing={keepDrawing}
+                      drawingRequest={chartDrawingInteractive ? drawingRequest : null} keepDrawing={keepDrawing}
                       replayViewportKey={sessionId && !liveMode && !trashPreview ? JSON.stringify([sessionId, instrument.id, chartTimeframe]) : undefined}
                       onDrawingCancel={() => setDrawingRequest(null)}
-                      onDrawingPreparationCancel={chartTrainingInteractive && drawingTextTool ? () => setDrawingTextTool(null) : undefined}
+                      onDrawingPreparationCancel={chartDrawingInteractive && drawingTextTool ? () => setDrawingTextTool(null) : undefined}
                       clearNonce={clearNonce}
                       tradeMarkers={tradeMarkers}
                       drawingTradeSelection={drawingPicker.selection}
@@ -11565,9 +11590,9 @@ export function TrainingWorkbench() {
                       hiddenChartMarkers={pickingDecisionTrade ? hiddenChartMarkers.filter(category => category !== "trades") : hiddenChartMarkers}
                       enableCandleContextMenu={chartTrainingInteractive && !pickingDecisionTrade}
                       priceSelectionMode={chartTrainingInteractive ? protectionPriceSelection : null}
-                      drawings={chartTrainingInteractive ? chartDrawings : []}
-                      selectedDrawingId={chartTrainingInteractive ? selectedDrawingId : ""}
-                      drawingsRestoreNonce={chartTrainingInteractive ? drawingsRestoreNonce : 0}
+                      drawings={chartDrawingInteractive ? chartDrawings : []}
+                      selectedDrawingId={chartDrawingInteractive ? selectedDrawingId : ""}
+                      drawingsRestoreNonce={chartDrawingInteractive ? drawingsRestoreNonce : 0}
                       hideDate={hideTaskDate}
                       hidePrice={hideTaskPrice}
                       onDecisionSelect={id => {
@@ -11622,8 +11647,8 @@ export function TrainingWorkbench() {
                           return moveProtectionLine({ id: `${position.id}:${kind}`, kind, price, timestamp: position.entryTimestamp, label: "持仓保护价", movable: true, source: "position", positionId, side: position.side }, price);
                         },
                       } : undefined}
-                      onDrawingsChange={chartTrainingInteractive ? handleChartDrawingsChange : ignoreDrawingsChange}
-                      onDrawingSelect={chartTrainingInteractive ? (id) => setSelectedDrawingId(id ?? "") : ignoreDrawingSelect}
+                      onDrawingsChange={chartDrawingInteractive ? handleChartDrawingsChange : ignoreDrawingsChange}
+                      onDrawingSelect={chartDrawingInteractive ? (id) => setSelectedDrawingId(id ?? "") : ignoreDrawingSelect}
                     />
                   )}
                   {(liveMode) && observationHistory.loading && <div className="price-selection-hint" role="status" ref={floatingBars["history-load"]}>正在读取历史 K 线…</div>}
@@ -11985,10 +12010,10 @@ export function TrainingWorkbench() {
               </div>
             </section>
 
-            <DecisionPlanCard collapsed={decisionCollapsed} onCollapsedChange={rememberDecisionCollapsed} reasonTagsState={reasonTagsState} onRetryReasonTags={retryReasonTags} panelRef={decisionPanelRef} value={decision} reasonTags={reasonTags}
+            <DecisionPlanCard editing={Boolean(editingDecisionId)} collapsed={decisionCollapsed} onCollapsedChange={rememberDecisionCollapsed} reasonTagsState={reasonTagsState} onRetryReasonTags={retryReasonTags} panelRef={decisionPanelRef} value={decision} reasonTags={reasonTags}
               onChange={changes => { for (const key of Object.keys(changes) as (keyof Decision)[]) { const value = changes[key]; if (value != null) updateDecision(key, value); } }}
               title={editingDecisionId ? "编辑事前决策" : decisionTarget ? "补写事前决策" : "事前决策卡"}
-              hint="先写计划，再揭示下一根" notice={editingDecisionId ? "修改后会替换原记录，并保留原 K 线绑定" : decisionTarget ? "仅补充记录，不回退行情，也不改变持仓" : undefined}
+              hint="保存后停留在当前 K 线" notice={editingDecisionId ? "修改后会替换原记录，并保留原 K 线绑定" : decisionTarget ? "仅补充记录，不回退行情，也不改变持仓" : undefined}
               reasonEditor={{ mode: reasonTagActionMode, onMode: setReasonTagActionMode, editingTag: editingReasonTag, editingValue: editingReasonInput,
                 onStartEdit: startEditReasonTag, onEditValue: setEditingReasonInput, onSaveEdit: saveReasonTagEdit, onCancelEdit: cancelEditReasonTag,
                 customValue: customReasonInput, onCustomValue: setCustomReasonInput, onAdd: addCustomReasonTag, onDelete: deleteReasonTag }}
@@ -11997,7 +12022,7 @@ export function TrainingWorkbench() {
               hasPosition={drawings.some(drawing => drawing.name === "trainingPosition")}
               submitDisabled={trainingComplete && !decisionTarget} onSubmit={submitDecision}
               onDelete={editingDecisionId ? () => { const record = decisionSubmissions.find(item => item.id === editingDecisionId); if (record) deleteDecision(record); } : undefined}
-              submitLabel={editingDecisionId ? "保存编辑" : decisionTarget ? backfillCandidates.length && backfillAssociation === "associate" ? "保存并关联" : "只保存计划" : trainingComplete ? "训练已结束" : "提交决策并揭示下一根"}
+              submitLabel={editingDecisionId ? "保存编辑" : decisionTarget ? backfillCandidates.length && backfillAssociation === "associate" ? "保存并关联" : "只保存计划" : trainingComplete ? "训练已结束" : "保存决策"}
               history={<DecisionHistory records={decisionSubmissions.filter(item => !currentBar || item.barTimestamp <= currentBar.timestamp)}
                 dateLabel={timestamp => hideTaskDate ? '已保存 K 线' : formatDate(timestamp, timeframe, activeChartTimeZone)}
                 priceLabel={value => value.toFixed(instrument.pricePrecision)} hidePrice={hideTaskPrice}

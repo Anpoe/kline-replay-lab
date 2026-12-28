@@ -56,3 +56,9 @@ test('事前决策卡收起后只显示展开入口，再展开保留草稿', ()
   assert.match(render(false), /收起事前决策卡/);
   assert.match(render(false), /等待回调/);
 });
+
+test('九问交易计划使用文本框并保留旧选项', () => {
+  const value = { ...props.value, template: 'nine', answers: ['上涨', '次强', '', '回踩做多'] };
+  const html = renderToStaticMarkup(createElement(exports.DecisionPlanCard, { ...props, value }));
+  assert.match(html, /<input[^>]*aria-label="交易计划"[^>]*value="回踩做多"/);
+});

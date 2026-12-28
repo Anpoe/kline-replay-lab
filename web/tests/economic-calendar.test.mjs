@@ -10,7 +10,97 @@ import {
   weekly,
 } from "../app/lib/economicCalendar.ts";
 import data from "../app/lib/economicHistory.json" with { type: "json" };
+import { refreshCalendar } from "../app/api/economic-calendar/feeds.ts";
 const rows = fromHistory(data);
+
+const table = (...rows) => "<table>" + rows.map(row =>
+  "<tr>" + row.map(cell => "<td>" + cell + "</td>").join("") + "</tr>").join("") + "</table>";
+const ukCpi = "Release date: 16 December 2026 " + table(
+  ["", "CPI 12-month rate (%)", "CPI 1-month rate (%)"],
+  ["", "October 2026", "November 2026", "November 2025", "November 2026"],
+  ["CPI All items", "3.6", "3.6", "-0.2", "-0.3"],
+  ["CPI exc food, energy, alcohol and tobacco (core CPI)", "2.8", "2.8", "-0.2", "-0.2"]);
+
+test("a frozen CSV and a live schedule cannot hide stale actuals or prevent official backfill", async () => {
+  const now = Date.parse("2027-01-22T09:00Z");
+  const result = await refreshCalendar(async url => {
+    if (url.endsWith(".csv")) return new Response("header\nTue Dec 1 2026,10:00,EUR,High,CPI Flash Estimate y/y,3.7%");
+    if (url.endsWith(".json")) return Response.json([
+      { title: "Retail Sales y/y", country: "JPY", date: "2027-01-20T23:50Z", impact: "Low", previous: "1%" },
+      ...["CPI y/y", "Core CPI y/y"].map(title => ({ title, country: "GBP", date: "2027-01-20T07:00Z", impact: "High" })),
+      ...["Final CPI y/y", "Final Core CPI y/y"].map(title => ({ title, country: "EUR", date: "2027-01-19T10:00Z", impact: "Medium" })),
+    ]);
+    if (url.endsWith("/consumerpriceinflation/december2026")) return new Response(ukCpi
+      .replace("16 December 2026", "20 January 2027").replace("November 2026", "December 2026"));
+    if (url.endsWith("2-19012027-ap")) return new Response("Euro indicators 19 January 2027 " + table(
+      ["Euro area inflation rate (%), selected aggregates"], ["", "Annual rate", "Monthly rate"],
+      ["All-items HICP", "1000", "3.7", "-0.6"], ["energy, food, alcohol &amp; tobacco", "720", "2.4", "-0.7"]));
+    throw new Error("offline");
+  }, now);
+  assert.ok(result.partial);
+  assert.ok(result.stale);
+  const value = (currency, name) => result.rows.findLast(r => r.currency === currency && r.name === name && r.time <= now)?.value;
+  assert.equal(value("GBP", "Core CPI y/y"), "2.8%");
+  assert.equal(value("EUR", "Final CPI y/y"), "3.7%");
+  assert.equal(value("EUR", "Final Core CPI y/y"), "2.4%");
+  assert.equal(value("JPY", "Retail Sales y/y"), "");
+  const i = result.rows.findIndex(r => r.currency === "GBP" && r.name === "CPI y/y" && r.value === "3.6%");
+  assert.equal(details(result.rows, i, result.rows[i].time - 1).actual, null);
+});
+
+test("dated UK releases reject the wrong publication day or reference month", async () => {
+  const time = Date.parse("2026-12-16T07:00Z");
+  const input = [{ time, currency: "GBP", name: "CPI y/y", value: "" }];
+  for (const html of [ukCpi.replace("16 December", "15 December"), ukCpi.replace("November 2026", "August 2026")]) {
+    assert.equal(await supplement(input, async () => new Response(html), time), true);
+    assert.equal(input[0].value, "");
+  }
+});
+
+test("December backfill keeps prior releases and respects the release clock in all nine markets", () => {
+  const recent = rows.filter(r => r.time >= Date.parse("2026-12-02") && r.time < Date.parse("2026-12-28") && r.value);
+  assert.equal(new Set(recent.map(r => r.currency)).size, 9);
+  assert.ok(recent.length >= 58);
+  const i = rows.findIndex(r => r.time === Date.parse("2026-12-16T07:00Z") && r.name === "CPI y/y" && r.currency === "GBP");
+  assert.equal(details(rows, i, rows[i].time - 1).actual, null);
+  assert.equal(details(rows, i, rows[i].time).actual, "3.6%");
+});
+
+test("official release parsers distinguish signed growth, units, time zones and monthly data", async () => {
+  const input = [
+    ["2026-12-11T07:00Z", "GBP", "Manufacturing Production m/m", "-0.4%"],
+    ["2026-12-09T19:00Z", "USD", "Federal Funds Rate", "4.25%"],
+    ["2026-12-09T14:45Z", "CAD", "Overnight Rate", "2.75%"],
+    ["2026-12-17T12:00Z", "GBP", "Official Bank Rate", "4.00%"],
+    ["2026-12-16T21:45Z", "NZD", "GDP q/q", "0.3%"],
+    ["2026-12-15T02:00Z", "CNY", "Retail Sales y/y", "0.5%"],
+    ["2026-12-23T13:30Z", "USD", "Core PCE Price Index m/m", "0.2%"],
+  ].map(([date, currency, name, expected]) => ({ time: Date.parse(date), currency, name, expected, value: "" }));
+  const fetchReport = async url => {
+    if (url.endsWith("october2026")) return new Response("Release date: 11 December 2026 Manufacturing output fell by 0.4% in October 2026.");
+    if (url.endsWith("monetary20261209a.htm")) return new Response("target range for the federal funds rate by 1/4 percentage point to 4 to 4-1/4 percent");
+    if (url.endsWith("fad-press-release-2026-12-09/")) return new Response("target for the overnight rate by 25 basis points to 2.75%");
+    if (url.endsWith("/december-2026")) return new Response("<title>Bank Rate maintained at 4% - December 2026</title> Published on 17 December 2026");
+    if (url.endsWith("september-2026-quarter/")) return new Response('<meta name="description" content="GDP rose 0.3 percent in the September 2026 quarter">&quot;DateString&quot;:&quot;17 December 2026&quot;');
+    if (url.endsWith("/sj/zxfb/")) return new Response('<a href="./202612/t20261215_1.html" title="11月份经济运行总体平稳">');
+    if (url.endsWith("t20261215_1.html")) return new Response("2026/12/15 1—11月份，社会消费品零售总额460560亿元，同比增长1.0%。11月份，社会消费品零售总额44096亿元，同比增长0.5%。");
+    if (url.endsWith("outlays-november-2026")) return new Response("December 23, 2026 Personal Income and Outlays, November 2026 From the preceding month, the PCE price index for November increased 0.1 percent. Excluding food and energy, the PCE price index increased 0.2 percent.");
+    throw new Error(url);
+  };
+  assert.equal(await supplement(input, fetchReport, Date.parse("2026-12-28")), false);
+  for (const row of input) assert.equal(row.value, row.expected, row.name);
+});
+
+test("fresh actuals remain current through a weekend, but future rows cannot heal an outage", async () => {
+  const now = Date.parse("2026-12-28T00:00Z");
+  const load = csv => refreshCalendar(async url => {
+    if (url.endsWith(".csv")) return new Response("header\n" + csv);
+    throw new Error("offline");
+  }, now);
+  assert.equal((await load("Fri Dec 25 2026,10:00,EUR,Low,A,2%")).stale, false);
+  assert.equal((await load("Tue Dec 29 2026,10:00,EUR,Low,A,2%")).stale, true);
+  assert.deepEqual((await load("")).rows, []);
+});
 test("historical coverage, ordered timestamps and DST", () => {
   assert.equal(new Set(rows.map((r) => r.currency)).size, 9);
   assert.ok(

@@ -512,7 +512,7 @@ export function Mt4ChartWorkbench({ calendarServerOffset, trading, syncOrderPric
       {(priceMode || orderPriceSelection) && <div className="mt4-pick-status" role="status" ref={floatingBars["mt4-pick-status"]}>点击图表设置{orderPriceSelection ? orderPriceSelectionLabel ?? "委托价格" : priceMode === "stop-loss" ? "计划止损" : "计划目标"}<button aria-label="取消图表取价" onClick={() => { setPriceMode(null); onCancelOrderPriceSelection(); }}><X size={14} /></button></div>}
     </div>
     {!readOnly && <DecisionPlanCard collapsed={!decisionOpen} onCollapsedChange={onDecisionCollapsedChange} reasonTagsState={reasonTagsState ?? (onReasonTagsChange && !sharedReasonTags ? "loading" : "ready")} onRetryReasonTags={onRetryReasonTags} className="mt4-decision-card" id="mt4-decision-card"
-      value={{ marketState: analysis.draft.marketState, location: analysis.draft.location, reasons: analysis.draft.reasons, stop: analysis.draft.stopLoss, target: analysis.draft.takeProfit, note: analysis.draft.note }}
+      editing={Boolean(analysis.editor?.decisionId)} value={decisionValue(analysis.draft)}
       onChange={changes => { const { stop, target, ...rest } = changes; updateDraft({ ...rest, ...(stop != null ? { stopLoss: stop } : {}), ...(target != null ? { takeProfit: target } : {}) }); }}
       title={analysis.editor?.decisionId ? "编辑事前决策" : analysis.editor ? "补写事前决策" : "事前决策卡"}
       reasonTags={[...new Set([...(sharedReasonTags ?? analysis.reasonTags), ...analysis.draft.reasons])]}

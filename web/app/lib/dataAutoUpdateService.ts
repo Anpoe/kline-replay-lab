@@ -70,6 +70,7 @@ async function readLocalCnSummary() {
     instruments?: LocalInstrumentRow[];
   }>("/instruments", 12_000);
   const status = await readLocalDataJson<{
+    activeSource?: string;
     dataset?: {
       initialSource?: string | null;
       incrementalSource?: string | null;
@@ -77,6 +78,8 @@ async function readLocalCnSummary() {
       corporateActions?: { enabled?: boolean } | null;
     } | null;
   }>("/tasks/current", 12_000);
+  const unavailable = !Array.isArray(response?.instruments) || !status
+    || (status.activeSource && status.activeSource !== response?.activeSource);
   const instruments = (response?.instruments ?? []).filter((item) => (
     marketCode(item.market) === "CN" && Number(item.barCount ?? 0) > 0
   ));
@@ -86,6 +89,7 @@ async function readLocalCnSummary() {
     ?? (activeSource === "baostock" ? "baostock" : activeSource === "tdx" ? "tdx-realtime" : null);
   return {
     source: response?.activeSource,
+    unavailable,
     initialSource: dataset?.initialSource ?? null,
     incrementalSource,
     corporateActionsEnabled: typeof dataset?.includeCorporateActions === "boolean"
@@ -113,6 +117,13 @@ async function inspectCnUpdate(
   const barCount = local.barCount;
   const latestTimestamp = local.lastTimestamp;
   const existing = instrumentCount > 0 && barCount > 0;
+  if (local.unavailable) {
+    return {
+      existing, configured: false, needsUpdate: false,
+      latestDate: null, expectedLatestDate: null,
+      reason: "暂时无法读取本地行情，请检查数据服务",
+    };
+  }
   if (!existing) {
     return {
       existing: false,
