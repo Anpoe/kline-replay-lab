@@ -22,7 +22,7 @@ export async function POST(request: Request) {
 async function updateMaintenance(request: Request) {
   const payload = (await request.json()) as {
     action?: "start" | "pause" | "resume";
-    mode?: "incremental" | "repair";
+    mode?: "incremental" | "repair" | "switch-package";
     automatic?: boolean;
     repairDays?: number;
   };

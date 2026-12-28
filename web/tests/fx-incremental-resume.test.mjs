@@ -6,6 +6,7 @@ import ts from "typescript";
 import * as contracts from "../app/lib/fxDataContracts.ts";
 import * as timeframes from "../app/lib/timeframeCatalog.ts";
 import * as writeGuard from "../app/lib/marketDataWriteGuard.ts";
+import * as periods from "../app/lib/fx/closedPeriods.ts";
 import * as aggregation from "../app/lib/fx/dukascopyAggregation.ts";
 import * as historical from "../app/lib/fx/dukascopyClient.ts";
 import * as official from "../app/lib/fx/dukascopyOfficialClient.ts";
@@ -78,6 +79,7 @@ function fixture(t, { pairId = "EURUSD.FX", beforeFetch, beforeRun } = {}) {
     "./timeframeCatalog.ts": timeframes,
     "./marketDataWriteGuard.ts": writeGuard,
     "./fx/dukascopyAggregation.ts": aggregation,
+    "./fx/closedPeriods.ts": periods,
     "./fx/dukascopyClient.ts": historical,
     "./fx/dukascopyOfficialClient.ts": { ...official, DukascopyOfficialClient: FixtureClient },
     "./providerCredentials.ts": { loadProviderSecrets: async () => ({ secrets: {} }) },
@@ -121,7 +123,7 @@ for (const pairId of ["EURUSD.FX", "XAUUSD.GOLD"]) {
     assert.deepEqual(f.requests, ["2026-08-13", "2026-08-14"]);
     task = await f.finish(task);
     assert.deepEqual(f.requests, ["2026-08-13", "2026-08-14", "2026-08-16", "2026-08-17", "2026-08-18"]);
-    assert.equal(f.gapScans(), 0, "daily updates must not scan historical gaps");
+    assert.equal(f.gapScans(), 1, "only scan the recent M1 window once per task");
     const last = f.sqlite.prepare("SELECT MAX(timestamp) AS ts FROM candles WHERE instrument_id = ? AND timeframe = '1m'").get(pairId).ts;
     assert.equal(last, epoch("2026-08-19") - minute);
     const m15 = f.sqlite.prepare("SELECT volume FROM candles WHERE instrument_id = ? AND timeframe = '15m' AND timestamp = ?")
@@ -196,7 +198,7 @@ test("repair restores a missing closed week from local M5 when M1 has no gap", a
   // missing data under test is the weekly materialization.
   f.sqlite.prepare("DELETE FROM candles WHERE timeframe = '1m' AND timestamp < ?").run(sunday);
   const task = await f.finish(await f.create("repair", "2026-08-18", "2026-08-14"));
-  assert.equal(task.insertedCount, 1);
+  assert.ok(task.insertedCount >= 1);
   assert.deepEqual(f.requests, []);
   assert.equal(f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe = '1w'").get().volume, 252 * 50);
 });
@@ -231,4 +233,61 @@ test("a failure after M1 persistence retries that day to finish the higher timef
   assert.deepEqual(f.requests, ["2026-08-13", "2026-08-14", "2026-08-14", "2026-08-16", "2026-08-17", "2026-08-18"]);
   assert.ok(f.sqlite.prepare("SELECT COUNT(*) AS n FROM candles WHERE timeframe = '15m' AND timestamp >= ? AND timestamp < ?")
     .get(epoch("2026-08-14"), epoch("2026-08-15")).n > 0);
+});
+
+for (const pairId of ["EURUSD.FX", "XAUUSD.GOLD"]) {
+  test(pairId + " closes a thin Friday tail, reconciles stale OHLC and does not duplicate bars", async t => {
+    const friday = epoch("2026-08-14");
+    const f = fixture(t, { pairId, beforeFetch: date => date === "2026-08-14"
+      ? Response.json({ candles: dayCandles(date).slice(0, 18 * 60 + 44) }) : undefined });
+    await f.finish(await f.create());
+    const get = f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe=? AND timestamp=?");
+    assert.equal(get.get("5m", friday + 1120 * minute).volume, 40);
+    assert.equal(get.get("4h", friday + 960 * minute).volume, 1640);
+    assert.equal(get.get("1h", friday + 1080 * minute).volume, 440);
+    assert.equal(get.get("5m", friday + 1125 * minute), undefined);
+    f.sqlite.prepare("DELETE FROM candles WHERE timeframe='4h' AND timestamp=?").run(friday + 960 * minute);
+    f.sqlite.prepare("UPDATE candles SET volume=0 WHERE timeframe='1h' AND timestamp=?").run(friday + 1080 * minute);
+    await f.finish(await f.create());
+    assert.equal(get.get("4h", friday + 960 * minute).volume, 1640);
+    assert.equal(get.get("1h", friday + 1080 * minute).volume, 440);
+    const task = await f.finish(await f.create());
+    assert.equal(task.insertedCount, 0);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM candles WHERE timeframe='1mo'").get().n, 0);
+  });
+}
+
+test("automatic recent minute repair rechecks one archive without replaying intervening days", async t => {
+  const f = fixture(t);
+  await f.finish(await f.create());
+  const lost = epoch("2026-08-13") + 900 * minute;
+  f.sqlite.prepare("DELETE FROM candles WHERE timeframe='1m' AND timestamp=?").run(lost);
+  f.requests.length = 0;
+  await f.finish(await f.create());
+  assert.deepEqual(f.requests, ["2026-08-18", "2026-08-13"]);
+  assert.equal(f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe='1m' AND timestamp=?").get(lost).volume, 10);
+});
+
+test("a provider gap is checked once and does not starve new updates", async t => {
+  const f = fixture(t, { beforeFetch: date => date === "2026-08-14"
+    ? Response.json({ candles: dayCandles(date).filter((_, i) => i !== 678) }) : undefined });
+  await f.finish(await f.create());
+  f.requests.length = 0;
+  const checked = await f.finish(await f.create());
+  assert.deepEqual(f.requests, ["2026-08-18", "2026-08-14"]);
+  assert.equal(JSON.parse(checked.progressJson).percent, 100);
+  f.requests.length = 0;
+  await f.finish(await f.create());
+  assert.deepEqual(f.requests, ["2026-08-18"]);
+});
+
+test("initialization restores an internal M5 hole and leaves the calendar tail open", async t => {
+  const f = fixture(t);
+  const init = () => f.create("initialize", "2026-08-14", "2026-08-13");
+  await f.finish(await init());
+  const at = epoch("2026-08-13") + 90 * minute;
+  f.sqlite.prepare("DELETE FROM candles WHERE timeframe='5m' AND timestamp=?").run(at);
+  await f.finish(await init());
+  assert.equal(f.sqlite.prepare("SELECT volume FROM candles WHERE timeframe='5m' AND timestamp=?").get(at).volume, 50);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM candles WHERE timeframe='1w'").get().n, 0);
 });

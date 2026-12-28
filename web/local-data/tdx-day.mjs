@@ -84,6 +84,7 @@ export function parseTdxDayBuffer(buffer, options = {}) {
     const timestamp = Date.UTC(year, month - 1, day);
     if (timestamp < startTimestamp || timestamp > endTimestamp) continue;
     bars.push({
+      ...(options.includeOffset ? { offset } : {}),
       timestamp,
       open: openRaw / 100,
       high: highRaw / 100,

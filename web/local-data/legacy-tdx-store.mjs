@@ -14,6 +14,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
 import unzipper from "unzipper";
 import {
   aggregateMonthly,
@@ -37,6 +38,7 @@ const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SOURCE_URL = "https://data.tdx.com.cn/vipdoc/hsjday.zip";
 const DEFAULT_TUSHARE_URL = "https://api.tushare.pro";
 const DAY_MS = 86_400_000;
+const PACKAGE_TASK = "tdx-package-daily-maintenance";
 const TDX_REALTIME_SOURCE = "tdx-realtime-daily";
 const TDX_GAP_REPAIR_SOURCE = "tdx-official-gap-repair";
 const TUSHARE_DAILY_SOURCE = "tushare-daily";
@@ -77,13 +79,14 @@ function isTdxOverlaySource(source) {
 }
 
 function normalizeTdxIncrementalSource(value) {
-  if (value === "none") return "none";
+  if (value === "tdx-package" || value === "none") return value;
   if (value === "tushare") return "tushare";
   return "tdx-realtime";
 }
 
 function maintenanceProviderForManifest(manifest) {
   const configured = String(manifest?.incrementalSource ?? "").toLowerCase();
+  if (configured === "tdx-package") return configured;
   if (configured === "tushare" || String(manifest?.maintenanceSource ?? "").startsWith("tushare")) return "tushare";
   if (configured === "none") return "none";
   return "tdx-realtime";
@@ -91,7 +94,7 @@ function maintenanceProviderForManifest(manifest) {
 
 function overlaySourcesForManifest(manifest) {
   const provider = maintenanceProviderForManifest(manifest);
-  if (provider === "none") return [DISABLED_OVERLAY_SOURCE];
+  if (provider === "none" || provider === "tdx-package") return [DISABLED_OVERLAY_SOURCE];
   return provider === "tushare" ? TUSHARE_OVERLAY_SOURCES : TDX_OVERLAY_SOURCES;
 }
 
@@ -101,7 +104,7 @@ function isActiveOverlaySource(source, manifest) {
 
 function tdxDatasetSource(maintenanceSource, incrementalSource) {
   const configured = String(incrementalSource ?? "").toLowerCase();
-  if (configured === "none") return "tdx-official";
+  if (configured === "none" || configured === "tdx-package") return "tdx-official";
   if (configured === "tushare" || String(maintenanceSource ?? "").startsWith("tushare")) {
     return "tdx-official+tushare-daily";
   }
@@ -252,7 +255,6 @@ export class TdxLocalStore {
     this.catalogFile = path.join(this.root, "catalog.json");
     this.packageFile = path.join(this.root, "packages", "hsjday.zip");
     this.partialPackageFile = `${this.packageFile}.part`;
-    this.dataDir = path.join(this.root, "tdx", "day");
     this.task = null;
     this.catalogTask = null;
     this.maintenanceTask = null;
@@ -450,14 +452,20 @@ export class TdxLocalStore {
   }
 
   async startCnMaintenance({ mode = "incremental", repairDays = 30, token, automatic = false } = {}) {
-    if (!["incremental", "repair"].includes(mode)) throw new Error("不支持的 A 股维护模式");
+    if (!["incremental", "repair", "switch-package"].includes(mode)) throw new Error("不支持的 A 股维护模式");
+    const manifest = await this.getManifest();
     if (this.maintenanceRunning || ["queued", "running"].includes(this.maintenanceTask?.status)) {
       throw new Error("已有 A 股维护任务正在运行");
     }
-    const manifest = await this.getManifest();
     if (!manifest) throw new Error("请先完成 TDX A 股全市场日线初始化");
     const days = Math.min(120, Math.max(7, Math.trunc(Number(repairDays) || 30)));
-    const provider = maintenanceProviderForManifest(manifest);
+    if (this.running || this.task?.status === "queued") throw new Error("请等待日线初始化完成");
+    if (mode === "switch-package" && automatic) throw new Error("请在数据页切换日线更新方式");
+    const provider = mode === "switch-package" ? "tdx-package" : maintenanceProviderForManifest(manifest);
+    if (provider === "tdx-package") {
+      if (mode === "repair") throw new Error("请重新下载完整包以修复日线");
+      return this.startPackageMaintenance(manifest, automatic);
+    }
     if (provider === "none") throw new Error("当前初始化方案未设置日线增量来源，不能启动增量或缺口修复");
     if (provider === "tushare" && !String(token ?? "").trim()) {
       throw new Error("当前初始化方案绑定 Tushare，请先在数据源设置中配置 Tushare 服务密钥");
@@ -567,12 +575,86 @@ export class TdxLocalStore {
     return this.maintenanceTask;
   }
 
+  async startPackageMaintenance(manifest, automatic) {
+    if (this.catalogTask?.status === "running") throw new Error("请等待中文名称更新完成");
+    const previous = this.maintenanceTask;
+    if (automatic && previous?.status === "paused" && !previous.interrupted) {
+      throw new Error("维护已暂停，请到数据页继续维护");
+    }
+    const target = latestClosedCnDate(this.nowProvider, "compact");
+    const deferred = automatic && !latestClosedRealtimeDate(this.nowProvider);
+    const plan = safePlan({
+      ...manifest,
+      cnIncrementalSource: "tdx-package",
+      keepRawPackage: manifest.keepRawPackage ?? this.task?.plan?.keepRawPackage,
+    });
+    this.maintenanceTask = {
+      id: `tdx_package_${randomUUID()}`,
+      kind: PACKAGE_TASK,
+      source: plan.incrementalSource,
+      plan,
+      assets: plan.assets,
+      mode: "incremental",
+      dates: [target],
+      deferred,
+      recheck: automatic && previous?.kind === PACKAGE_TASK && !previous.deferred
+        && previous.status === "completed" && previous.dates?.[0] === target && previous.progress.targetBars === 0,
+      status: deferred ? "completed" : "queued",
+      stage: "waiting",
+      message: deferred ? "收盘后再下载通达信官方完整日线包。" : "准备重新下载通达信官方完整日线包。",
+      error: null,
+      writeCompleted: false,
+      nextDateIndex: 0,
+      progress: {
+        processedDates: 0, totalDates: 1, targetBars: 0,
+        downloadedBytes: 0, totalBytes: 0, processedFiles: 0, totalFiles: 0, indexedInstruments: 0,
+      },
+      createdAt: now(),
+    };
+    await this.persistMaintenanceTask();
+    if (!deferred) this.maintenanceRunPromise = this.runPackageMaintenance();
+    return this.maintenanceTask;
+  }
+
+  async runPackageMaintenance() {
+    const task = this.maintenanceTask;
+    if (task.status !== "queued" || this.maintenanceRunning) return;
+    this.maintenanceRunning = true;
+    task.status = "running";
+    this.maintenanceAbortController = new AbortController();
+    try {
+      const manifest = await this.importPackage(task, this.maintenanceAbortController.signal);
+      task.writeCompleted = true;
+      task.nextDateIndex = task.progress.processedDates = 1;
+      task.status = task.stage = "completed";
+      task.message = task.progress.targetBars
+        ? `完整包已更新至 ${displayDate(task.dates[0])}，共 ${manifest.instruments.length.toLocaleString()} 个品种。`
+        : `完整包已导入，暂未包含 ${displayDate(task.dates[0])} 的日线。`;
+      await this.maintainCorporateActions().catch(() => { task.message += "权息更新未启动，请单独重试。"; });
+    } catch (error) {
+      if (task.status === "paused") {
+        task.message = "完整包更新已暂停，继续时将重新下载。";
+      } else {
+        task.status = "failed";
+        task.error = error instanceof Error ? error.message : String(error);
+        task.message = "完整包更新失败，已保留原有行情。";
+      }
+    } finally {
+      this.maintenanceAbortController = null;
+      this.maintenanceRunning = false;
+      await this.persistMaintenanceTask();
+    }
+  }
+
   async pauseCnMaintenance() {
+    if (this.maintenanceTask?.stage === "publishing") return this.maintenanceTask;
     if (!this.maintenanceTask || !["queued", "running"].includes(this.maintenanceTask.status)) {
       return this.maintenanceTask;
     }
     this.maintenanceTask.status = "paused";
-    this.maintenanceTask.message = "维护任务已暂停；已写入的日期和进度会保留。";
+    this.maintenanceTask.message = this.maintenanceTask.kind === PACKAGE_TASK
+      ? "完整包更新已暂停，继续时将重新下载。"
+      : "维护任务已暂停；已写入的日期和进度会保留。";
     this.maintenanceAbortController?.abort();
     await this.persistMaintenanceTask();
     return this.maintenanceTask;
@@ -583,6 +665,17 @@ export class TdxLocalStore {
       await this.maintenanceRunPromise;
     }
     if (!this.maintenanceTask || !["paused", "failed"].includes(this.maintenanceTask.status)) {
+      return this.maintenanceTask;
+    }
+    if (this.maintenanceTask.kind === PACKAGE_TASK) {
+      if (this.running || this.task?.status === "queued" || this.catalogTask?.status === "running") {
+        throw new Error("请等待初始化和中文名称更新完成");
+      }
+      this.maintenanceTask.status = "queued";
+      this.maintenanceTask.error = null;
+      this.maintenanceTask.interrupted = false;
+      this.maintenanceTask.dates = [latestClosedCnDate(this.nowProvider, "compact")];
+      this.maintenanceRunPromise = this.runPackageMaintenance();
       return this.maintenanceTask;
     }
     const nativeRealtime = this.maintenanceTask.kind === "tdx-realtime-daily-maintenance";
@@ -1778,7 +1871,15 @@ export class TdxLocalStore {
     }
   }
 
+  assertPackageIdle() {
+    if (this.maintenanceRunning || this.maintenanceTask?.status === "queued") {
+      throw new Error("请等待 A 股维护完成");
+    }
+  }
+
   async startCatalogRefresh() {
+    if (this.maintenanceTask?.kind === PACKAGE_TASK) this.assertPackageIdle();
+    if (["queued", "running"].includes(this.task?.status)) throw new Error("请等待日线初始化完成");
     if (this.catalogTask?.status === "running") return this.catalogTask;
     const manifest = await this.getManifest();
     if (!manifest) throw new Error("请先完成通达信日线初始化");
@@ -1874,6 +1975,7 @@ export class TdxLocalStore {
   }
 
   async deleteInstruments(instrumentIds) {
+    this.assertPackageIdle();
     const manifest = await this.getManifest();
     if (!manifest) return { deletedInstruments: 0 };
     const targets = new Set(instrumentIds.filter((id) => typeof id === "string"));
@@ -1912,6 +2014,8 @@ export class TdxLocalStore {
   }
 
   async createTask(plan) {
+    this.assertPackageIdle();
+    if (this.catalogTask?.status === "running") throw new Error("请等待中文名称更新完成");
     if (this.running || ["queued", "running"].includes(this.task?.status)) {
       throw new Error("已有初始化任务正在运行");
     }
@@ -1939,9 +2043,10 @@ export class TdxLocalStore {
   }
 
   async pauseTask() {
+    if (this.task?.stage === "publishing") return this.task;
     if (!this.task || !["queued", "running"].includes(this.task.status)) return this.task;
     this.task.status = "paused";
-    this.task.message = "正在安全暂停；已下载的字节和已解压文件会保留。";
+    this.task.message = this.task.plan.incrementalSource === "tdx-package" ? "正在暂停，继续时将重新下载完整包。" : "正在安全暂停；已下载的字节和已解压文件会保留。";
     this.task.updatedAt = now();
     this.abortController?.abort();
     await this.persistTask(true);
@@ -1949,6 +2054,7 @@ export class TdxLocalStore {
   }
 
   async resumeTask() {
+    this.assertPackageIdle();
     if (!this.task || !["paused", "failed"].includes(this.task.status)) return this.task;
     this.task.status = "queued";
     this.task.error = null;
@@ -1960,6 +2066,7 @@ export class TdxLocalStore {
   }
 
   async deleteTask({ removeData = false } = {}) {
+    this.assertPackageIdle();
     await this.pauseTask();
     this.task = null;
     await rm(this.taskFile, { force: true });
@@ -1989,14 +2096,11 @@ export class TdxLocalStore {
     this.task.status = "running";
     this.task.error = null;
     try {
-      await this.downloadPackage();
-      this.assertRunning();
-      const checksum = await this.verifyPackage();
-      this.assertRunning();
-      const manifest = await this.extractAndIndex(checksum);
-      this.assertRunning();
-      if (!this.task.plan.keepRawPackage) {
-        await rm(this.packageFile, { force: true });
+      this.abortController = new AbortController();
+      const manifest = await this.importPackage(this.task, this.abortController.signal);
+      if (this.maintenanceTask && (this.maintenanceTask.kind === PACKAGE_TASK || manifest.incrementalSource === "tdx-package")) {
+        this.maintenanceTask = null;
+        await rm(this.maintenanceTaskFile, { force: true }).catch(() => {});
       }
       this.task.status = "completed";
       this.task.stage = "completed";
@@ -2013,13 +2117,13 @@ export class TdxLocalStore {
       if (this.task?.status === "paused" || error?.name === "AbortError") {
         if (this.task) {
           this.task.status = "paused";
-          this.task.message = "任务已暂停，继续时将从已有进度恢复。";
+          this.task.message = this.task.plan.incrementalSource === "tdx-package" ? "初始化已暂停，继续时将重新下载完整包。" : "任务已暂停，继续时将从已有进度恢复。";
           await this.persistTask(true);
         }
       } else if (this.task) {
         this.task.status = "failed";
         this.task.error = error instanceof Error ? error.message : String(error);
-        this.task.message = "初始化失败；已保留可恢复进度。";
+        this.task.message = this.task.plan.incrementalSource === "tdx-package" ? "完整包初始化失败，请点击“继续”重新下载。" : "初始化失败；已保留可恢复进度。";
         await this.persistTask(true);
       }
     } finally {
@@ -2028,85 +2132,84 @@ export class TdxLocalStore {
     }
   }
 
-  assertRunning() {
-    if (!this.task || this.task.status !== "running") {
-      const error = new Error("任务已暂停");
-      error.name = "AbortError";
-      throw error;
-    }
-  }
-
-  async downloadPackage() {
-    this.task.stage = "downloading";
-    this.task.message = "正在断点下载通达信官方日线完整包。";
-    await mkdir(path.dirname(this.packageFile), { recursive: true });
-    if (await exists(this.packageFile)) {
-      const packageStat = await stat(this.packageFile);
-      this.task.progress.downloadedBytes = packageStat.size;
-      this.task.progress.totalBytes = Math.max(this.task.progress.totalBytes, packageStat.size);
-      await this.persistTask(true);
-      return;
-    }
-
-    const partialSize = (await exists(this.partialPackageFile)) ? (await stat(this.partialPackageFile)).size : 0;
-    const headers = partialSize > 0 ? { Range: `bytes=${partialSize}-` } : {};
-    this.abortController = new AbortController();
-    const response = await fetch(this.sourceUrl, {
-      headers,
-      redirect: "follow",
-      signal: this.abortController.signal,
-    });
-    if (response.status === 416 && partialSize > 0) {
-      await rename(this.partialPackageFile, this.packageFile);
-      this.task.progress.downloadedBytes = partialSize;
-      this.task.progress.totalBytes = partialSize;
-      await this.persistTask(true);
-      return;
-    }
-    if (!response.ok || !response.body) throw new Error(`完整包下载失败（HTTP ${response.status}）`);
-
-    const resumed = response.status === 206 && partialSize > 0;
-    const baseSize = resumed ? partialSize : 0;
-    const contentLength = Number(response.headers.get("content-length") ?? 0);
-    this.task.progress.downloadedBytes = baseSize;
-    this.task.progress.totalBytes = baseSize + contentLength;
-    if (!resumed && partialSize > 0) await rm(this.partialPackageFile, { force: true });
-
-    const output = createWriteStream(this.partialPackageFile, { flags: resumed ? "a" : "w" });
-    const reader = response.body.getReader();
+  async importPackage(task, signal) {
+    const fresh = task.plan.incrementalSource === "tdx-package";
+    const archive = fresh ? `${this.packageFile}.refresh` : this.packageFile;
+    let lastSave = 0;
+    const save = async (force = false) => {
+      signal.throwIfAborted();
+      if (!force && Date.now() - lastSave < 350) return;
+      lastSave = Date.now();
+      if (task.kind === PACKAGE_TASK) await this.persistMaintenanceTask();
+      else await this.persistTask(true);
+    };
     try {
-      while (true) {
-        this.assertRunning();
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!output.write(Buffer.from(value))) {
-          await new Promise((resolve) => output.once("drain", resolve));
-        }
-        this.task.progress.downloadedBytes += value.byteLength;
-        await this.persistTask();
+      await this.downloadPackage({ task, signal, archive, fresh, save });
+      task.stage = "verifying";
+      task.message = "正在校验通达信官方日线完整包。";
+      await save(true);
+      const checksum = await fileSha256(archive);
+      const directory = await unzipper.Open.file(archive);
+      const entries = directory.files.filter((entry) => instrumentIdFromEntry(entry.path));
+      if (!entries.length || (entries.length < 100 && this.sourceUrl === DEFAULT_SOURCE_URL)) {
+        throw new Error("完整包校验失败，日线文件不足");
       }
-      await new Promise((resolve, reject) => output.end((error) => error ? reject(error) : resolve()));
-    } catch (error) {
-      output.destroy();
-      throw error;
+      task.progress.totalFiles = entries.length;
+      await save(true);
+      const manifest = await this.extractAndIndex({ task, checksum, entries, signal, save });
+      signal.throwIfAborted();
+      task.stage = "publishing";
+      if (fresh && task.plan.keepRawPackage) await rename(archive, this.packageFile);
+      await writeJsonAtomic(this.manifestFile, manifest);
+      this.manifestCache = manifest;
+      if (!task.plan.keepRawPackage) await rm(this.packageFile, { force: true }).catch(() => {});
+      return manifest;
+    } finally {
+      if (fresh) await rm(archive, { force: true }).catch(() => {});
     }
-    await rename(this.partialPackageFile, this.packageFile);
-    await this.persistTask(true);
   }
 
-  async verifyPackage() {
-    this.task.stage = "verifying";
-    this.task.message = "正在校验 ZIP 完整性并生成数据版本指纹。";
-    await this.persistTask(true);
-    const checksum = await fileSha256(this.packageFile);
-    const directory = await unzipper.Open.file(this.packageFile);
-    const dayFiles = directory.files.filter((entry) => instrumentIdFromEntry(entry.path));
-    if (dayFiles.length < 100 && this.sourceUrl === DEFAULT_SOURCE_URL) {
-      throw new Error("ZIP 校验失败：未找到预期数量的 .day 文件");
+  async downloadPackage({ task, signal, archive, fresh, save }) {
+    task.stage = "downloading";
+    task.message = fresh ? "正在重新下载通达信官方完整日线包。" : "正在断点下载通达信官方日线完整包。";
+    Object.assign(task.progress, { downloadedBytes: 0, totalBytes: 0, processedFiles: 0, totalFiles: 0, indexedInstruments: 0 });
+    await save(true);
+    await mkdir(path.dirname(archive), { recursive: true });
+    if (!fresh && await exists(archive)) {
+      task.progress.totalBytes = task.progress.downloadedBytes = (await stat(archive)).size;
+      return;
     }
-    this.task.progress.totalFiles = dayFiles.length;
-    await this.persistTask(true);
-    return checksum;
+
+    // Daily refreshes never reuse a retained ZIP or append to yesterday's partial file.
+    const partial = fresh ? archive : this.partialPackageFile;
+    const offset = !fresh && await exists(partial) ? (await stat(partial)).size : 0;
+    const request = (headers) => this.fetcher(this.sourceUrl, { headers, redirect: "follow", signal });
+    let response = await request(offset ? { Range: `bytes=${offset}-` } : fresh ? { "Cache-Control": "no-cache" } : {});
+    if (response.status === 416 && offset) {
+      await response.body?.cancel();
+      response = await request({});
+    }
+    const resumed = offset > 0 && response.status === 206
+      && response.headers.get("content-range")?.startsWith(`bytes ${offset}-`);
+    if ((!resumed && response.status !== 200) || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`完整包下载失败（HTTP ${response.status}）`);
+    }
+    const base = resumed ? offset : 0;
+    const size = Number(response.headers.get("content-length") ?? 0);
+    task.progress.downloadedBytes = base;
+    task.progress.totalBytes = size ? base + size : 0;
+    await pipeline(response.body, async function* (chunks) {
+      for await (const chunk of chunks) {
+        yield chunk;
+        task.progress.downloadedBytes += chunk.byteLength;
+        await save();
+      }
+    }, createWriteStream(partial, { flags: resumed ? "a" : "w" }), { signal });
+    if (size && !response.headers.get("content-encoding") && task.progress.downloadedBytes !== base + size) {
+      throw new Error("完整包下载不完整，请重试");
+    }
+    if (!fresh) await rename(partial, archive);
   }
 
   async loadCatalogNames() {
@@ -2119,54 +2222,52 @@ export class TdxLocalStore {
     }
   }
 
-  async extractAndIndex(checksum) {
-    this.task.stage = "extracting";
-    this.task.message = "正在扫描、分类并导入日线分区文件。";
-    this.task.progress.processedFiles = 0;
-    this.task.progress.indexedInstruments = 0;
-    await mkdir(this.dataDir, { recursive: true });
+  async extractAndIndex({ task, checksum, entries, signal, save }) {
+    task.stage = "extracting";
+    task.message = "正在导入日线并建立索引。";
+    const { plan, progress } = task;
+    const previous = await this.getManifest();
+    // Only the manifest selects the live directory. Never overwrite files being read.
+    const slot = previous && previous.packageSlot !== "day-next" ? "day-next" : "day";
+    const dataDir = path.join(this.root, "tdx", slot);
     const names = await this.loadCatalogNames();
-    const previousManifest = await this.getManifest();
-    const sourceVersionChanged = Boolean(previousManifest?.checksum && previousManifest.checksum !== checksum);
-    const directory = await unzipper.Open.file(this.packageFile);
-    const entries = directory.files.filter((entry) => instrumentIdFromEntry(entry.path));
     const instruments = [];
-    const cutoff = this.historyCutoff();
+    const seen = new Set();
+    const startTimestamp = this.historyCutoff(plan);
+    const daily = plan.incrementalSource === "tdx-package";
+    const target = daily ? timestampFromCompactDate(task.dates?.[0] ?? latestClosedCnDate(this.nowProvider, "compact")) : undefined;
+    // The same ZIP can produce different closed bars before and after 15:00.
+    const version = daily ? createHash("sha256") : null;
+    const directories = new Set();
 
     for (const entry of entries) {
-      this.assertRunning();
+      signal.throwIfAborted();
       const instrumentId = instrumentIdFromEntry(entry.path);
       const assetType = classifyTdxInstrument(instrumentId);
-      if (!this.task.plan.assets.includes(assetType)) {
-        this.task.progress.processedFiles += 1;
-        continue;
-      }
+      progress.processedFiles += 1;
+      if (!plan.assets.includes(assetType)) continue;
+      if (seen.has(instrumentId)) throw new Error(`完整包包含重复品种 ${instrumentId}`);
+      seen.add(instrumentId);
       const [code, exchange] = instrumentId.split(".");
-      const target = path.join(this.dataDir, exchange.toLowerCase(), `${code}.day`);
-      await mkdir(path.dirname(target), { recursive: true });
-      const expectedSize = Number(entry.vars?.uncompressedSize ?? entry.uncompressedSize ?? 0);
-      if (sourceVersionChanged || !(await exists(target)) || (await stat(target)).size !== expectedSize) {
-        const temp = `${target}.tmp`;
-        await pipeline(entry.stream(), createWriteStream(temp));
-        await rename(temp, target);
+      const directory = path.join(dataDir, exchange.toLowerCase());
+      if (!directories.has(directory)) {
+        await mkdir(directory, { recursive: true });
+        directories.add(directory);
       }
-      const data = await readFile(target);
-      const bars = parseTdxDayBuffer(data, cutoff ? { startTimestamp: cutoff } : undefined);
+      const file = path.join(directory, `${code}.day`);
+      const data = await entry.buffer();
+      if (data.length !== entry.uncompressedSize || data.length % TDX_DAY_RECORD_SIZE || crc32(data) !== entry.crc32) {
+        throw new Error(`${instrumentId} 的日线文件校验失败`);
+      }
+      const bars = parseTdxDayBuffer(data, { startTimestamp, endTimestamp: target, includeOffset: true });
       if (bars.length) {
-        if (cutoff && bars.length * TDX_DAY_RECORD_SIZE !== data.length) {
-          const compact = Buffer.allocUnsafe(bars.length * TDX_DAY_RECORD_SIZE);
-          let offset = 0;
-          for (let sourceOffset = 0; sourceOffset < data.length; sourceOffset += TDX_DAY_RECORD_SIZE) {
-            const date = data.readInt32LE(sourceOffset);
-            const year = Math.trunc(date / 10000);
-            const month = Math.trunc((date % 10000) / 100);
-            const day = date % 100;
-            if (Date.UTC(year, month - 1, day) < cutoff) continue;
-            data.copy(compact, offset, sourceOffset, sourceOffset + TDX_DAY_RECORD_SIZE);
-            offset += TDX_DAY_RECORD_SIZE;
-          }
-          await writeFile(target, compact.subarray(0, offset));
+        const compact = Buffer.allocUnsafe(bars.length * TDX_DAY_RECORD_SIZE);
+        for (let i = 0; i < bars.length; i++) {
+          const offset = bars[i].offset;
+          data.copy(compact, i * TDX_DAY_RECORD_SIZE, offset, offset + TDX_DAY_RECORD_SIZE);
         }
+        version?.update(instrumentId).update(compact);
+        await writeFile(file, compact);
         instruments.push({
           id: instrumentId,
           symbol: instrumentId,
@@ -2177,46 +2278,53 @@ export class TdxLocalStore {
           timezone: "Asia/Shanghai",
           pricePrecision: 2,
           assetType,
-          relativePath: path.relative(this.root, target).replaceAll("\\", "/"),
+          relativePath: path.relative(this.root, file).replaceAll("\\", "/"),
           barCount: bars.length,
           firstTimestamp: bars[0].timestamp,
           lastTimestamp: bars.at(-1).timestamp,
           timeframes: ["1d", "1w", "1mo"],
         });
       }
-      this.task.progress.processedFiles += 1;
-      this.task.progress.indexedInstruments = instruments.length;
-      await this.persistTask();
+      progress.indexedInstruments = instruments.length;
+      await save();
     }
 
+    if (!instruments.length) throw new Error("完整包中没有所选范围的已收盘日线");
+    if (daily) {
+      const latest = new Map(instruments.map(item => [item.id, item.lastTimestamp]));
+      progress.targetBars = instruments.filter(item => item.lastTimestamp === target).length;
+      if (previous) {
+        for (const item of previous.instruments) {
+          if (!plan.assets.includes(item.assetType) || item.lastTimestamp < startTimestamp) continue;
+          if (!latest.has(item.id) || latest.get(item.id) < Math.min(item.lastTimestamp, target)) {
+            throw new Error(`完整包缺少 ${item.id} 已有的日线，请稍后重试`);
+          }
+        }
+      }
+    }
     instruments.sort((left, right) => left.id.localeCompare(right.id));
-    const manifest = {
+    return {
       schemaVersion: 1,
       source: "tdx-official-hsjday",
       initialSource: "tdx-zip",
-      incrementalSource: this.task.plan.incrementalSource,
-      includeCorporateActions: this.task.plan.includeCorporateActions === true,
+      incrementalSource: plan.incrementalSource,
+      includeCorporateActions: plan.includeCorporateActions === true,
+      keepRawPackage: plan.keepRawPackage,
+      packageSlot: slot,
       sourceUrl: this.sourceUrl,
-      datasetVersion: `tdx-${checksum.slice(0, 16)}`,
+      datasetVersion: `tdx-${(version?.digest("hex") ?? checksum).slice(0, 16)}`,
       checksum,
       createdAt: now(),
-      historyRange: this.task.plan.historyRange,
-      assets: this.task.plan.assets,
+      historyRange: plan.historyRange,
+      assets: plan.assets,
       instruments,
     };
-    await writeJsonAtomic(this.manifestFile, manifest);
-    this.manifestCache = manifest;
-    this.task.stage = "weekly-ready";
-    this.task.message = "日线索引已建立；周线和月线将在首次打开品种时自动聚合并缓存于内存。";
-    await this.persistTask(true);
-    return manifest;
   }
 
-  historyCutoff() {
-    if (this.task.plan.historyRange === "all") return null;
-    const years = this.task.plan.historyRange === "20y" ? 20 : 10;
-    const date = new Date();
-    return Date.UTC(date.getUTCFullYear() - years, 0, 1);
+  historyCutoff(plan) {
+    if (plan.historyRange === "all") return undefined;
+    const years = plan.historyRange === "20y" ? 20 : 10;
+    return Date.UTC(this.nowProvider().getUTCFullYear() - years, 0, 1);
   }
 
   async getInstruments() {

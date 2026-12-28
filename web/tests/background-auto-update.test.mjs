@@ -73,28 +73,30 @@ test("盘中通达信补齐昨日后等待收盘，重启不重复扫，收盘�
   assert.equal(calls.filter(c => c.key === "POST /api/data-jobs/market/sync").length, 1);
 });
 
-test("通达信持续推进时不超时，收盘后未收到目标日日线先重试，再明确显示缺失", async () => {
-  let recheck = false;
-  const { fetchImpl } = createFakeFetch({
-    "GET /api/data-auto-update": { settings: { enabled: true } },
-    "POST /api/data-auto-update": { shouldRun: true },
-    "GET /api/data-auto-update?scope=existing": { markets: { CN: { existing: true, needsUpdate: true } } },
-    "POST /api/cn-maintenance": { maintenanceTask: { id: "tdx" } },
-    "GET /api/cn-maintenance": ({ count }) => ({ maintenanceTask: {
-      id: "tdx", kind: "tdx-realtime-daily-maintenance", dates: ["20261228"],
-      status: count > 905 ? "completed" : "running", nextInstrumentIndex: count,
-      progress: { targetBars: 0 }, recheck,
-    } }),
+for (const kind of ["tdx-realtime-daily-maintenance", "tdx-package-daily-maintenance"]) {
+  test(`${kind} 持续推进时不超时，收盘后未收到目标日日线先重试，再明确显示缺失`, async () => {
+    let recheck = false;
+    const { fetchImpl } = createFakeFetch({
+      "GET /api/data-auto-update": { settings: { enabled: true } },
+      "POST /api/data-auto-update": { shouldRun: true },
+      "GET /api/data-auto-update?scope=existing": { markets: { CN: { existing: true, needsUpdate: true } } },
+      "POST /api/cn-maintenance": { maintenanceTask: { id: "tdx" } },
+      "GET /api/cn-maintenance": ({ count }) => ({ maintenanceTask: {
+        id: "tdx", kind, dates: ["20261228"],
+        status: count > 905 ? "completed" : "running", nextInstrumentIndex: kind === "tdx-realtime-daily-maintenance" ? count : 0,
+        progress: { targetBars: 0, downloadedBytes: Math.min(450, count), processedFiles: Math.max(0, count - 450) }, recheck,
+      } }),
+    });
+    const runner = createBackgroundAutoUpdateRunner({ fetchImpl, now: () => new Date("2026-12-28T08:00Z"), sleep: async () => {} });
+    const first = await runner.runIfDue();
+    assert.equal(first.status, "failed");
+    assert.match(first.failures[0], /未收到/);
+    recheck = true;
+    const second = await runner.runIfDue();
+    assert.deepEqual(second.updated, []);
+    assert.match(second.skipped[0], /休市/);
   });
-  const runner = createBackgroundAutoUpdateRunner({ fetchImpl, now: () => new Date("2026-12-28T08:00Z"), sleep: async () => {} });
-  const first = await runner.runIfDue();
-  assert.equal(first.status, "failed");
-  assert.match(first.failures[0], /未收到/);
-  recheck = true;
-  const second = await runner.runIfDue();
-  assert.deepEqual(second.updated, []);
-  assert.match(second.skipped[0], /休市/);
-});
+}
 
 for (const task of [null, { id: "replacement", status: "completed" }, { mode: "repair", status: "completed" }]) {
   test("任务缺失、被替换或仅为缺口修复不能算作增量成功 " + JSON.stringify(task), async () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -224,4 +224,124 @@ test("local store downloads, indexes and serves daily/weekly/monthly candles", a
   assert.equal(await store.getCandles("600519.SH", "1d"), null);
   assert.equal((await store.getInstruments()).length, 1);
   assert.match((await store.getManifest()).datasetVersion, /^tdx-[a-f0-9]{16}-edit-\d+$/);
+});
+
+async function packageFixture(context, initialSource = "tdx-package") {
+  const root = await mkdtemp(path.join(os.tmpdir(), "kline-package-"));
+  const fixture = {
+    clock: "2026-07-27T16:00:00+08:00",
+    requests: 0,
+    zip: zipSync({ "sh600519.day": dayBuffer(sampleRows) }),
+  };
+  const store = await new TdxLocalStore({
+    root,
+    autoRefreshCatalog: false,
+    sourceUrl: "https://tdx.invalid/hsjday.zip",
+    nowProvider: () => new Date(fixture.clock),
+    fetcher: async (url, { headers, signal }) => {
+      fixture.requests++;
+      assert.equal(url, "https://tdx.invalid/hsjday.zip");
+      assert.equal(headers.Range, undefined);
+      if (fixture.pending) return new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        fixture.pending();
+      });
+      return new Response(fixture.zip, { status: fixture.status ?? 200 });
+    },
+  }).init();
+  context.after(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await store.createTask({ cnIncrementalSource: initialSource, assets: ["stock"], keepRawPackage: true });
+  for (let i = 0; i < 300 && store.task.status !== "completed" && store.task.status !== "failed"; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(store.task.status, "completed", store.task.error);
+  assert.equal((await store.getManifest()).incrementalSource, initialSource);
+  fixture.store = store;
+  fixture.run = async (options = {}) => {
+    const task = await store.startCnMaintenance(options);
+    await store.maintenanceRunPromise;
+    return task;
+  };
+  return fixture;
+}
+
+test("每日完整包重新下载并替换同长度修订，保留范围、原始包和新上市品种，排除盘中日线", async context => {
+  const f = await packageFixture(context);
+  const { store } = f;
+  const revised = sampleRows.map(row => ({ ...row, close: 10.9, low: 9.8 }));
+  f.zip = zipSync({ "sh600519.day": dayBuffer(revised) });
+  assert.equal((await f.run()).status, "completed");
+  assert.equal((await store.getCandles("600519.SH")).candles.at(-1).close, 10.9);
+  assert.deepEqual(await readFile(store.packageFile), Buffer.from(f.zip));
+  f.clock = "2026-07-28T14:59:00+08:00";
+  assert.equal((await f.run({ automatic: true })).deferred, true);
+  assert.equal(f.requests, 2);
+  const today = { ...sampleRows[2], date: 20260728 };
+  f.zip = zipSync({
+    "sh600519.day": dayBuffer([...sampleRows, today, { ...today, date: 20260729 }]),
+    "sz000001.day": dayBuffer([today]),
+    "sh000001.day": dayBuffer([today]),
+  });
+  assert.equal((await f.run()).status, "completed");
+  const beforeClose = await store.getManifest();
+  assert.equal(beforeClose.instruments.length, 1);
+  assert.equal((await store.getCandles("600519.SH")).candles.length, 3);
+  f.clock = "2026-07-28T15:01:00+08:00";
+  const updated = await f.run({ automatic: true });
+  assert.equal(updated.status, "completed", updated.error);
+  assert.equal(updated.progress.targetBars, 2);
+  assert.equal(f.requests, 4);
+  const afterClose = await store.getManifest();
+  assert.equal(beforeClose.checksum, afterClose.checksum);
+  assert.notEqual(beforeClose.datasetVersion, afterClose.datasetVersion);
+  assert.deepEqual((await store.getInstruments()).map(i => i.id), ["000001.SZ", "600519.SH"]);
+  assert.equal((await store.getCandles("600519.SH")).candles.length, 4);
+  assert.equal((await store.getManifest()).incrementalSource, "tdx-package");
+  await assert.rejects(store.startCnMaintenance({ mode: "repair" }), /完整包/);
+});
+
+test("切换完整包失败、旧包和坏包都保留原数据及备份，继续维护时重新下载", async context => {
+  const f = await packageFixture(context, "tdx-realtime");
+  const { store } = f;
+  const original = await store.getManifest();
+  const backup = await readFile(store.packageFile);
+  for (const zip of [
+    Buffer.from("invalid"),
+    zipSync({ "sh600519.day": dayBuffer(sampleRows.slice(0, 2)) }),
+    zipSync({ "sh600519.day": dayBuffer(sampleRows), "sz000001.day": Buffer.alloc(33) }),
+  ]) {
+    f.zip = zip;
+    const failed = await f.run({ mode: "switch-package" });
+    assert.equal(failed.status, "failed");
+    assert.equal(await store.getManifest(), original);
+    assert.deepEqual(await readFile(store.packageFile), backup);
+    assert.equal((await store.getCandles("600519.SH")).candles.at(-1).close, 11.2);
+  }
+  f.zip = backup;
+  await store.resumeCnMaintenance();
+  await store.maintenanceRunPromise;
+  assert.equal(store.maintenanceTask.status, "completed", store.maintenanceTask.error);
+  assert.equal((await store.getManifest()).incrementalSource, "tdx-package");
+  assert.equal(f.requests, 5);
+});
+
+test("完整包暂停后自动更新尊重手动暂停，重新下载未发布的目标日只补查一次", async context => {
+  const f = await packageFixture(context);
+  const { store } = f;
+  const downloading = new Promise(resolve => { f.pending = resolve; });
+  await store.startCnMaintenance();
+  await downloading;
+  await store.pauseCnMaintenance();
+  await store.maintenanceRunPromise;
+  assert.equal(store.maintenanceTask.status, "paused");
+  await assert.rejects(store.startCnMaintenance({ automatic: true }), /暂停/);
+  f.pending = null;
+  f.clock = "2026-07-28T16:00:00+08:00";
+  await store.resumeCnMaintenance();
+  await store.maintenanceRunPromise;
+  assert.equal(store.maintenanceTask.progress.targetBars, 0);
+  assert.equal((await f.run({ automatic: true })).recheck, true);
 });

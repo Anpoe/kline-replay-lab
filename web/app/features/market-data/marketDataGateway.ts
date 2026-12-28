@@ -230,7 +230,7 @@ export function createMarketDataGateway(fetcher: MarketDataGatewayFetch) {
 
   const cnMaintenanceAction = <T = unknown>(
     action: "start" | "pause" | "resume",
-    mode: "incremental" | "repair" = "incremental",
+    mode: "incremental" | "repair" | "switch-package" = "incremental",
     repairDays = 30,
     signal?: AbortSignal,
   ) => requestJson<T>(

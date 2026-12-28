@@ -145,14 +145,16 @@ async function inspectCnUpdate(
       reason: "初始化方案未设置日线增量来源，已跳过自动更新",
     };
   }
-  if (incrementalSource === "tdx-realtime") {
+  if (incrementalSource === "tdx-realtime" || incrementalSource === "tdx-package") {
     return {
       existing: true,
       configured: true,
       needsUpdate: true,
       latestDate: dateFromTimestamp(latestTimestamp),
       expectedLatestDate: null,
-      reason: `通达信不复权日线可直接拉取最新交易日快照${local.corporateActionsEnabled ? "，并维护权息信息" : ""}`,
+      reason: incrementalSource === "tdx-package"
+        ? "收盘后重新下载通达信官方完整日线包（不复权）"
+        : `通达信不复权日线可直接拉取最新交易日快照${local.corporateActionsEnabled ? "，并维护权息信息" : ""}`,
     };
   }
   try {

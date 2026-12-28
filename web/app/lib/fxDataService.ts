@@ -1,8 +1,8 @@
+import { changedFxCandles, closedFxPeriods, fxAggregationStart } from "./fx/closedPeriods.ts";
 import {
   GOLD_INSTRUMENT_CATALOG,
   FX_INSTRUMENT_CATALOG,
   FX_TIMEFRAME_MS,
-  getFxCandleEndTimestamp,
   getMarketInstrumentDefinition,
   type MarketInstrumentDefinition,
   type MarketInstrumentId,
@@ -12,9 +12,7 @@ import {
 import { TIMEFRAME_IDS, timeframeLabel } from "./timeframeCatalog.ts";
 import { withMarketDataWrite } from "./marketDataWriteGuard.ts";
 import {
-  aggregate5mToTimeframe,
   aggregateM1To5m,
-  bucketStartTimestamp,
   findFxCandleGaps,
   isExpectedDukascopyClosureGap,
   type FxCandle,
@@ -87,6 +85,7 @@ type FxTaskCreateInput = {
 
 type FxTaskCursor = {
   historyNextStartDate?: string;
+  recheckedDate?: string;
   /** Stable plan and first uncommitted UTC day, independent of the last bar. */
   incrementalStartTimestamp?: number;
   incrementalNextStartDate?: string;
@@ -124,7 +123,6 @@ const DEFAULT_DATE = "1970-01-01";
 // page cache between chunks. Large M1 ranges can otherwise make the UI and
 // status endpoint appear offline while a multi-gigabyte database is writing.
 const HISTORICAL_CHUNK_DAYS = 7;
-const HIGHER_TIMEFRAME_LOOKBACK_DAYS = 42;
 const DUKASCOPY_INCREMENTAL_OVERLAP_MINUTES = 3;
 // Commit one complete UTC day at a time. A provider 429 must not discard
 // earlier days in the same request; the next retry should resume at the
@@ -193,12 +191,12 @@ function totalDaysForTask(task: Pick<FxTaskRow, "startDate" | "endDate">) {
   return Math.max(1, Math.floor((Date.parse(`${task.endDate}T00:00:00Z`) - Date.parse(`${task.startDate}T00:00:00Z`)) / 86_400_000) + 1);
 }
 
-function getTargetTimeframes(value: unknown, includeMissingDefaults = false) {
+function getTargetTimeframes(value: unknown) {
   const values = Array.isArray(value) ? value : DEFAULT_TARGET_TIMEFRAMES;
   const result = [...new Set(values.filter((item): item is FxTimeframe => (
     typeof item === "string" && VALID_TARGET_TIMEFRAMES.has(item as FxTimeframe)
   )))];
-  if (!result.length || includeMissingDefaults) return [...DEFAULT_TARGET_TIMEFRAMES];
+  if (!result.length) return [...DEFAULT_TARGET_TIMEFRAMES];
   return result;
 }
 
@@ -456,11 +454,7 @@ async function persistCandles(
     WHERE instrument_id = ? AND timeframe = ? AND adjustment_type = 'none' AND source = ?`)
     .bind(task.instrumentId, timeframe, source)
     .first<{ barCount: number; firstTimestamp: number; lastTimestamp: number }>();
-  const existingRange = await db.prepare(`SELECT COUNT(*) AS barCount FROM candles
-    WHERE instrument_id = ? AND timeframe = ? AND adjustment_type = 'none' AND source = ?
-    AND timestamp BETWEEN ? AND ?`)
-    .bind(task.instrumentId, timeframe, source, firstTimestamp, lastTimestamp)
-    .first<{ barCount: number }>();
+  let replaced = 0;
   const rowsPerBatch = 1_000;
   let nextHeartbeat = 2_048;
   for (let batchStart = 0; batchStart < candles.length; batchStart += rowsPerBatch) {
@@ -474,6 +468,11 @@ async function persistCandles(
       candle.volume,
       candle.turnover,
     ]));
+    const existing = await db.prepare(`SELECT COUNT(*) AS n FROM candles
+      WHERE instrument_id = ? AND timeframe = ? AND adjustment_type = 'none' AND source = ?
+      AND timestamp IN (SELECT json_extract(value, '$[0]') FROM json_each(?))`)
+      .bind(task.instrumentId, timeframe, source, payload).first<{ n: number }>();
+    replaced += Number(existing?.n ?? 0);
     await db.prepare(`INSERT OR REPLACE INTO candles
       (instrument_id, timeframe, timestamp, open, high, low, close, volume, turnover,
        adjustment_type, source, quality_flags)
@@ -500,7 +499,7 @@ async function persistCandles(
   // A full COUNT/MIN/MAX scan becomes extremely expensive once M1 history is
   // several gigabytes. Count only the incoming timestamp window and merge it
   // with the persisted coverage row. This also keeps retries idempotent.
-  const addedBars = Math.max(0, uniqueTimestampCount - Number(existingRange?.barCount ?? 0));
+  const addedBars = uniqueTimestampCount - replaced;
   let coverage = previousCoverage
     ? {
         barCount: Number(previousCoverage.barCount) + addedBars,
@@ -529,28 +528,6 @@ async function persistCandles(
     )
     .run();
   return candles.length;
-}
-
-async function isCandleRangeCovered(
-  db: D1Database,
-  task: FxTaskRow,
-  timeframe: string,
-  source: string,
-  candles: readonly FxCandle[],
-) {
-  if (!candles.length) return true;
-  const firstTimestamp = candles.reduce((minimum, candle) => Math.min(minimum, candle.timestamp), Number.POSITIVE_INFINITY);
-  const lastTimestamp = candles.reduce((maximum, candle) => Math.max(maximum, candle.timestamp), Number.NEGATIVE_INFINITY);
-  const coverage = await db.prepare(`SELECT first_timestamp AS firstTimestamp, last_timestamp AS lastTimestamp
-    FROM candle_coverage
-    WHERE instrument_id = ? AND timeframe = ? AND adjustment_type = 'none' AND source = ?`)
-    .bind(task.instrumentId, timeframe, source)
-    .first<{ firstTimestamp: number; lastTimestamp: number }>();
-  return Boolean(
-    coverage
-    && Number(coverage.firstTimestamp) <= firstTimestamp
-    && Number(coverage.lastTimestamp) >= lastTimestamp,
-  );
 }
 
 function isoTimestamp(timestamp: number | null | undefined) {
@@ -718,25 +695,9 @@ async function runHistoricalTask(db: D1Database, task: FxTaskRow, instrument: Ma
     },
   );
   if (await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
-  if (!(await isCandleRangeCovered(db, task, "5m", FX_SOURCE_DUKASCOPY, base))) {
-    inserted += await persistCandles(db, task, "5m", FX_SOURCE_DUKASCOPY, base);
-  }
+  inserted += await reconcileFxPeriods(db, task, Date.parse(chunkStart),
+    Math.min(Date.parse(addUtcDays(chunkEnd, 1)), Date.parse(addUtcDays(latestCompletedDukascopyDate(), 1))));
   if (await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
-
-  const targetTimeframes = getTargetTimeframes(parseJson<unknown>(task.targetTimeframesJson, [...DEFAULT_TARGET_TIMEFRAMES]), true);
-  const currentChunkLastTimestamp = base.at(-1)?.timestamp ?? Date.parse(`${chunkEnd}T23:59:59Z`);
-  const recent = await readRecentBaseCandles(db, task, currentChunkLastTimestamp, currentChunkLastTimestamp);
-  const higher: Array<[FxTimeframe, FxCandle[]]> = [];
-  for (const timeframe of targetTimeframes) {
-    if (timeframe === "1m" || timeframe === "5m") continue;
-    higher.push([timeframe, aggregate5mToTimeframe(recent, timeframe)]);
-  }
-  for (const [timeframe, candles] of higher) {
-    // Re-write every affected higher-period bucket. A monthly bucket can be
-    // persisted partially by an earlier chunk while keeping the same first and
-    // last timestamps, so range coverage alone cannot detect an OHLCV change.
-    inserted += await persistCandles(db, task, timeframe, FX_SOURCE_DUKASCOPY, candles);
-  }
   const currentQuality = qualityFromDukascopy(parsed.report, base, inserted, null);
   const previousQuality = parseJson<Partial<QualitySummary>>(task.qualityReportJson, {});
   const nextStartDate = addUtcDays(chunkEnd, 1);
@@ -781,69 +742,35 @@ async function runHistoricalTask(db: D1Database, task: FxTaskRow, instrument: Ma
   });
 }
 
-async function readRecentBaseCandles(
-  db: D1Database,
-  task: FxTaskRow,
-  fromTimestamp: number,
-  throughTimestamp: number,
-) {
-  return readBaseCandles(db, task, Math.max(0, fromTimestamp - HIGHER_TIMEFRAME_LOOKBACK_DAYS * 86_400_000), throughTimestamp);
-}
-
-async function readBaseCandles(db: D1Database, task: FxTaskRow, fromTimestamp: number, throughTimestamp: number) {
-  const rows = await db.prepare(`SELECT timestamp, open, high, low, close, volume, turnover
-    FROM candles WHERE instrument_id = ? AND timeframe = '5m' AND adjustment_type = 'none'
-    AND timestamp BETWEEN ? AND ? ORDER BY timestamp ASC`)
-    .bind(
-      task.instrumentId,
-      fromTimestamp,
-      throughTimestamp,
-    )
-    .all<Record<string, unknown>>();
+async function readFxRange(db: D1Database, task: FxTaskRow, timeframe: FxTimeframe, from: number, until: number) {
+  const rows = await db.prepare(`SELECT timestamp, open, high, low, close, volume
+    FROM candles WHERE instrument_id = ? AND timeframe = ? AND adjustment_type = 'none'
+    AND timestamp >= ? AND timestamp < ? ORDER BY timestamp`)
+    .bind(task.instrumentId, timeframe, from, until).all<Record<string, unknown>>();
   return rows.results.map(asCandle);
 }
 
-async function restoreMissingCalendarCandles(db: D1Database, task: FxTaskRow, start: number, through: number) {
-  let inserted = 0;
-  // Keep long repairs bounded. Each batch reads one month plus any week that
-  // straddles it, and only writes buckets with an observed closing boundary.
-  for (const timeframe of ["1w", "1mo"] as const) {
-    let from = bucketStartTimestamp(start, timeframe);
-    while (from < through) {
-      if (await isTaskStopped(db, task.id)) return inserted;
-      const to = Math.min(through, from + 28 * 86_400_000);
-      const target = bucketStartTimestamp(to, timeframe);
-      const end = getFxCandleEndTimestamp(target, timeframe);
-      const base = await readBaseCandles(db, task, from, Math.min(end - 1, through - 1));
-      const existing = await db.prepare(`SELECT timestamp FROM candles WHERE instrument_id = ? AND timeframe = ?
-        AND adjustment_type = 'none' AND timestamp >= ? AND timestamp < ?`)
-        .bind(task.instrumentId, timeframe, from, end).all<{ timestamp: number }>();
-      const timestamps = new Set(existing.results.map((row) => Number(row.timestamp)));
-      const missing = aggregate5mToTimeframe(base, timeframe).filter((candle) =>
-        !timestamps.has(candle.timestamp) && getFxCandleEndTimestamp(candle.timestamp, timeframe) <= through);
-      for (const candle of missing) inserted += await persistCandles(db, task, timeframe, FX_SOURCE_DUKASCOPY, [candle]);
-      from = end;
+// Rebuild only closed buckets. Carry earlier M5 history across UTC chunks
+// (including legacy imports predating M1), and never replace an open tail.
+async function reconcileFxPeriods(db: D1Database, task: FxTaskRow, start: number, through: number) {
+  let written = 0;
+  for (let from = start; from < through;) {
+    const until = Math.min(through, from + HISTORICAL_CHUNK_DAYS * 86_400_000);
+    const minutes = await readFxRange(db, task, "1m", from, until);
+    const legacyEnd = minutes.length ? Math.floor(minutes[0].timestamp / 300_000) * 300_000 : until;
+    const prefix = await readFxRange(db, task, "5m", fxAggregationStart(from), legacyEnd);
+    const periods = closedFxPeriods(minutes, from, until, prefix);
+    for (const [tf, expected] of periods) {
+      if (!expected.length) continue;
+      const stored = await readFxRange(db, task, tf, expected[0].timestamp, until);
+      const changes = changedFxCandles(expected, stored);
+      if (!changes.length) continue;
+      if (await isTaskStopped(db, task.id)) return written;
+      written += await persistCandles(db, task, tf, FX_SOURCE_DUKASCOPY, changes);
     }
+    from = until;
   }
-  return inserted;
-}
-
-async function readRecentMinuteCandles(
-  db: D1Database,
-  task: FxTaskRow,
-  fromTimestamp: number,
-  throughTimestamp: number,
-) {
-  const rows = await db.prepare(`SELECT timestamp, open, high, low, close, volume, turnover
-    FROM candles WHERE instrument_id = ? AND timeframe = '1m' AND adjustment_type = 'none'
-    AND timestamp BETWEEN ? AND ? ORDER BY timestamp ASC`)
-    .bind(
-      task.instrumentId,
-      Math.max(0, fromTimestamp - 10 * FX_TIMEFRAME_MS["1m"]),
-      throughTimestamp,
-    )
-    .all<Record<string, unknown>>();
-  return rows.results.map(asCandle);
+  return written;
 }
 
 function rowTimestamp(row: { lastTimestamp: number | null } | null) {
@@ -856,6 +783,7 @@ async function findRecentDukascopyGapStartTimestamp(
   startDate: string,
   latestDate: string,
   lastTimestamp: number | null,
+  alreadyChecked?: Set<string>,
 ) {
   if (lastTimestamp == null) return null;
   const scanStartTimestamp = Date.parse(`${startDate}T00:00:00Z`);
@@ -867,6 +795,7 @@ async function findRecentDukascopyGapStartTimestamp(
   // as well as M1 is necessary because a previous run may have stored all
   // source minutes but skipped the derived M5/M15 materialization.
   for (const timeframe of ["1m", "5m"] as const) {
+    if (alreadyChecked && timeframe === "5m") continue;
     const interval = FX_TIMEFRAME_MS[timeframe];
     const rows = await db.prepare(`SELECT timestamp, previousTimestamp FROM (
         SELECT timestamp,
@@ -894,10 +823,29 @@ async function findRecentDukascopyGapStartTimestamp(
       if (!Number.isFinite(timestamp) || !Number.isFinite(previousTimestamp)) continue;
       if (timestamp < scanStartTimestamp) continue;
       if (isExpectedDukascopyClosureGap(previousTimestamp, timestamp, timeframe)) continue;
-      gapStarts.push(Math.max(scanStartTimestamp, previousTimestamp + interval));
+      const first = Math.max(scanStartTimestamp, previousTimestamp + interval);
+      if (!alreadyChecked) gapStarts.push(first);
+      else {
+        for (let day = first; day < timestamp; day = (Math.floor(day / 86_400_000) + 1) * 86_400_000) {
+          const date = new Date(day);
+          if (date.getUTCDay() !== 6 && !alreadyChecked.has(date.toISOString().slice(0, 10))) gapStarts.push(day);
+        }
+      }
     }
   }
   return gapStarts.length ? Math.min(...gapStarts) : null;
+}
+
+// Revisit at most one additional archive per run. Sparse quotes and holidays
+// must not keep forcing replay of the same range on subsequent days.
+async function recentArchiveToRecheck(db: D1Database, task: FxTaskRow, last: number, latest: string) {
+  const start = addUtcDays(latest, -6);
+  const prior = await db.prepare(`SELECT cursor_json AS cursorJson FROM fx_data_tasks
+    WHERE instrument_id = ? AND mode = 'update' AND status = 'completed' AND end_date >= ?
+    ORDER BY created_at DESC LIMIT 32`).bind(task.instrumentId, start).all<{ cursorJson: string }>();
+  const checked = new Set(prior.results.map(r => parseJson<FxTaskCursor>(r.cursorJson, {}).recheckedDate ?? ""));
+  const gap = await findRecentDukascopyGapStartTimestamp(db, task.instrumentId, start, latest, last, checked);
+  return gap == null ? undefined : new Date(gap).toISOString().slice(0, 10);
 }
 
 function formatCandleRange(candles: readonly FxCandle[]) {
@@ -948,15 +896,13 @@ async function runDukascopyIncrementalTask(
   const recentGapStartTimestamp = repairGaps && !hasIncrementalCursor
     ? await findRecentDukascopyGapStartTimestamp(db, task.instrumentId, task.startDate, latestDate, lastTimestamp)
     : null;
-  const restoredCalendarBars = repairGaps && !hasIncrementalCursor && lastTimestamp != null
-    ? await restoreMissingCalendarCandles(db, task, taskStartTimestamp, Math.min(lastTimestamp + FX_TIMEFRAME_MS["1m"], Date.parse(`${addUtcDays(latestDate, 1)}T00:00:00Z`)))
+  const localEnd = Math.min(Date.parse(addUtcDays(latestDate, 1)),
+    lastTimestamp == null ? 0 : Math.ceil((lastTimestamp + 1) / 86_400_000) * 86_400_000);
+  const restoredPeriods = !hasIncrementalCursor
+    ? await reconcileFxPeriods(db, task, repairGaps ? taskStartTimestamp : localEnd - 7 * 86_400_000, localEnd)
     : 0;
-  if (repairGaps && !hasIncrementalCursor && await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
+  if (!hasIncrementalCursor && await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
 
-  // Daily updates only continue from the latest stored source bar. Gap
-  // scanning is deliberately opt-in so a routine update never replays an old
-  // range. The repair action scans the bounded recent window and starts at its
-  // earliest repairable gap when one exists.
   if (repairGaps && !hasIncrementalCursor && recentGapStartTimestamp == null && lastTimestamp != null) {
     const quality = qualityFromDukascopy(
       emptyDukascopyQualityReport(),
@@ -964,7 +910,7 @@ async function runDukascopyIncrementalTask(
       0,
       historyBoundary,
     );
-    const cumulative = Number(task.insertedCount ?? 0) + restoredCalendarBars;
+    const cumulative = Number(task.insertedCount ?? 0) + restoredPeriods;
     return updateTask(db, task.id, {
       status: "completed",
       stage: "completed",
@@ -998,7 +944,15 @@ async function runDukascopyIncrementalTask(
   // on every one-day chunk re-downloads the same day's 23:56-23:59 forever.
   // Persist the current day before any writes, and advance it only after all
   // periods are committed, so an interrupted aggregation retries that day.
-  const requestedStartTimestamp = hasIncrementalCursor
+  const tailDate = new Date(initialStartTimestamp).toISOString().slice(0, 10);
+  const candidate = !repairGaps && !hasIncrementalCursor && lastTimestamp != null
+    ? await recentArchiveToRecheck(db, task, lastTimestamp, latestDate)
+    : undefined;
+  const recheckedDate = candidate && candidate < tailDate ? candidate : cursor.recheckedDate;
+  // Always finish the newest data before a bounded historical recheck.
+  const isRecheck = hasIncrementalCursor && !!recheckedDate && cursor.incrementalNextStartDate === recheckedDate;
+  const requestedStartTimestamp = isRecheck ? Date.parse(recheckedDate)
+    : hasIncrementalCursor
     ? Math.max(cursor.incrementalStartTimestamp!, Date.parse(`${cursor.incrementalNextStartDate}T00:00:00Z`))
     : initialStartTimestamp;
   const requestedStartDate = Number.isFinite(requestedStartTimestamp)
@@ -1008,7 +962,7 @@ async function runDukascopyIncrementalTask(
     latestDate,
     addUtcDays(requestedStartDate, DUKASCOPY_INCREMENTAL_CHUNK_DAYS - 1),
   );
-  const hasRemainingChunks = requestedEndDate < latestDate;
+  const hasRemainingChunks = !isRecheck && (requestedEndDate < latestDate || !!recheckedDate);
 
   if (!Number.isFinite(requestedStartTimestamp) || requestedStartDate > latestDate) {
     const quality = qualityFromDukascopy(
@@ -1039,8 +993,8 @@ async function runDukascopyIncrementalTask(
 
   const incrementalStartTimestamp = hasIncrementalCursor ? cursor.incrementalStartTimestamp! : requestedStartTimestamp;
   const planStartDate = new Date(incrementalStartTimestamp).toISOString().slice(0, 10);
-  const totalDays = Math.floor((Date.parse(`${latestDate}T00:00:00Z`) - Date.parse(`${planStartDate}T00:00:00Z`)) / 86_400_000) + 1;
-  const completedDaysBefore = Math.floor((Date.parse(`${requestedStartDate}T00:00:00Z`) - Date.parse(`${planStartDate}T00:00:00Z`)) / 86_400_000);
+  const totalDays = Math.floor((Date.parse(latestDate) - Date.parse(planStartDate)) / 86_400_000) + 1 + Number(!!recheckedDate);
+  const completedDaysBefore = isRecheck ? totalDays - 1 : Math.floor((Date.parse(`${requestedStartDate}T00:00:00Z`) - Date.parse(`${planStartDate}T00:00:00Z`)) / 86_400_000);
   const dayProgress = (fraction: number) => ({
     completed: completedDaysBefore + (fraction === 1 ? 1 : 0),
     total: totalDays,
@@ -1051,17 +1005,19 @@ async function runDukascopyIncrementalTask(
     ...cursor,
     historyBoundary,
     incrementalStartTimestamp,
+    recheckedDate,
     incrementalNextStartDate: requestedStartDate,
   };
   const nextDayCursor: FxTaskCursor = {
     ...activeCursor,
-    incrementalNextStartDate: addUtcDays(requestedEndDate, 1),
+    incrementalNextStartDate: isRecheck ? addUtcDays(latestDate, 1)
+      : requestedEndDate === latestDate && recheckedDate ? recheckedDate : addUtcDays(requestedEndDate, 1),
   };
   await updateTask(db, task.id, {
     stage: "download",
     stageProgress: 10,
     progress: dayProgress(0),
-    insertedCount: Number(task.insertedCount ?? 0) + restoredCalendarBars,
+    insertedCount: Number(task.insertedCount ?? 0) + restoredPeriods,
     cursor: activeCursor,
     message: repairGaps
       ? `正在修复${marketName}缺口：请求 M1 ${requestedStartDate} 至 ${requestedEndDate}`
@@ -1099,15 +1055,21 @@ async function runDukascopyIncrementalTask(
   }
   if (await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
 
-  const writeCandles = parsed.candles.filter((candle) => candle.timestamp >= requestedStartTimestamp);
+  // The feed already returned a full day. Recheck its earlier minutes too.
+  const dayStart = Date.parse(requestedStartDate);
+  const dayEnd = Date.parse(addUtcDays(requestedEndDate, 1));
+  const writeCandles = parsed.candles.filter(candle => candle.timestamp >= dayStart && candle.timestamp < dayEnd);
   await updateTask(db, task.id, {
     stage: "parse",
     stageProgress: 35,
     progress: dayProgress(0.35),
     message: `Dukascopy 返回 ${writeCandles.length.toLocaleString()} 根${marketName}已完成 M1 K 线`,
   });
-  const cumulativeBefore = Number(task.insertedCount ?? 0) + restoredCalendarBars;
+  const cumulativeBefore = Number(task.insertedCount ?? 0) + restoredPeriods;
+  const previousQuality = parseJson<Partial<QualitySummary>>(task.qualityReportJson, {});
   if (!writeCandles.length) {
+    const restored = await reconcileFxPeriods(db, task, dayStart, dayEnd);
+    if (await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
     const quality = qualityFromDukascopy(parsed.report ?? emptyDukascopyQualityReport(), [], 0, historyBoundary);
     return updateTask(db, task.id, {
       status: hasRemainingChunks ? "queued" : "completed",
@@ -1120,8 +1082,8 @@ async function runDukascopyIncrementalTask(
         lastCompleteTimestamp: lastTimestamp,
         nextStartTimestamp: lastTimestamp == null ? null : lastTimestamp + FX_TIMEFRAME_MS["1m"],
       },
-      quality: { ...quality, insertedBars: cumulativeBefore },
-      insertedCount: cumulativeBefore,
+      quality: mergeQuality(previousQuality, quality, cumulativeBefore + restored, historyBoundary),
+      insertedCount: cumulativeBefore + restored,
       message: hasRemainingChunks
         ? `${marketName}已检查 ${requestedStartDate}，当日没有可写入的 M1 K 线，继续下一日`
         : repairGaps
@@ -1141,57 +1103,20 @@ async function runDukascopyIncrementalTask(
       ? `正在写入 Dukascopy ${marketName} 缺口，并刷新 M5 与高周期`
       : `正在写入 Dukascopy ${marketName} M1，并刷新 M5 与高周期`,
   });
-  let inserted = await persistCandles(db, task, "1m", FX_SOURCE_DUKASCOPY, writeCandles);
-  // The request can begin at an internal M1/M5 gap while newer M1 candles are
-  // already present. Use that repair start for derived materialization too;
-  // using historyBoundary here only refreshed the newest tail and left old
-  // M5/M15 holes visible in charts.
-  const fiveMinuteRefreshStart = bucketStartTimestamp(requestedStartTimestamp - 1, "5m");
-  const completeThroughExclusive = writeCandles.at(-1)!.timestamp + FX_TIMEFRAME_MS["1m"];
-  const recentMinutes = await readRecentMinuteCandles(
-    db,
-    task,
-    fiveMinuteRefreshStart,
-    writeCandles.at(-1)!.timestamp,
-  );
-  const fiveMinuteCandles = aggregateM1To5m(recentMinutes).filter((candle) => (
-    candle.timestamp >= fiveMinuteRefreshStart
-    && candle.timestamp + FX_TIMEFRAME_MS["5m"] <= completeThroughExclusive
-  ));
-  if (fiveMinuteCandles.length) {
-    inserted += await persistCandles(db, task, "5m", FX_SOURCE_DUKASCOPY, fiveMinuteCandles);
-  }
-  const recent = fiveMinuteCandles.length
-    ? await readRecentBaseCandles(
-        db,
-        task,
-        fiveMinuteCandles[0].timestamp,
-        fiveMinuteCandles.at(-1)!.timestamp,
-      )
-    : [];
-  const targetTimeframes = getTargetTimeframes(parseJson<unknown>(task.targetTimeframesJson, [...DEFAULT_TARGET_TIMEFRAMES]), true);
-  const higher: Array<[FxTimeframe, FxCandle[]]> = [];
-  for (const timeframe of targetTimeframes) {
-    if (timeframe === "1m" || timeframe === "5m") continue;
-    higher.push([timeframe, aggregate5mToTimeframe(recent, timeframe)]);
-  }
-  for (const [timeframe, candles] of higher) {
-    // A higher-period bucket may begin before the first repaired M1/M5 bar
-    // (for example an H4 or daily bucket), so rewrite that containing bucket
-    // as well. Completion filtering below still excludes unfinished tails.
-    const completed = candles.filter((candle) => {
-      const end = getFxCandleEndTimestamp(candle.timestamp, timeframe);
-      // The next session may supply the first quote after a week or month
-      // ends. Persist that closed bucket even though the new quote belongs
-      // to a different one.
-      return end >= requestedStartTimestamp && end <= completeThroughExclusive;
-    });
-    inserted += await persistCandles(db, task, timeframe, FX_SOURCE_DUKASCOPY, completed);
-  }
+  const existingMinutes = await readFxRange(db, task, "1m", dayStart, dayEnd);
+  const changes = changedFxCandles(writeCandles, existingMinutes);
+  let inserted = await persistCandles(db, task, "1m", FX_SOURCE_DUKASCOPY, changes);
+  inserted += await reconcileFxPeriods(db, task, dayStart,
+    isRecheck ? Math.max(dayEnd, localEnd) : dayEnd);
+  if (await isTaskStopped(db, task.id)) return getFxTask(db, task.id);
 
   const nextLastTimestamp = Math.max(writeCandles.at(-1)!.timestamp, lastTimestamp ?? 0);
   const cumulative = cumulativeBefore + inserted;
-  const quality = qualityFromDukascopy(parsed.report, writeCandles, inserted, historyBoundary);
+  const quality = qualityFromDukascopy(parsed.report, aggregateM1To5m(writeCandles), inserted, historyBoundary);
+  quality.earliestTimestamp = isoTimestamp(writeCandles[0].timestamp);
+  quality.latestTimestamp = isoTimestamp(writeCandles.at(-1)!.timestamp);
+  const known = new Set(existingMinutes.map(c => c.timestamp));
+  quality.correctedBars = changes.filter(c => known.has(c.timestamp)).length;
   return updateTask(db, task.id, {
     status: hasRemainingChunks ? "queued" : "completed",
     stage: hasRemainingChunks ? "persist" : "completed",
@@ -1203,7 +1128,7 @@ async function runDukascopyIncrementalTask(
       lastCompleteTimestamp: nextLastTimestamp,
       nextStartTimestamp: nextLastTimestamp == null ? null : nextLastTimestamp + FX_TIMEFRAME_MS["1m"],
     },
-    quality: { ...quality, insertedBars: cumulative },
+    quality: mergeQuality(previousQuality, quality, cumulative, historyBoundary),
     insertedCount: cumulative,
     message: hasRemainingChunks
       ? `Dukascopy ${marketName}${repairGaps ? "缺口修复" : "每日增量更新"}已完成分片：处理 ${writeCandles.length.toLocaleString()} 根 M1（${formatCandleRange(writeCandles) ?? "范围未知"}），写入 ${inserted.toLocaleString()} 根 K 线，等待下一分片`

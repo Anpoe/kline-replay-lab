@@ -264,7 +264,9 @@ export function createBackgroundAutoUpdateRunner({
       },
       {
         attempts: CN_POLL_LIMIT,
-        progress: payload => payload.maintenanceTask.nextInstrumentIndex,
+        progress: ({ maintenanceTask: task }) => task.kind === "tdx-package-daily-maintenance"
+          ? (task.progress.downloadedBytes ?? 0) + (task.progress.processedFiles ?? 0)
+          : task.nextInstrumentIndex,
         intervalMs: 900,
         timeoutMessage: "A 股自动更新等待超时，请到数据页查看任务状态",
       },
@@ -272,7 +274,7 @@ export function createBackgroundAutoUpdateRunner({
     const task = payload.maintenanceTask;
     // Native historical bars can finish yesterday's catch-up before today's
     // close. The target is fixed at task creation, even if it ran past 15:00.
-    const historical = task.kind === "tdx-realtime-daily-maintenance";
+    const historical = task.kind === "tdx-realtime-daily-maintenance" || task.kind === "tdx-package-daily-maintenance";
     if (task.deferred === true || (historical && (
       !latestClosedRealtimeDate(now) || task.dates?.at(-1) !== latestClosedCnDate(now, "compact")
     ))) return "deferred";

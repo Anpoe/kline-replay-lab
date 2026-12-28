@@ -161,6 +161,7 @@ type LocalDataTask = {
     initialSource?: string;
     provider?: string;
     cnIncrementalSource?: string;
+    incrementalSource?: string;
     includeCorporateActions?: boolean;
   };
   updatedAt: string;
@@ -202,6 +203,7 @@ type CatalogTask = {
   error?: string | null;
 };
 type CnMaintenanceTask = {
+  stage?: string;
   id: string;
   kind?: "tdx-realtime-daily-maintenance" | "tdx-native-gap-repair" | "tushare-cn-daily-maintenance" | string;
   source?: string;
@@ -214,6 +216,10 @@ type CnMaintenanceTask = {
   assets?: string[];
   nextDateIndex: number;
   progress: {
+    downloadedBytes?: number;
+    totalBytes?: number;
+    processedFiles?: number;
+    totalFiles?: number;
     processedDates: number;
     totalDates: number;
     receivedRows: number;
@@ -242,7 +248,7 @@ type AdvancedSetup = {
   minimumTimeframe: TimeframeId;
   historyRange: "all" | "20y" | "10y";
   cnInitialSource: "baostock" | "tdxquant" | "tdx-zip" | "tushare";
-  cnIncrementalSource: "baostock" | "tushare" | "tdxquant" | "tdx-realtime" | "none";
+  cnIncrementalSource: "baostock" | "tushare" | "tdxquant" | "tdx-realtime" | "tdx-package" | "none";
   usSource: "none" | "alpaca";
   keepRawPackage: boolean;
   includeCorporateActions: boolean;
@@ -313,6 +319,7 @@ function incrementalSourceLabel(value: string | null | undefined) {
   if (value === "baostock") return "BaoStock 前复权";
   if (value === "tushare") return "Tushare daily 不复权";
   if (value === "tdxquant") return "TdxQuant";
+  if (value === "tdx-package") return "通达信每日完整包（不复权）";
   if (value === "none") return "未设置增量";
   return "通达信历史日线不复权";
 }
@@ -431,7 +438,7 @@ export function DataSourceManager({
           stored[key] ?? current[key as keyof AdvancedSetup],
         ])) as AdvancedSetup;
         if (restored.cnInitialSource === "tdx-zip"
-          && !["none", "tushare", "tdx-realtime"].includes(restored.cnIncrementalSource)) {
+          && !["none", "tushare", "tdx-realtime", "tdx-package"].includes(restored.cnIncrementalSource)) {
           restored.cnIncrementalSource = "tdx-realtime";
         }
         if (restored.cnInitialSource === "baostock"
@@ -552,7 +559,7 @@ export function DataSourceManager({
       setLocalTask(data.task ?? null);
       setLocalDataset(data.dataset ?? null);
       setLocalServiceError(available ? "" : data.error ?? "");
-      return { available, recovered };
+      return { available, recovered, initialized: data.task?.status === "completed" };
     } catch (error) {
       localServiceAvailableRef.current = false;
       setLocalServiceAvailable(false);
@@ -561,9 +568,20 @@ export function DataSourceManager({
       setLocalServiceError(error instanceof Error && error.message
         ? error.message
         : "本机数据服务未启动。请关闭当前窗口后重新启动本地控制面板。");
-      return { available: false, recovered: false };
+      return { available: false, recovered: false, initialized: false };
     }
   }, [marketDataGateway]);
+
+  const restorePackageSelection = () => {
+    if (localDataset?.incrementalSource !== "tdx-package") return;
+    setAdvanced(value => ({
+      ...value,
+      cnMarket: true,
+      minimumTimeframe: "1d",
+      cnInitialSource: "tdx-zip",
+      cnIncrementalSource: "tdx-package",
+    }));
+  };
 
   const loadCatalogTask = useCallback(async () => {
     try {
@@ -627,10 +645,13 @@ export function DataSourceManager({
   useEffect(() => {
     if (market !== "CN" || !localTask || !["queued", "running"].includes(localTask.status)) return;
     const timer = window.setInterval(() => {
-      void loadLocalTask().then(notifyDataChanged);
+      void loadLocalTask().then(({ initialized }) => {
+        if (initialized) void loadCnMaintenanceTask();
+        notifyDataChanged();
+      });
     }, 900);
     return () => window.clearInterval(timer);
-  }, [loadLocalTask, localTask, market, notifyDataChanged]);
+  }, [loadCnMaintenanceTask, loadLocalTask, localTask, market, notifyDataChanged]);
 
   useEffect(() => {
     if (market !== "CN") return;
@@ -656,11 +677,14 @@ export function DataSourceManager({
     if (market !== "CN" || !cnMaintenanceTask || !["queued", "running"].includes(cnMaintenanceTask.status)) return;
     const timer = window.setInterval(() => {
       void loadCnMaintenanceTask().then((task) => {
-        if (task?.status === "completed") notifyDataChanged();
+        if (task?.status === "completed") {
+          if (task.source === "tdx-package") void loadLocalTask();
+          notifyDataChanged();
+        }
       });
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [cnMaintenanceTask, loadCnMaintenanceTask, market, notifyDataChanged]);
+  }, [cnMaintenanceTask, loadCnMaintenanceTask, loadLocalTask, market, notifyDataChanged]);
 
   useEffect(() => {
     const reload = () => {
@@ -718,6 +742,7 @@ export function DataSourceManager({
       }
       setSavedPlan(saved);
       setLocalTask(result.task);
+      if (result.task.status === "completed") void loadCnMaintenanceTask();
       setLocalServiceAvailable(true);
       setLocalServiceError("");
       setNotice(planSaved
@@ -768,14 +793,18 @@ export function DataSourceManager({
 
   const updateCnMaintenance = async (
     action: "start" | "pause" | "resume",
-    mode: "incremental" | "repair" = "incremental",
+    mode: "incremental" | "repair" | "switch-package" = "incremental",
   ) => {
-    if (action === "start" && !incrementalEnabled) {
+    if (action === "start" && mode !== "switch-package" && !incrementalEnabled) {
       setNotice("初始化方案未设置日线增量来源，当前不能执行每日更新或缺口修复。");
       return;
     }
     if (action === "start") {
-      const prompt = localUsesBaoStock
+      const prompt = mode === "switch-package"
+        ? "立即下载通达信官方完整日线包？成功后改为每次更新都重新下载完整包（不复权），会增加流量和临时磁盘占用。每日定时执行需开启自动更新。"
+        : dailyPackage
+          ? "重新下载通达信官方完整日线包？导入成功后替换本地不复权日线。"
+          : localUsesBaoStock
         ? mode === "incremental"
           ? "系统将回查最近 30 个自然日，使用 BaoStock 自动补齐漏掉的前复权日线并校正已有数据。确定开始吗？"
           : "系统将回查最近 30 个自然日，使用 BaoStock 修复 A 股前复权日线缺口；停牌和休市不会造数据。确定开始吗？"
@@ -791,7 +820,9 @@ export function DataSourceManager({
     setMaintenanceBusy(true);
     setNotice(action === "pause"
       ? "正在安全暂停 A 股维护任务……"
-      : mode === "repair"
+      : mode === "switch-package" || dailyPackage || (action === "resume" && packageTask)
+        ? "正在准备通达信官方完整日线包……"
+        : mode === "repair"
         ? "正在建立最近 30 日缺口回查任务……"
         : localUsesBaoStock
           ? "正在建立 BaoStock 每日增量任务……"
@@ -804,7 +835,8 @@ export function DataSourceManager({
         error?: string;
       }>(action, mode, 30);
       setCnMaintenanceTask(result.maintenanceTask ?? null);
-      setNotice(action === "pause"
+      if (result.maintenanceTask?.status === "completed" && result.maintenanceTask.source === "tdx-package") await loadLocalTask();
+      setNotice(action === "pause" && !packageTask
         ? "任务已暂停，已经写入的日期和游标均已保存。"
         : result.maintenanceTask?.message ?? "任务已开始。");
       if (result.maintenanceTask?.status === "completed") notifyDataChanged();
@@ -883,6 +915,7 @@ export function DataSourceManager({
     const usesBaoStock = source === "baostock";
     const incrementalSource = localDataset?.incrementalSource
       ?? localTask?.plan?.cnIncrementalSource
+      ?? localTask?.plan?.incrementalSource
       ?? (usesBaoStock ? "baostock" : "tdx-realtime");
     if (!window.confirm(usesBaoStock
       ? "重新从 BaoStock 拉取 A 股前复权历史数据？新任务会替换现有 BaoStock A 股数据。"
@@ -1250,6 +1283,7 @@ export function DataSourceManager({
               <li><CircleCheck size={14} />本地完成数据连接与版本管理</li>
             </ul>
             <button className="ghost-button" onClick={() => {
+              restorePackageSelection();
               setAdvancedStep(1);
               setSetupView("advanced");
             }}>
@@ -1444,7 +1478,7 @@ export function DataSourceManager({
                           ? "tushare"
                           : cnInitialSource === "tdxquant"
                             ? "tdxquant"
-                            : ["none", "tushare", "tdx-realtime"].includes(value.cnIncrementalSource)
+                            : ["none", "tushare", "tdx-realtime", "tdx-package"].includes(value.cnIncrementalSource)
                               ? value.cnIncrementalSource
                               : "tdx-realtime";
                       return {
@@ -1469,7 +1503,14 @@ export function DataSourceManager({
                     </select>
                   </label>
                   <label>{intradaySetup ? `${catalogTimeframeLabel(advanced.minimumTimeframe)} 增量更新` : "日线增量更新"}
-                    <select value={advanced.cnIncrementalSource} onChange={(event) => setAdvanced((value) => ({ ...value, cnIncrementalSource: event.target.value as AdvancedSetup["cnIncrementalSource"] }))}>
+                    <select title={advanced.cnIncrementalSource === "tdx-package" ? "首次和每日更新均使用通达信官方完整日线包，收盘后自动下载需开启自动更新。" : undefined} value={advanced.cnIncrementalSource} onChange={(event) => {
+                      const cnIncrementalSource = event.target.value as AdvancedSetup["cnIncrementalSource"];
+                      setAdvanced((value) => ({
+                        ...value,
+                        cnIncrementalSource,
+                        cnInitialSource: cnIncrementalSource === "tdx-package" ? "tdx-zip" : value.cnInitialSource,
+                      }));
+                    }}>
                       {intradaySetup ? (
                         <option value="tdxquant">TdxQuant {catalogTimeframeLabel(advanced.minimumTimeframe)} 增量（可复权）</option>
                       ) : (
@@ -1477,6 +1518,7 @@ export function DataSourceManager({
                           <option value="baostock">BaoStock 前复权增量（默认）</option>
                           <option value="tushare">Tushare daily 增量（不复权）</option>
                           <option value="tdx-realtime">通达信历史日线增量（不复权）</option>
+                          <option value="tdx-package" title="开启自动更新后，收盘后重新下载整个日线包，流量和临时磁盘占用较大。">通达信官方完整日线包（每日重下，不复权）</option>
                           <option value="tdxquant">TdxQuant 增量（可复权）</option>
                         </>
                       )}
@@ -1550,7 +1592,7 @@ export function DataSourceManager({
                 <div><span>历史范围</span><strong>{{ all: "全部历史", "20y": "最近20年", "10y": "最近10年" }[advanced.historyRange]}</strong></div>
                 <div><span>A股数据来源</span><strong>{!advanced.cnMarket ? "不下载 A 股" : advanced.cnInitialSource === "baostock" ? "BaoStock 前复权日线" : advanced.cnInitialSource === "tdxquant" ? (advanced.minimumTimeframe === "1d" ? "TdxQuant 前复权日线（本机服务地址）" : `TdxQuant ${catalogTimeframeLabel(advanced.minimumTimeframe)}（可复权，本机服务地址）`) : advanced.cnInitialSource === "tushare" ? "Tushare daily（不复权）" : "通达信日线包（不复权）"}</strong></div>
                 <div><span>复权口径</span><strong>{!advanced.cnMarket ? "—" : advanced.cnInitialSource === "baostock" || advanced.cnInitialSource === "tdxquant" ? (advanced.usMarket ? "A 股前复权 · 美股全复权" : "A 股前复权") : advanced.cnInitialSource === "tushare" || advanced.cnInitialSource === "tdx-zip" ? "A 股不复权" : "A 股按所选服务地址"}</strong></div>
-                <div><span>增量方案</span><strong>{!advanced.cnMarket ? "—" : advanced.cnIncrementalSource === "baostock" ? "BaoStock 前复权" : advanced.cnIncrementalSource === "tdxquant" ? `TdxQuant ${intradaySetup ? catalogTimeframeLabel(advanced.minimumTimeframe) : "日线"} 可复权` : advanced.cnIncrementalSource === "tushare" ? "Tushare 不复权" : advanced.cnIncrementalSource === "tdx-realtime" ? "通达信历史日线（不复权）" : "不设置"}</strong></div>
+                <div><span>增量方案</span><strong>{!advanced.cnMarket ? "—" : advanced.cnIncrementalSource === "baostock" ? "BaoStock 前复权" : advanced.cnIncrementalSource === "tdxquant" ? `TdxQuant ${intradaySetup ? catalogTimeframeLabel(advanced.minimumTimeframe) : "日线"} 可复权` : advanced.cnIncrementalSource === "tushare" ? "Tushare 不复权" : advanced.cnIncrementalSource === "tdx-package" ? incrementalSourceLabel(advanced.cnIncrementalSource) : advanced.cnIncrementalSource === "tdx-realtime" ? "通达信历史日线（不复权）" : "不设置"}</strong></div>
                 <div><span>权息信息</span><strong>{supportsCorporateActions && advanced.includeCorporateActions ? "同步并在图表中标记" : "不建立"}</strong></div>
                 <div><span>版本锁定</span><strong>开启 · 仅保存差异和被引用版本</strong></div>
               </div>
@@ -1649,6 +1691,7 @@ export function DataSourceManager({
     ?? (localDataset?.source?.toLowerCase().startsWith("tdx") ? "tdx-zip" : "baostock");
   const localIncrementalSource = localDataset?.incrementalSource
     ?? localTask?.plan?.cnIncrementalSource
+    ?? localTask?.plan?.incrementalSource
     ?? (localInitialSource === "baostock" ? "baostock" : "tdx-realtime");
   const localUsesBaoStock = localInitialSource === "baostock";
   const incrementalEnabled = Boolean(localIncrementalSource && localIncrementalSource !== "none");
@@ -1665,15 +1708,21 @@ export function DataSourceManager({
   const corporateActions = localDataset?.corporateActions ?? null;
   const corporateTaskStatus = corporateActions?.task?.status;
   const corporateTaskBusy = corporateTaskStatus === "queued" || corporateTaskStatus === "running";
+  const dailyPackage = localIncrementalSource === "tdx-package";
+  const packageTask = cnMaintenanceTask?.source === "tdx-package";
+  const packageProgress = packageTask ? cnMaintenanceTask.progress : null;
+  const importing = Boolean(packageProgress?.totalFiles);
+  const packageDone = (importing ? packageProgress?.processedFiles : packageProgress?.downloadedBytes) ?? 0;
+  const packageTotal = (importing ? packageProgress?.totalFiles : packageProgress?.totalBytes) ?? 0;
   const nativeTdxMaintenance = cnMaintenanceTask?.kind === "tdx-realtime-daily-maintenance";
   const nativeTdxGapRepair = cnMaintenanceTask?.kind === "tdx-native-gap-repair";
   const tushareMaintenance = cnMaintenanceTask?.kind === "tushare-cn-daily-maintenance"
     || localIncrementalSource === "tushare";
-  const nativeTdxMaintenanceDeferred = nativeTdxMaintenance
+  const nativeTdxMaintenanceDeferred = (nativeTdxMaintenance || packageTask)
     && cnMaintenanceTask?.status === "completed"
     && cnMaintenanceTask?.deferred === true;
   const instrumentScopedMaintenance = nativeTdxMaintenance || nativeTdxGapRepair || cnMaintenanceTask?.kind === "baostock-cn-daily-maintenance";
-  const maintenanceLabel = incrementalSourceLabel(localIncrementalSource);
+  const maintenanceLabel = incrementalSourceLabel(packageTask ? "tdx-package" : localIncrementalSource);
   const displayedPlanInitialSource = localDataset || localTask
     ? localInitialSource
     : String(savedPlan?.cnInitialSource ?? "");
@@ -1712,7 +1761,8 @@ export function DataSourceManager({
           </span>
           <button type="button" onClick={() => {
             setSetupOpenedByUser(true);
-            setSetupView(savedPlan.kind === "quick" ? "quick" : "advanced");
+            restorePackageSelection();
+            setSetupView(savedPlan.kind === "quick" && !dailyPackage ? "quick" : "advanced");
           }}>查看或修改</button>
         </div>
       )}
@@ -1760,7 +1810,7 @@ export function DataSourceManager({
             </div>
           )}
           <div className="local-task-actions">
-            {localDataset && localAdjustmentReady && <button disabled={catalogTask?.status === "running" || Boolean(localTask && ["queued", "running"].includes(localTask.status))} onClick={() => void refreshCnMarket()}><CloudDownload size={14} />{fullRefreshLabel}</button>}
+            {localDataset && localAdjustmentReady && !dailyPackage && <button disabled={catalogTask?.status === "running" || Boolean(localTask && ["queued", "running"].includes(localTask.status))} onClick={() => void refreshCnMarket()}><CloudDownload size={14} />{fullRefreshLabel}</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && !corporateTaskBusy && corporateTaskStatus !== "paused" && corporateTaskStatus !== "failed" && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("start")}><Database size={14} />{corporateActions?.enabled ? "更新权息信息" : "建立权息信息"}</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && corporateTaskBusy && <button className="danger" disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("pause")}><Pause size={14} />暂停权息维护</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && ["paused", "failed"].includes(corporateTaskStatus ?? "") && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("resume")}><Play size={14} />继续权息维护</button>}
@@ -1791,23 +1841,27 @@ export function DataSourceManager({
           <div>
             <span>{localUsesBaoStock
               ? "BAOSTOCK · A 股前复权日线维护"
-              : tushareMaintenance
+              : tushareMaintenance && !packageTask
                 ? "TUSHARE · A 股不复权日线维护"
                 : "通达信 · A 股不复权日线维护"}</span>
             <strong>{cnMaintenanceTask
               ? {
                   queued: "等待开始",
-                  running: cnMaintenanceTask.mode === "repair" ? "正在扫描并修复缺口" : "正在拉取每日增量",
+                  running: packageTask ? "正在更新完整日线包" : cnMaintenanceTask.mode === "repair" ? "正在扫描并修复缺口" : "正在拉取每日增量",
                   paused: "维护任务已暂停",
                   completed: nativeTdxMaintenanceDeferred
                     ? "本次未执行（尚未收市）"
-                    : cnMaintenanceTask.mode === "repair" ? "缺口回查已完成" : "每日增量已完成",
+                    : packageTask ? "完整包更新已完成" : cnMaintenanceTask.mode === "repair" ? "缺口回查已完成" : "每日增量已完成",
                   failed: "维护任务需要处理",
                 }[cnMaintenanceTask.status]
               : !incrementalEnabled
                 ? "初始化方案未设置增量来源"
-                : localServiceAvailable ? "可以进行每日增量和缺口修复" : `本机 ${maintenanceLabel} 服务不可用`}</strong>
-            <small>{cnMaintenanceTask?.status === "failed"
+                : localServiceAvailable ? dailyPackage ? "每日重新下载完整日线包" : "可以进行每日增量和缺口修复" : `本机 ${maintenanceLabel} 服务不可用`}</strong>
+            {packageTask ? (
+              <small>{cnMaintenanceTask.status === "failed"
+                ? `${cnMaintenanceTask.error || cnMaintenanceTask.message} 原行情已保留，可继续维护。`
+                : cnMaintenanceTask.message}</small>
+            ) : !dailyPackage && <small>{cnMaintenanceTask?.status === "failed"
               ? `${cnMaintenanceTask.message || "本次更新暂未完成"} 已写入的内容和进度已保留，请点击“继续维护”重试。`
               : cnMaintenanceTask?.message || (localServiceAvailable
               ? localUsesBaoStock
@@ -1815,41 +1869,53 @@ export function DataSourceManager({
                 : localIncrementalSource === "tushare"
                   ? "日线价格保持不复权；每日增量和缺口修复都只使用初始化时绑定的 Tushare daily 接口。"
                   : "日线价格保持不复权；每日增量会续传并核对近 30 天的缺失日线，缺口修复可单独回查通达信历史日线。"
-              : localServiceError || "请检查本机数据服务状态后重试。")}</small>
-            {cnMaintenanceTask && (
+              : localServiceError || "请检查本机数据服务状态后重试。")}</small>}
+            {cnMaintenanceTask && !(packageTask && cnMaintenanceTask.deferred) && (
               <>
                 <div className="local-task-progress">
-                  <i style={{ width: `${instrumentScopedMaintenance && cnMaintenanceTask.progress.totalInstruments
+                  <i style={{ width: `${packageTask ? (packageTotal ? Math.min(100, packageDone / packageTotal * 100) : 0) : instrumentScopedMaintenance && cnMaintenanceTask.progress.totalInstruments
                     ? (cnMaintenanceTask.progress.processedInstruments ?? 0) / cnMaintenanceTask.progress.totalInstruments * 100
                     : cnMaintenanceTask.progress.totalDates
                     ? cnMaintenanceTask.progress.processedDates / cnMaintenanceTask.progress.totalDates * 100
                     : cnMaintenanceTask.status === "completed" ? 100 : 0}%` }} />
                 </div>
                 <small className="maintenance-task-summary">
-                  {instrumentScopedMaintenance
+                  {packageTask ? importing
+                    ? `已处理 ${packageDone.toLocaleString()} / ${packageTotal.toLocaleString()} 个文件`
+                    : `已下载 ${(packageDone / 1048576).toFixed(1)}${packageTotal ? ` / ${(packageTotal / 1048576).toFixed(1)}` : ""} MB`
+                  : instrumentScopedMaintenance
                     ? `品种 ${(cnMaintenanceTask.progress.processedInstruments ?? 0).toLocaleString()} / ${(cnMaintenanceTask.progress.totalInstruments ?? 0).toLocaleString()}`
                     : `日期 ${cnMaintenanceTask.progress.processedDates.toLocaleString()} / ${cnMaintenanceTask.progress.totalDates.toLocaleString()}`}
                   {" · "}范围 {cnAssetScopeLabel(cnMaintenanceTask.assets ?? localTask?.plan?.assets)}
-                  {" · "}新增 {cnMaintenanceTask.progress.insertedBars.toLocaleString()}
-                  {" · "}校正 {cnMaintenanceTask.progress.correctedBars.toLocaleString()}
-                  {" · "}未变化 {cnMaintenanceTask.progress.unchangedBars.toLocaleString()}
+                  {!packageTask && <>
+                    {" · "}新增 {cnMaintenanceTask.progress.insertedBars.toLocaleString()}
+                    {" · "}校正 {cnMaintenanceTask.progress.correctedBars.toLocaleString()}
+                    {" · "}未变化 {cnMaintenanceTask.progress.unchangedBars.toLocaleString()}
+                  </>}
                   {" · "}来源 {maintenanceLabel}
                 </small>
               </>
             )}
           </div>
           <div className="market-maintenance-actions">
-            {localServiceAvailable && incrementalEnabled && !["queued", "running", "paused", "failed"].includes(cnMaintenanceTask?.status ?? "") && (
+            {localServiceAvailable && localInitialSource === "tdx-zip" && !dailyPackage && !packageTask
+              && !["queued", "running"].includes(cnMaintenanceTask?.status ?? "") && (
+              <button disabled={maintenanceBusy || catalogTask?.status === "running"} onClick={() => void updateCnMaintenance("start", "switch-package")}>
+                <CloudDownload size={14} />改用每日完整包
+              </button>
+            )}
+            {localServiceAvailable && incrementalEnabled && (!["queued", "running", "paused", "failed"].includes(cnMaintenanceTask?.status ?? "")
+              || (packageTask && !dailyPackage && ["paused", "failed"].includes(cnMaintenanceTask.status))) && (
               <>
                 <button className="primary" disabled={maintenanceBusy} onClick={() => void updateCnMaintenance("start", "incremental")}>
-                  <CloudDownload size={14} />每日增量更新
+                  <CloudDownload size={14} />{dailyPackage ? "重新下载完整日线包" : "每日增量更新"}
                 </button>
-                <button disabled={maintenanceBusy} onClick={() => void updateCnMaintenance("start", "repair")}>
+                {!dailyPackage && <button disabled={maintenanceBusy} onClick={() => void updateCnMaintenance("start", "repair")}>
                   <RefreshCw size={14} />扫描并修复缺口
-                </button>
+                </button>}
               </>
             )}
-            {localServiceAvailable && !incrementalEnabled && <small>初始化方案未设置增量来源，当前不可执行每日更新或缺口修复。</small>}
+            {localServiceAvailable && !incrementalEnabled && !packageTask && <small>初始化方案未设置增量来源，当前不可执行每日更新或缺口修复。</small>}
             {localServiceAvailable && ["queued", "running"].includes(cnMaintenanceTask?.status ?? "") && (
               <button className="danger" disabled={maintenanceBusy} onClick={() => void updateCnMaintenance("pause")}>
                 <Pause size={14} />暂停维护

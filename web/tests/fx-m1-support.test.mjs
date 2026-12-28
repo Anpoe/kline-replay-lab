@@ -9,7 +9,6 @@ test("FX 历史任务同时持久化 M1 与聚合后的 5m 数据", async () => 
 
   assert.match(source, /const DEFAULT_TARGET_TIMEFRAMES = \[\.\.\.TIMEFRAME_IDS\] as const/);
   assert.match(source, /persistCandles\([\s\S]*?"1m",[\s\S]*?FX_SOURCE_DUKASCOPY,[\s\S]*?parsed\.candles/);
-  assert.match(source, /persistCandles\(db, task, "5m", FX_SOURCE_DUKASCOPY, base\)/);
 });
 
 test("FX M1 写库使用可恢复的小分片和有界覆盖统计", async () => {
@@ -19,23 +18,16 @@ test("FX M1 写库使用可恢复的小分片和有界覆盖统计", async () =>
   assert.match(source, /const DUKASCOPY_INCREMENTAL_CHUNK_DAYS = 1/);
   assert.match(source, /const sharedDukascopyOfficialClient = new DukascopyOfficialClient\(\{[\s\S]*dailyConcurrency: 1[\s\S]*maxAttempts: 4/);
   assert.match(source, /FROM json_each\(\?\)/);
-  assert.match(source, /timestamp BETWEEN \? AND \?/);
-  assert.match(source, /uniqueTimestampCount - Number\(existingRange\?\.barCount \?\? 0\)/);
-  assert.match(source, /readRecentBaseCandles\(db, task, currentChunkLastTimestamp, currentChunkLastTimestamp\)/);
-  assert.match(source, /HIGHER_TIMEFRAME_LOOKBACK_DAYS = 42/);
-  assert.match(source, /throughTimestamp/);
+  assert.match(source, /uniqueTimestampCount - replaced/);
   assert.match(source, /chunkElapsedSeconds\.toFixed\(1\)/);
-  assert.match(source, /isCandleRangeCovered\(db, task, "5m", FX_SOURCE_DUKASCOPY, base\)/);
-  assert.match(source, /Re-write every affected higher-period bucket/);
-  assert.match(source, /getTargetTimeframes\(parseJson<unknown>\(task\.targetTimeframesJson, \[\.\.\.DEFAULT_TARGET_TIMEFRAMES\]\), true\)/);
 });
 
 test("Dukascopy 增量以 M1 入库并由本地聚合 5m", async () => {
   const source = await readFile(new URL("app/lib/fxDataService.ts", root), "utf8");
 
-  assert.match(source, /runDukascopyIncrementalTask/);
-  assert.match(source, /persistCandles\(db, task, "1m", FX_SOURCE_DUKASCOPY, writeCandles\)/);
-  assert.match(source, /const fiveMinuteCandles = aggregateM1To5m\(recentMinutes\)/);
+  assert.match(source, /reconcileFxPeriods\(db, task, dayStart, dayEnd\)/);
+  assert.match(source, /closedFxPeriods\(minutes, from, until, prefix\)/);
+  assert.match(source, /persistCandles\(db, task, "1m", FX_SOURCE_DUKASCOPY, changes\)/);
   assert.match(source, /nextLastTimestamp \+ FX_TIMEFRAME_MS\["1m"\]/);
 });
 
@@ -56,14 +48,11 @@ test("外汇和黄金增量共用 Dukascopy 完整 UTC 日并由本地聚合", a
   assert.match(source, /const recentGapStartTimestamp = repairGaps[\s\S]*?findRecentDukascopyGapStartTimestamp[\s\S]*?: null/);
   assert.match(source, /const initialStartTimestamp = lastTimestamp == null[\s\S]*?\? taskStartTimestamp[\s\S]*?: Math\.min\([\s\S]*?lastTimestamp - DUKASCOPY_INCREMENTAL_OVERLAP_MINUTES \* FX_TIMEFRAME_MS\["1m"\]/);
   assert.doesNotMatch(source, /Math\.max\(\s*taskStartTimestamp,\s*lastTimestamp - DUKASCOPY_INCREMENTAL_OVERLAP_MINUTES/);
-  assert.match(source, /persistCandles\(db, task, "1m", FX_SOURCE_DUKASCOPY, writeCandles\)/);
-  assert.match(source, /persistCandles\(db, task, "5m", FX_SOURCE_DUKASCOPY, fiveMinuteCandles\)/);
-  assert.match(source, /bucketStartTimestamp\(requestedStartTimestamp - 1, "5m"\)/);
-  assert.match(source, /end >= requestedStartTimestamp && end <= completeThroughExclusive/);
+  assert.match(source, /persistCandles\(db, task, "1m", FX_SOURCE_DUKASCOPY, changes\)/);
   assert.match(source, /formatCandleRange\(writeCandles\)/);
 });
 
-test("每日增量不扫描历史缺口，缺口修复单独扫描", async () => {
+test("每日增量限量复核近期分钟，手动修复扫描指定范围", async () => {
   const source = await readFile(new URL("app/lib/fxDataService.ts", root), "utf8");
 
   assert.match(source, /if \(repairGaps && !hasIncrementalCursor && recentGapStartTimestamp == null && lastTimestamp != null\)/);

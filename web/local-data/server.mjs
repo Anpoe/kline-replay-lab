@@ -118,7 +118,7 @@ async function datasetStatus(source = activeSource) {
       initialSource: manifest.initialSource ?? "tdx-zip",
       incrementalSource: manifest.incrementalSource ?? "tdx-realtime",
       includeCorporateActions: manifest.includeCorporateActions === true,
-      source: manifest.incrementalSource === "none"
+      source: ["none", "tdx-package"].includes(manifest.incrementalSource)
           ? "tdx-official"
           : manifest.incrementalSource === "tushare"
           ? "tdx-official+tushare-daily"
@@ -131,7 +131,7 @@ async function datasetStatus(source = activeSource) {
               : manifest.maintenanceSource ? "tdx-official+tushare-legacy" : "tdx-official",
         adjustmentType: "none",
         adjustmentStatus: "not-adjusted",
-      adjustmentSource: manifest.incrementalSource === "none"
+      adjustmentSource: ["none", "tdx-package"].includes(manifest.incrementalSource)
           ? "tdx-official-hsjday"
           : manifest.incrementalSource === "tushare"
           ? "tushare-daily"
