@@ -85,12 +85,11 @@ function hostsFromEnvironment() {
 }
 
 export function buildTdxCorporateActionsRequest(instrumentId) {
-  const match = /^(\d{6})\.(SH|SZ)$/.exec(instrumentId);
-  if (!match) throw new Error("当前仅支持沪深股票权息信息");
+  const {market,code} = normalizeSecurityQuoteInstrumentId(instrumentId);
   const packet = Buffer.alloc(CORPORATE_ACTIONS_PREFIX.length + 7);
   CORPORATE_ACTIONS_PREFIX.copy(packet);
-  packet.writeUInt8(match[2] === "SH" ? 1 : 0, CORPORATE_ACTIONS_PREFIX.length);
-  Buffer.from(match[1], "ascii").copy(packet, CORPORATE_ACTIONS_PREFIX.length + 1);
+  packet.writeUInt8(market, CORPORATE_ACTIONS_PREFIX.length);
+  Buffer.from(code, "ascii").copy(packet, CORPORATE_ACTIONS_PREFIX.length + 1);
   return packet;
 }
 
@@ -524,7 +523,9 @@ export class TdxCorporateActionsClient {
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
           await this.connect(signal);
-          const body = await this.requestResponse(buildTdxCorporateActionsRequest(instrumentId));
+          const packet = buildTdxCorporateActionsRequest(instrumentId);
+          const body = await this.requestResponse(packet);
+          if (!body.subarray(2,9).equals(packet.subarray(-7))) throw Error('权息响应品种不匹配');
           return parseTdxCorporateActionsResponse(body);
         } catch (error) {
           this.reset(error);

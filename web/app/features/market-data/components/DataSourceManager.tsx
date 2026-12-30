@@ -1837,7 +1837,7 @@ export function DataSourceManager({
             {(localTask?.status === "paused" || localTask?.status === "failed") && <button onClick={() => void updateLocalTask("resume")}><Play size={14} />继续</button>}
             {!unifiedPreview && localTask && !["running", "queued"].includes(localTask.status) && <button className="danger" onClick={() => void removeLocalTaskRecord()}><Trash2 size={14} />移除任务记录</button>}
           </div>
-          {unifiedPreview && localDataset && <small>权息仅覆盖沪深股票，由通达信提供，不改变原始日线。手动建立后，日线更新成功时自动检查，距上次完成至少 24 小时。暂停后需手动继续。</small>}
+          {unifiedPreview && localDataset && <small>权息覆盖沪深北股票，由通达信提供，不改变原始日线。手动建立后，日线更新成功时自动检查，距上次完成至少 24 小时。暂停后需手动继续。</small>}
           {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && corporateActions && (
             <small className="corporate-actions-status">
               权息信息：{corporateTaskBusy
