@@ -1063,6 +1063,35 @@ export class BaoStockLocalStore {
     return this.maintenanceTask;
   }
 
+  async reconcileAdjustment(instrument, window, startDate, endDate) {
+    // A new ex-date can change every older qfq price. Never splice a rebased
+    // tail onto a prefix that was outside the rolling maintenance window.
+    if (instrument.assetType === 'index' || !window.candles.length) return window;
+    const first = Number(instrument.firstTimestamp);
+    if (!(first > 0 && first < Date.parse(startDate))) return window;
+    const overlap = this.readDaily(instrument.id, Date.parse(startDate));
+    const old = new Map(overlap.map(b => [b.timestamp, b]));
+    const changed = window.candles.some(b => {
+      const prior = old.get(b.timestamp);
+      return prior && ['open','high','low','close'].some(key => prior[key] !== b[key]);
+    });
+    const anchored = window.candles.some(b => b.timestamp === instrument.lastTimestamp && old.has(b.timestamp));
+    if (!changed && (anchored || window.candles.at(-1).timestamp <= instrument.lastTimestamp)) return window;
+    const rows = await this.client.queryHistory({
+      code: instrument.baostockCode ?? baoStockCodeFromInstrumentId(instrument.id),
+      startDate: dateText(first), endDate, frequency: 'd', adjustflag: BAOSTOCK_ADJUSTFLAG,
+    });
+    if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
+    const full = checkedHistory(rows, instrument, endDate);
+    const byDate = new Map(full.candles.map(b => [b.timestamp,b]));
+    if (full.report.invalid || full.report.duplicates || full.candles[0]?.timestamp !== first ||
+        this.readDaily(instrument.id).some(b => !byDate.has(b.timestamp)) ||
+        window.candles.some(b => !byDate.has(b.timestamp) || !sameCandle(byDate.get(b.timestamp),b))) {
+      throw new Error(`${instrument.id} 前复权基准变动，完整历史未通过核对，已保留原序列`);
+    }
+    return full;
+  }
+
   async runCnMaintenance() {
     if (this.maintenanceRunning || !this.maintenanceTask || !["queued", "running"].includes(this.maintenanceTask.status)) return;
     this.maintenanceRunning = true;
@@ -1107,7 +1136,9 @@ export class BaoStockLocalStore {
             adjustflag: BAOSTOCK_ADJUSTFLAG,
           });
           if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
-          const normalized = checkedHistory(rows, instrument, endDate);
+          const window = checkedHistory(rows, instrument, endDate);
+          const normalized = await this.reconcileAdjustment(instrument, window, startDate, endDate);
+          if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
           if (normalized.report.missingAdjustment) this.maintenanceTask.progress.missingAdjustment = (this.maintenanceTask.progress.missingAdjustment ?? 0) + 1;
           const stats = this.writeDaily(instrument.id, normalized.candles);
           if (stats.inserted || stats.corrected || !instrument.barCount || recovering ||

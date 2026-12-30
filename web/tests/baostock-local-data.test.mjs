@@ -428,6 +428,26 @@ test("BaoStock daily maintenance follows the selected asset categories", async (
   assert.deepEqual(requestedCodes, ["sh.600519", "sz.399001"]);
 });
 
+test('BaoStock changed adjustment requires matching full history before either prefix or tail changes', async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'bao-basis-'));
+  const id='600519.SH',first='2025-01-02',last='2026-07-27',end='2026-07-28';
+  const row=(date,price)=>({date,code:'sh.600519',open:price,high:price,low:price,close:price,volume:100,amount:1000,adjustflag:'2'});
+  const tail=[row(last,9),row(end,10)];let complete=false,requests=0;
+  const client={close(){},async queryHistory(q){requests++;assert.equal(q.adjustflag,'2');assert.equal(q.startDate,first);return complete?[row(first,8),...tail]:tail;}};
+  const store=await new BaoStockLocalStore({root,client}).init();
+  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
+  store.maintenanceTask={status:'running'};
+  const instrument={id,assetType:'stock',firstTimestamp:day(first),lastTimestamp:day(last)};
+  const candles=[first,last].map(date=>({timestamp:day(date),open:10,high:10,low:10,close:10,volume:100,turnover:1000}));
+  store.writeDaily(id,candles);
+  const window={candles:[{...candles[1],open:9,high:9,low:9,close:9},{...candles[1],timestamp:day(end)}]};
+  const refresh=()=>store.reconcileAdjustment(instrument,window,'2026-07-01',end);
+  await assert.rejects(refresh(),/完整历史/);assert.deepEqual(store.readDaily(id),candles);
+  complete=true;const result=await refresh();store.writeDaily(id,result.candles);
+  assert.deepEqual(store.readDaily(id).map(b=>b.close),[8,9,10]);
+  instrument.lastTimestamp=day(end);await refresh();assert.equal(requests,2);
+});
+
 test("BaoStock incremental maintenance rechecks a rolling window and repairs a gap before the latest bar", async (context) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "kline-baostock-incremental-gap-"));
   const requests = [];
