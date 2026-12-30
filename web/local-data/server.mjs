@@ -11,10 +11,13 @@ import { handleMt4Request, startMt4TerminalServer } from "./mt4-http.mjs";
 import { createDukascopyBrowserConnection, handleDukascopyBrowserRequest } from "./dukascopy-browser.mjs";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+import { exchangeQuotes } from './cn-exchange.mjs';
 const root = path.resolve(process.env.KLINE_DATA_DIR ?? path.join(moduleDir, "..", ".local-data"));
 const host = process.env.KLINE_DATA_HOST ?? "127.0.0.1";
 const port = Number(process.env.KLINE_DATA_PORT ?? 3100);
 const serviceVersion = 7;
+import { CnDailyService } from './cn-daily-service.mjs';
+const disableTerminal = process.env.KLINE_DISABLE_MT4_TERMINAL === '1';
 const commandWakeDirectory = process.platform === "win32" && process.env.APPDATA
   ? path.join(process.env.APPDATA, "MetaQuotes", "Terminal", "Common", "Files") : null;
 const mt4Bridge = new Mt4Bridge({ root, commandWakeDirectory });
@@ -64,7 +67,10 @@ async function loadActiveSource() {
   }
 }
 
-let activeSource = await loadActiveSource();
+const daily = new CnDailyService(root, stores);
+let dailyError;
+try { await daily.restore(); } catch (error) { dailyError = error; }
+let activeSource = daily.initialization ? 'tdx' : await loadActiveSource();
 
 async function setActiveSource(source) {
   activeSource = source === "tdx" ? "tdx" : "baostock";
@@ -110,12 +116,14 @@ function sourceList() {
 
 async function datasetStatus(source = activeSource) {
   const store = stores[source];
+  if (!store) return null;
   const manifest = await store.getManifest();
   if (!manifest) return null;
   const providerStatus = source === "baostock"
     ? await store.getDatasetStatus()
     : {
       initialSource: manifest.initialSource ?? "tdx-zip",
+      commonThrough: manifest.incrementalSource === 'tushare' ? store.tushareThrough(manifest) : null,
       incrementalSource: manifest.incrementalSource ?? "tdx-realtime",
       includeCorporateActions: manifest.includeCorporateActions === true,
       source: ["none", "tdx-package"].includes(manifest.incrementalSource)
@@ -149,10 +157,18 @@ async function datasetStatus(source = activeSource) {
     datasetVersion: manifest.datasetVersion,
     createdAt: manifest.createdAt,
     instrumentCount: Array.isArray(manifest.instruments) ? manifest.instruments.length : 0,
+    ...(source === 'tdx' ? { catalogCoverage: (manifest.instruments ?? []).reduce((s, i) => {
+      if (i.nameResolved) s.named++;
+      if (i.lastTimestamp > s.day) { s.day = i.lastTimestamp; s.latest = s.latestNamed = 0; }
+      if (i.lastTimestamp === s.day) { s.latest++; if (i.nameResolved) s.latestNamed++; }
+      return s;
+    }, { named: 0, day: 0, latest: 0, latestNamed: 0 }) } : {}),
     corporateActions: source === "tdx" && manifest.includeCorporateActions === true
       ? store.corporateActions.getStatus()
       : null,
     ...providerStatus,
+    ...(daily.reader && source === 'tdx' ? {storage:'unified', source:manifest.seriesSource, adjustmentSource:'cn-unified-raw', quality:manifest.quality,
+      incrementalSource:'tdx-realtime'} : {}),
   };
 }
 
@@ -188,17 +204,45 @@ const server = http.createServer(async (request, response) => {
   if (await handleMt4Request(mt4Bridge, request, response, mt4StartupError)) return;
   if (request.method === "OPTIONS") return send(response, 204, {});
   const url = new URL(request.url ?? "/", `http://${request.headers.host ?? `${host}:${port}`}`);
+  if (dailyError && url.pathname !== '/health') return send(response,503,{error:'A 股数据目录冲突或损坏，未切换行情库。'});
+  const {initialization,maintenance} = daily;
+  const maintenanceRoute = maintenance && request.method === 'POST' && /^\/maintenance\/cn\/(start|pause|resume)$/.test(url.pathname);
+  const initRoute = initialization && request.method === 'POST' && ['/tasks/current/pause','/tasks/current/resume'].includes(url.pathname);
   const clearRequest = request.method === "DELETE" && url.pathname === "/data/clear-market";
   if (clearingMarketData) return send(response, 409, { error: "正在清空 A 股行情，请等待完成后重试。" });
+  const starting = request.method === 'POST' && url.pathname === '/tasks';
   if (clearRequest && activeRequests > 0) return send(response, 409, { error: "行情操作仍在处理中，请稍后重试清空。" });
-  if (clearRequest) clearingMarketData = true;
+  // Never retire a WAL snapshot while an asynchronous scan or chart read is using it.
+  if (initialization && !activeRequests && !clearRequest && !dailyError) {
+    try { daily.refresh(); }
+    catch { return send(response, 503, {error:'日线版本尚未通过校验，请稍后重试'}); }
+  }
+  if (clearRequest || starting) clearingMarketData = true;
   activeRequests += 1;
   const store = activeStore();
   try {
+    if (dailyError) return send(response,200,{ok:true,service:'kline-local-data',serviceVersion,cnAvailable:false});
+    if (initRoute) {
+      const task = url.pathname.endsWith('/pause') ? await initialization.pause() : await initialization.resume();
+      return send(response, 200, {activeSource,task});
+    }
+    if (initialization && request.method === 'POST' && url.pathname === '/catalog/refresh') {
+      return send(response,202,{catalogTask:daily.refreshCatalog()});
+    }
+    if (initialization && !clearRequest && !maintenanceRoute && (request.method === 'DELETE' ||
+        (request.method === 'POST' && !['/prices/latest','/prices/exchange','/scan/latest'].includes(url.pathname)))) {
+      return send(response,409,{error:'当前日线库不支持此操作，不会覆盖已有数据。'});
+    }
+    if (initialization && !daily.reader && !clearRequest && !['/health','/tasks/current','/market/cn/status','/maintenance/cn/status','/catalog/status'].includes(url.pathname)) {
+      return send(response,409,{error:'请先完成 A 股初始化'});
+    }
+    if (!store && !['/health','/tasks/current','/market/cn/status','/maintenance/cn/status','/catalog/status'].includes(url.pathname)) {
+      return send(response,409,{error:'请先完成 A 股初始化'});
+    }
     if (clearRequest) {
       const payload = await readJson(request);
       if (payload.market !== "CN" || payload.confirmation !== "CN") return send(response, 400, { error: "请确认要清空 A 股行情。" });
-      return send(response, 200, await clearLocalMarketData(stores));
+      return send(response, 200, initialization ? await daily.clear() : await clearLocalMarketData(stores));
     }
     if (request.method === "GET" && url.pathname === "/health") {
       return send(response, 200, {
@@ -207,7 +251,7 @@ const server = http.createServer(async (request, response) => {
         serviceVersion,
         activeSource,
         sources: sourceList(),
-        task: store.getTask(),
+        task: initialization ? initialization.status() : store.getTask(),
         dataset: await datasetStatus(),
       });
     }
@@ -215,12 +259,12 @@ const server = http.createServer(async (request, response) => {
       return send(response, 200, {
         serviceVersion,
         activeSource,
-        task: store.getTask(),
+        task: initialization ? initialization.status() : store.getTask(),
         dataset: await datasetStatus(),
       });
     }
     if (request.method === "GET" && url.pathname === "/catalog/status") {
-      return send(response, 200, { serviceVersion, activeSource, catalogTask: store.getCatalogTask() });
+      return send(response, 200, { serviceVersion, activeSource, catalogTask: daily.catalogTask ?? store?.getCatalogTask() ?? null });
     }
     if (url.pathname === "/corporate-actions" && request.method === "GET") {
       const instrumentId = url.searchParams.get("instrument");
@@ -243,8 +287,16 @@ const server = http.createServer(async (request, response) => {
         : action === "pause" ? await store.corporateActions.pause() : await store.corporateActions.resume();
       return send(response, 202, { corporateActions });
     }
+    if (maintenanceRoute) {
+      const payload = await readJson(request);
+      if (daily.catalogRunning) return send(response,409,{error:'请等待目录更新完成'});
+      const maintenanceTask = url.pathname.endsWith('/pause') ? await maintenance.pause()
+        : url.pathname.endsWith('/resume') ? maintenance.resume()
+        : maintenance.start({mode:payload.mode,automatic:payload.automatic===true,scheduledReview:payload.scheduledReview===true},store.manifest.instruments.length);
+      return send(response, url.pathname.endsWith('/start') ? 202 : 200, {maintenanceTask});
+    }
     if (request.method === "GET" && url.pathname === "/maintenance/cn/status") {
-      return send(response, 200, { serviceVersion, activeSource, maintenanceTask: store.getCnMaintenanceTask() });
+      return send(response, 200, { serviceVersion, activeSource, maintenanceTask: maintenance ? maintenance.status() : store.getCnMaintenanceTask() });
     }
     if (request.method === "GET" && url.pathname === "/market/cn/status") {
       const dataset = await datasetStatus();
@@ -256,23 +308,31 @@ const server = http.createServer(async (request, response) => {
         incrementalSource: dataset?.incrementalSource ?? null,
         incrementalEnabled: Boolean(dataset?.incrementalSource && dataset.incrementalSource !== "none"),
         includeCorporateActions: dataset?.includeCorporateActions === true,
-        latestClosedDate: store.getLatestClosedTradeDate ? await store.getLatestClosedTradeDate() : null,
+        latestClosedDate: store?.getLatestClosedTradeDate ? await store.getLatestClosedTradeDate() : null,
         realtimeQuotes: false,
         realtimeUpdateEligible: false,
       });
     }
     if (request.method === "GET" && url.pathname === "/quality/cn") {
       if (activeSource !== "tdx") return send(response, 409, { error: "当前数据源不是通达信" });
-      return send(response, 200, { activeSource, quality: await stores.tdx.getQualityReport() });
+      return send(response, 200, { activeSource, quality: daily.reader ? store.manifest.quality : await stores.tdx.getQualityReport() });
     }
     if (request.method === "POST" && url.pathname === "/tasks") {
       const payload = await readJson(request);
+      if (payload.storage === 'unified') {
+        const task = await daily.start(payload);
+        activeSource = 'tdx';
+        return send(response,201,{activeSource,task});
+      }
       const requestedSource = sourceForPlan(payload);
       if (requestedSource === "tushare") {
         return send(response, 409, { error: "Tushare daily 保留为逐批增量接口，不能单独替代全历史初始化；请选择 BaoStock 或通达信完整包。" });
       }
       if (requestedSource === "tdxquant") {
         return send(response, 409, { error: "TdxQuant 可用于分钟和增强行情；全历史日线初始化请选择 BaoStock 或通达信日线数据包。" });
+      }
+      if (requestedSource === 'tdx' && !['tdx-realtime', 'tdx-package', 'tushare', 'none'].includes(payload.cnIncrementalSource)) {
+        return send(response, 409, { error: '请选择通达信在线增量、完整包、Tushare 或暂不维护。' });
       }
       await setActiveSource(requestedSource);
       return send(response, 201, { activeSource, task: await activeStore().createTask(payload) });
@@ -308,6 +368,7 @@ const server = http.createServer(async (request, response) => {
           mode: payload.mode,
           token: payload.token,
           automatic: payload.automatic === true,
+          scheduledReview: payload.scheduledReview === true,
           repairDays: payload.repairDays,
         }),
       });
@@ -356,9 +417,35 @@ const server = http.createServer(async (request, response) => {
         ? send(response, 200, { ...result, ...(result.hasBefore === undefined ? sliceCandlePage(result.candles, page) : {}), activeSource })
         : send(response, 404, { error: `本机 ${activeSource === "baostock" ? "BaoStock" : "TDX"} 数据中未找到该品种或周期` });
     }
+    if (request.method === 'POST' && url.pathname === '/prices/exchange') {
+      const { instrumentIds } = await readJson(request);
+      if (!Array.isArray(instrumentIds) || instrumentIds.length > 80 || instrumentIds.some(id=>typeof id !== 'string' || !/^\d{6}\.(SH|SZ|BJ)$/.test(id))) return send(response,400,{error:'每批最多 80 只沪深北证券'});
+      // Use the same observation feed for chart and watchlist. A separate
+      // connection handles market-wide scans; none of these are execution data.
+      const tdx = await stores.tdx.displayQuotes.get(instrumentIds, instrumentIds.length===1 ? 4800 : 8000);
+      const prices = [...tdx.values()];
+      if (activeSource==='tdx' && instrumentIds.length===1 && prices[0]?.previousSession && stores.tdx.references) {
+        const [last] = await store.getLatestCandles(instrumentIds);
+        prices[0] = await stores.tdx.references.verify(last,prices[0],AbortSignal.timeout(3000));
+      }
+      const fallback = instrumentIds.filter(id=>!tdx.has(id) && !id.endsWith('.BJ'));
+      if (fallback.length && fallback.length<=8) prices.push(...await exchangeQuotes(fallback));
+      const received = new Set(prices.map(q => q.instrumentId));
+      const missing = instrumentIds.filter(id => !received.has(id));
+      // Preserve daily coverage for Beijing and on exchange outages. Never return a
+      // stored candle as a live quote or as a substitute in the execution endpoint.
+      if (missing.length) {
+        const stored = await store.getLatestCandles(missing);
+        for (const row of stored) prices.push({ ...row, stale: true, stored: true, quoteTimestamp: row.timestamp });
+      }
+      const diagnostics = Object.fromEntries(missing.map(id => [id, stores.tdx.displayQuotes.issues.get(id) ?? '暂无有效快照']));
+      const formalVersion = activeSource === 'tdx' && instrumentIds.length === 1 && !store.maintenanceRunning && !store.running
+        ? (await store.getManifest())?.datasetVersion : undefined;
+      return send(response, 200, { activeSource, prices, diagnostics, formalVersion, exchangeVersion: 1 });
+    }
     if (request.method === "POST" && url.pathname === "/prices/latest") {
       const payload = await readJson(request);
-      return send(response, 200, { activeSource, prices: await store.getLatestCandles(
+      return send(response, 200, { activeSource, ...(daily.reader ? {datasetVersion:store.manifest.datasetVersion} : {}), prices: await store.getLatestCandles(
         Array.isArray(payload.instrumentIds) ? payload.instrumentIds : [],
         payload.entryAfter && typeof payload.entryAfter === "object" ? payload.entryAfter : {},
       ) });
@@ -371,7 +458,7 @@ const server = http.createServer(async (request, response) => {
     return send(response, error?.status === 409 ? 409 : 500, { error: error instanceof Error ? error.message : String(error) });
   } finally {
     activeRequests -= 1;
-    if (clearRequest) clearingMarketData = false;
+    if (clearRequest || starting) clearingMarketData = false;
   }
 });
 
@@ -379,16 +466,19 @@ server.listen(port, host, () => {
   console.log(`K线训练营本机数据服务：http://${host}:${port}（可按设置选择行情来源）`);
 });
 
-const mt4TerminalServer = await startMt4TerminalServer(mt4Bridge, { startupError: mt4StartupError }).catch(() => null);
+const mt4TerminalServer = disableTerminal ? null : await startMt4TerminalServer(mt4Bridge, { startupError: mt4StartupError }).catch(() => null);
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, async () => {
+    await daily.initialization?.pause();
+    await daily.maintenance?.pause();
     await dukascopyConnection.close();
     mt4TerminalServer?.close();
-    server.close(() => {
-    stores.baostock.close();
-    stores.tdx.close();
-    process.exit(0);
+    server.close(async () => {
+      await daily.close();
+      stores.baostock.close();
+      stores.tdx.close();
+      process.exit(0);
     });
   });
 }

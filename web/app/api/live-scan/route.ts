@@ -17,6 +17,7 @@ type ScanFilters = {
 type ScanRequest = {
   action?: "scan" | "refresh";
   storedOnly?: boolean;
+  exchangeView?: boolean;
   market?: "CN" | "US" | "FX" | "GOLD";
   instrumentIds?: string[];
   /** Signal-day timestamps used to locate the simulated next-session fill. */
@@ -96,6 +97,12 @@ export async function POST(request: Request) {
     );
     if (market === "CN") {
       try {
+        if (payload.exchangeView && !payload.storedOnly) {
+          const quotes = await fetchLocalData('/prices/exchange', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ instrumentIds }),
+          }, 45_000);
+          return Response.json(await quotes.json(), { status: quotes.status });
+        }
         const response = await fetchLocalData("/prices/latest", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -367,6 +374,7 @@ export async function POST(request: Request) {
   const selected = new Set(Array.isArray(payload.presetIds) ? payload.presetIds : []);
   const presets = allPresets.filter((preset) => selected.has(preset.id));
   const body = {
+    ...(market === 'CN' && payload.exchangeView ? { exchangeView: true } : {}),
     presets,
     filters: payload.filters ?? {},
     limit: normalizeScanLimit(payload.limit),

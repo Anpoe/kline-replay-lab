@@ -20,6 +20,7 @@ import { candlePageQuery, sliceCandlePage } from '../../lib/candlePaging.mjs';
 function isLocalCnSource(source: string) {
   const normalized = source.toLowerCase();
   return normalized.startsWith("baostock")
+    || normalized === 'cn-unified-raw'
     || normalized.startsWith("tdx-official")
     || normalized.startsWith("local-zip");
 }

@@ -6,6 +6,7 @@ export type DataAutoUpdateSettings = {
   scheduledTime: string;
   lastCheckDate: string | null;
   lastStartedAt: string | null;
+  lastRenewedAt?: string;
   lastFinishedAt: string | null;
   lastStatus: DataAutoUpdateStatus;
   lastMessage: string;
@@ -81,6 +82,8 @@ export function normalizeDataAutoUpdateSettings(value: unknown): DataAutoUpdateS
       : DEFAULT_DATA_AUTO_UPDATE_SCHEDULE_TIME,
     lastCheckDate: asNullableString(source.lastCheckDate),
     lastStartedAt: asNullableString(source.lastStartedAt),
+    ...(source.lastStatus === 'running' && typeof source.lastRenewedAt === 'string' && Number.isFinite(Date.parse(source.lastRenewedAt))
+      ? { lastRenewedAt: source.lastRenewedAt } : {}),
     lastFinishedAt: asNullableString(source.lastFinishedAt),
     lastStatus: asStatus(source.lastStatus),
     lastMessage: typeof source.lastMessage === "string" ? source.lastMessage : "",
@@ -99,15 +102,21 @@ export function shouldClaimDataAutoUpdate(
   if (trigger === "scheduled" && !isScheduledDataAutoUpdateDue(settings, now)) return false;
   if (!settings.enabled && !isScheduledDataAutoUpdateDue(settings, now)) return false;
   if (settings.lastStatus === "running") {
-    const startedAt = settings.lastStartedAt ? Date.parse(settings.lastStartedAt) : Number.NaN;
-    return Number.isFinite(startedAt) && nowMs - startedAt > DATA_AUTO_UPDATE_LEASE_MS;
+    const leaseAt = Date.parse(settings.lastRenewedAt ?? settings.lastStartedAt ?? '');
+    return Number.isFinite(leaseAt) && nowMs - leaseAt > DATA_AUTO_UPDATE_LEASE_MS;
   }
   if (settings.lastStatus === "deferred" && settings.lastCheckDate === date) return true;
   if ((settings.lastStatus === "failed" || settings.lastStatus === "partial") && settings.lastCheckDate === date) {
     const finishedAt = Date.parse(settings.lastFinishedAt ?? settings.lastStartedAt ?? "");
     return !Number.isFinite(finishedAt) || nowMs - finishedAt >= DATA_AUTO_UPDATE_RETRY_MS;
   }
-  if (settings.lastCheckDate === date) return false;
+  if (settings.lastCheckDate === date) {
+    // Allow one scheduled check after a successful earlier startup check.
+    const started = Date.parse(settings.lastStartedAt ?? '');
+    return settings.lastStatus === 'completed' && Number.isFinite(started)
+      && isScheduledDataAutoUpdateDue(settings, now)
+      && !isScheduledDataAutoUpdateDue(settings, new Date(started));
+  }
   return true;
 }
 
@@ -159,6 +168,7 @@ export async function claimDataAutoUpdate(
     ...current,
     lastCheckDate: input.date,
     lastStartedAt: asIsoString(now),
+    lastRenewedAt: undefined,
     lastFinishedAt: null,
     lastStatus: "running",
     lastMessage: "正在检查已有市场的最新数据…",
@@ -215,7 +225,8 @@ export async function renewDataAutoUpdate(
 
   const next = normalizeDataAutoUpdateSettings({
     ...current,
-    lastStartedAt: asIsoString(input.now),
+    // A heartbeat across the scheduled time must not consume the evening run.
+    lastRenewedAt: asIsoString(input.now),
   });
   const result = await db.prepare(
     "UPDATE app_metadata SET value = ? WHERE key = ? AND value = ?",

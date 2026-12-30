@@ -22,8 +22,9 @@ export async function POST(request: Request) {
 async function updateMaintenance(request: Request) {
   const payload = (await request.json()) as {
     action?: "start" | "pause" | "resume";
-    mode?: "incremental" | "repair" | "switch-package";
+    mode?: "incremental" | "repair" | "switch-package" | "switch-tushare" | "switch-tdx";
     automatic?: boolean;
+    scheduledReview?: boolean;
     repairDays?: number;
   };
   const action = payload.action ?? "start";
@@ -33,15 +34,20 @@ async function updateMaintenance(request: Request) {
       ? "/maintenance/cn/resume"
       : "/maintenance/cn/start";
   try {
-    const { secrets } = await loadProviderSecrets();
+    const status = action !== 'pause' && !payload.mode?.startsWith('switch-')
+      ? await readLocalDataJson<{ incrementalSource?: string }>("/market/cn/status", 3500)
+      : null;
+    const needsTushare = action !== 'pause' && (payload.mode === 'switch-tushare' || status?.incrementalSource === 'tushare');
+    const token = needsTushare ? (await loadProviderSecrets()).secrets.tushareToken : undefined;
     const response = await fetchLocalData(path, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         mode: payload.mode,
         automatic: payload.automatic === true,
+        scheduledReview: payload.scheduledReview === true,
         repairDays: payload.repairDays,
-        token: secrets.tushareToken ?? null,
+        ...(token ? { token } : {}),
       }),
     }, 10_000);
     return Response.json(await response.json(), { status: response.status });
