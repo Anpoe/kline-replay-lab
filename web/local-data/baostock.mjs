@@ -63,11 +63,25 @@ function validCandle(candle) {
  * deliberately does not apply another factor locally; doing so would double
  * adjust the series.
  */
-export function normalizeBaoStockRows(rows) {
+export function normalizeBaoStockRows(rows, options = {}) {
+  return normalizeHistory(rows, options, BAOSTOCK_ADJUSTFLAG);
+}
+
+// Raw is a separate, explicit provider request, never an inverse conversion of qfq.
+export function normalizeBaoStockRaw(rows, options = {}) {
+  return normalizeHistory(rows, options, '3');
+}
+
+function normalizeHistory(rows, {instrumentId, through = Infinity}, flag) {
   const unique = new Map();
   let invalid = 0;
   const input = Array.isArray(rows) ? rows : [];
+  let suspended = 0;
+  if (through !== Infinity && !Number.isFinite(through)) throw Error('BaoStock 截止日期无效');
   for (const row of input) {
+    if ((flag === '3' || instrumentId || row?.adjustflag != null) && String(row?.adjustflag) !== flag) throw Error('BaoStock 复权标记不匹配');
+    if (instrumentId && instrumentIdFromBaoStockCode(row?.code) !== instrumentId) throw Error(`BaoStock 返回代码与 ${instrumentId} 不符`);
+    if (String(row?.tradestatus) === '0') { suspended++; continue; }
     const candle = {
       timestamp: dateTimestamp(row?.date),
       open: Number(row?.open),
@@ -77,7 +91,9 @@ export function normalizeBaoStockRows(rows) {
       volume: finiteOrNull(row?.volume),
       turnover: finiteOrNull(row?.amount),
     };
-    if (!validCandle(candle)) {
+    if (!/^\d{4}([-/]?)\d{2}\1\d{2}$/.test(String(row?.date).trim()) || candle.timestamp > through || row?.closed === false || row?.quoteTimestamp != null || row?.stale != null ||
+        ['volume','amount'].some(key => row?.[key] != null && row[key] !== '' && !(Number.isFinite(Number(row[key])) && Number(row[key]) >= 0)) ||
+        !validCandle(candle)) {
       invalid += 1;
       continue;
     }
@@ -90,7 +106,8 @@ export function normalizeBaoStockRows(rows) {
       received: input.length,
       accepted: candles.length,
       invalid,
-      duplicates: input.length - invalid - candles.length,
+      suspended,
+      duplicates: input.length - suspended - invalid - candles.length,
       firstTimestamp: candles[0]?.timestamp,
       lastTimestamp: candles.at(-1)?.timestamp,
     },
