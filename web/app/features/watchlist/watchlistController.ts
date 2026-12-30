@@ -1,6 +1,6 @@
 export type WatchlistItem = { instrumentId: string; symbol: string; name: string; market: string };
 export type Watchlist = { id: string; name: string; items: WatchlistItem[] };
-export type WatchlistQuote = { close?: number; timestamp?: number; changePct: number | null; error?: boolean };
+export type WatchlistQuote = { stale?: boolean; close?: number; timestamp?: number; changePct: number | null; error?: boolean };
 export type ListAction =
   | { type: 'create' | 'rename'; id: string; name: string }
   | { type: 'delete'; id: string }

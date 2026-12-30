@@ -408,7 +408,9 @@ function tushareChunkRequest(request: ProviderChunkRequest) {
   const chunkEnd = minDate(addUtcDays(cursorStart, chunkDays - 1), request.endDate);
   const apiName = request.timeframe === "5m" || request.timeframe === "1h"
     ? "stk_mins"
-    : request.timeframe === "1d" ? "daily" : "weekly";
+    : request.timeframe !== '1d' ? 'weekly'
+    : /^(?:5[168]\d{4}\.SH|159\d{3}\.SZ)$/i.test(request.vendorSymbol) ? 'fund_daily'
+    : /^(?:000\d{3}\.SH|399\d{3}\.SZ)$/i.test(request.vendorSymbol) ? 'index_daily' : 'daily';
   const minute = apiName === "stk_mins";
   return {
     apiName,

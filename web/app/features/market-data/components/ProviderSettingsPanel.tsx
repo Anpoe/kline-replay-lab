@@ -289,7 +289,7 @@ export function ProviderSettingsPanel({ searchQuery = "" }: { searchQuery?: stri
 
       {matchesSection("Tushare Pro 服务密钥 A股 日线 不复权") && (<article data-provider-section="2" className="provider-setting-card">
         <div className="provider-setting-title">
-          <div><KeyRound size={17} /><span><strong>Tushare Pro</strong><SettingsHelp label="Tushare Pro说明"><span>A 股日线数据（不复权）</span><span>Tushare 日线使用不复权价格。需要复权时，可选择 BaoStock 或已配置的 TdxQuant。</span></SettingsHelp></span></div>
+          <div><KeyRound size={17} /><span><strong>Tushare Pro</strong><SettingsHelp label="Tushare Pro说明"><span>A 股日线数据（不复权）</span><span>股票日线 120 积分起，指数和交易日历 2000，ETF 5000。保存 Token 不代表已开通权限，实时行情需另行授权。</span></SettingsHelp></span></div>
           <span className={status.tushare.configured ? "configured" : ""}>
             {statusLoaded ? sourceLabel(status.tushare.source) : "正在读取本机凭证状态…"}
             {statusLoaded && status.tushare.hint ? ` · ${status.tushare.hint}` : ""}
@@ -350,7 +350,7 @@ export function ProviderSettingsPanel({ searchQuery = "" }: { searchQuery?: stri
 
       {matchesSection("BaoStock A股 前复权 日线 内置 免费") && (<article data-provider-section="5" className="provider-setting-card">
         <div className="provider-setting-title">
-          <div><KeyRound size={17} /><span><strong>BaoStock</strong><SettingsHelp label="BaoStock说明"><span>A 股前复权日线（内置免费数据源）</span><span>BaoStock 是默认 A 股历史日线来源，直接返回前复权价格；需要不复权日线或其他复权口径时，可在高级自定义中选择相应来源。</span></SettingsHelp></span></div>
+          <div><KeyRound size={17} /><span><strong>BaoStock</strong><SettingsHelp label="BaoStock说明"><span>A 股前复权日线（内置免费数据源）</span><span>在高级自定义中选择 BaoStock 前复权日线，需 Python 与 BaoStock。快速初始化使用通达信不复权日线。</span></SettingsHelp></span></div>
           <span className={status.baostock.configured ? "configured" : ""}>
             {statusLoaded ? "内置数据源" : "正在读取本机状态…"}
           </span>

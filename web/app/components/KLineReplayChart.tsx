@@ -1325,6 +1325,7 @@ export function KLineReplayChart({
   onTradeInspectionClose,
   tradeInspectionReturnLabel = "返回图表",
   onHistoryRange,
+  onInspectBar,
   onTradeSelect: selectTrade,
   tradeSelectionMode: selectingTrade = false,
   onDecisionSelect,
@@ -1383,6 +1384,7 @@ export function KLineReplayChart({
   onTradeInspectionClose?: () => void;
   tradeInspectionReturnLabel?: string;
   onHistoryRange?: (range: { before: boolean; after: boolean }) => void;
+  onInspectBar?: (timestamp: number | null) => void;
   onTradeSelect?: (id: string, event: "entry" | "exit") => void;
   tradeSelectionMode?: boolean;
   onDecisionSelect: (id: string) => void;
@@ -1447,6 +1449,8 @@ export function KLineReplayChart({
   const preservedBarSpaceRef = useRef<number | null>(null);
   const refreshZoomAppliedRef = useRef(false);
   const barsRef = useRef<KLineData[]>(bars);
+  const inspectionRef = useRef(onInspectBar);
+  useEffect(() => { inspectionRef.current = onInspectBar; return () => onInspectBar?.(null); }, [onInspectBar]);
   const historyRangeRef = useRef(onHistoryRange);
   useEffect(() => { historyRangeRef.current = onHistoryRange; }, [onHistoryRange]);
   const countdownRef = useRef(latestCandleCountdown);
@@ -2110,6 +2114,10 @@ export function KLineReplayChart({
           ? (chart.convertFromPixel([{ x: crosshair.x, y: crosshair.y }], { paneId: PRICE_INDICATOR_PANE }) as Partial<Point>[])[0]
           : undefined;
         const timestamp = point?.timestamp;
+        // Use the raw column index: the library clamps kLineData in blank margins.
+        const index = point?.dataIndex;
+        inspectionRef.current?.(crosshair?.paneId === PRICE_INDICATOR_PANE && index != null
+          ? chart.getDataList()[index]?.timestamp ?? null : null);
         const hoveredAction = crosshair?.paneId === PRICE_INDICATOR_PANE && timestamp != null
           ? corporateActionMarkersRef.current.find((action) => action.barTimestamp === timestamp)
           : undefined;
@@ -2119,6 +2127,9 @@ export function KLineReplayChart({
         onCorporateActionSelectRef.current(nextId);
       };
       chart.subscribeAction("onCrosshairChange", handleCorporateActionCrosshair);
+      const mainPane = chart.getDom(PRICE_INDICATOR_PANE, 'main');
+      const clearInspection = () => inspectionRef.current?.(null);
+      mainPane?.addEventListener('pointerleave', clearInspection);
       const chartContainer = containerRef.current;
       const handleWheelZoom = (event: WheelEvent) => {
         if (!event.deltaY || !chartContainer) return;
@@ -2228,6 +2239,8 @@ export function KLineReplayChart({
         chart.unsubscribeAction("onVisibleRangeChange", scheduleShiftLayout);
         if (shiftLayoutFrame != null) cancelAnimationFrame(shiftLayoutFrame);
         shiftResize.disconnect();
+        mainPane?.removeEventListener('pointerleave', clearInspection);
+        clearInspection();
         chart.unsubscribeAction("onCrosshairChange", handleCorporateActionCrosshair);
         onCorporateActionSelectRef.current("");
         dispose(chart);
@@ -2956,6 +2969,7 @@ export function KLineReplayChart({
     onPointerUp={handlePointerUp}
     onPointerCancel={cancelLongPress}
     onPointerLeave={() => {
+      inspectionRef.current?.(null);
       cancelLongPress();
       onCorporateActionSelectRef.current("");
     }}
