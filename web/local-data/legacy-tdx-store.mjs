@@ -870,7 +870,7 @@ class TdxMaintenanceStore extends TdxReadView {
     );
   }
 
-  async fetchTushareTradeDate(token, api, params) {
+  async fetchTushareTradeDate(token, api, params, signal = this.maintenanceAbortController.signal) {
     const response = await this.fetcher(this.tushareUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -881,7 +881,7 @@ class TdxMaintenanceStore extends TdxReadView {
         fields: api === 'trade_cal' ? 'cal_date,is_open' : 'ts_code,trade_date,open,high,low,close,vol,amount',
       }),
       signal: AbortSignal.any([
-        this.maintenanceAbortController.signal,
+        signal,
         AbortSignal.timeout(25_000),
       ]),
     });

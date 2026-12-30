@@ -1,5 +1,6 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { fallbackInstrumentName } from './tdx-day.mjs';
+import { commonThrough } from './tushare-cn.mjs';
 import { releaseQuality } from './cn-unified-quality.mjs';
 import { TdxReadView } from './legacy-tdx-store.mjs';
 import { UnifiedDaily } from './cn-unified-store.mjs';
@@ -42,7 +43,7 @@ export class UnifiedPreview extends TdxReadView {
       this.manifest = {
         datasetVersion:`daily:${base}:${store.getMeta.get('version')?.v ?? 0}`,
         initialSource:store.getMeta.get('initialSource')?.v ?? 'tdx-zip', seriesSource:source,
-        incrementalSource:'none', includeCorporateActions:false,
+        incrementalSource:store.getMeta.get('incrementalSource')?.v ?? 'tdx-realtime', includeCorporateActions:false,
         ...(this.quality ? {quality:{status:this.quality.status,through:this.quality.through,held:this.holds.size,noTrade:this.quality.noTrade.length}} : {}),
         instruments:rows.map(r => ({
           id:r.code, symbol:r.code, name:r.name, nameResolved:Boolean(r.name && r.name !== r.code && r.name !== r.code.slice(0,6) &&
@@ -70,6 +71,7 @@ export class UnifiedPreview extends TdxReadView {
   getCatalogTask() { return null; }
   getCnMaintenanceTask() { return null; }
   getManifest() { return this.manifest; }
+  tushareThrough(manifest) { return commonThrough(manifest.instruments); }
   async getCandles(id, timeframe='1d') {
     const row = this.byCode.get(id);
     if (!row || !['1d','1w','1mo'].includes(timeframe)) return null;

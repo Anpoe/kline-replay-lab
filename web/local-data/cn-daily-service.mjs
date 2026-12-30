@@ -56,9 +56,18 @@ export class CnDailyService {
     this.reader??=new DailyReader(this.path);
     this.stores.tdx=this.reader.refresh();
   }
+  async selectIncremental(provider,{automatic,token}={}){
+    if(automatic || !this.reader || this.maintenance.running || this.catalogRunning || this.maintenance.task?.status==='paused')
+      throw conflict('请在当前任务结束后手动切换来源');
+    if(provider==='tushare' && !String(token??'').trim())throw conflict('请先在设置中配置 Tushare');
+    await this.releases.selectIncremental(provider);
+    this.maintenance.task=null;
+    return {status:'completed',source:provider,message:provider==='tushare'?'已切换至 Tushare 分类增量，尚未验证权限。':'已切换至通达信在线增量。'};
+  }
   refreshCatalog(){
     if(this.catalogRunning)return this.catalogTask;
     if(!this.reader || this.maintenance.running)throw conflict('请等待行情任务完成后再更新目录');
+    if(this.reader.view.manifest.incrementalSource==='tushare')throw conflict('请切回通达信后再核对新上市品种');
     const task=this.catalogTask={id:randomUUID(),status:'running',message:'核对交易所目录与新增品种',processed:0,total:0,resolved:0};
     const controller=this.catalogController=new AbortController();
     this.catalogRunning=this.releases.refreshCatalog({signal:controller.signal,progress:p=>{

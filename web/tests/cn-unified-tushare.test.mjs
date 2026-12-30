@@ -4,6 +4,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {UnifiedDaily,origin} from '../local-data/cn-unified-store.mjs';
+import {UnifiedMaintenance} from '../local-data/cn-unified-maintenance.mjs';
 import {DailyReleases,openRelease} from '../local-data/cn-unified-release.mjs';
 
 const day=86400000,through=Date.UTC(2026,11,30),now=()=>new Date(through+43200000);
@@ -45,6 +46,22 @@ test('classified multi-day release advances stocks, ETF and index once, excludes
       assert.equal(retry.version,r.version);
     }finally{view.close();}
   }finally{old.close();}
+});
+test('explicit selection binds maintenance, rejects stale sources, and does not save credentials on error or resume',async t=>{
+  const {root,catalog}=await fixture(t);
+  const service=new UnifiedMaintenance(catalog,{now});
+  const provider='tushare';
+  await assert.rejects(catalog.updateDaily({...feed(),requireSelection:true}),/来源已变化/);
+  await catalog.selectIncremental(provider);
+  assert.throws(()=>service.start({provider}),/Tushare/);
+  service.start({provider,request:async()=>{throw Error('mock-sensitive-value');}});
+  await service.running;
+  assert.equal(service.status().status,'failed');assert.doesNotMatch(JSON.stringify(service.status()),/mock-sensitive-value/);
+  service.resume(feed().request);await service.running;
+  assert.equal(service.status().progress.insertedBars,8);assert.equal(service.status().status,'completed');
+  const view=openRelease(root);try{assert.equal(view.manifest.incrementalSource,provider);assert.equal(view.store.history(lof).length,1);}finally{view.close();}
+  await catalog.selectIncremental('tdx-realtime');
+  await assert.rejects(catalog.updateDaily({...feed(),requireSelection:true}),/来源已变化/);
 });
 test('late exchange, invalid, duplicate and missing category responses never commit a partial prefix',async t=>{
   const {root,catalog}=await fixture(t);

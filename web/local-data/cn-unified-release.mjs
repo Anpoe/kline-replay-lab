@@ -99,6 +99,13 @@ export class DailyReleases {
   }
   close(){this.db.close();}
   current(){return state(this.db);}
+  selectIncremental(provider){
+    if(!['tdx-realtime','tushare'].includes(provider))throw Error('Unsupported daily provider');
+    return this.withPublished((store,guard)=>store.transaction(()=>{
+      guard();
+      store.setMeta.run('incrementalSource',provider);
+    }));
+  }
   refreshCatalog(options={}){return this.withPublished((store,guard)=>completeTdxCatalog(store,{...options,guard}));}
   async withPublished(work){
     const {active,generation}=this.current();
@@ -122,6 +129,8 @@ export class DailyReleases {
   }
   updateDaily(options={}){
     return this.withPublished(async(store,guard,unlock)=>{
+      if(options.requireSelection && (store.getMeta.get('incrementalSource')?.v??'tdx-realtime')!==options.provider)
+        throw Error('行情来源已变化，请刷新后重试');
       if(options.provider==='tushare')return await updateTushareDaily(store,{...options,guard});
       if(options.provider && options.provider!=='tdx-realtime')throw Error('Unsupported daily provider');
       const result=await updatePublishedDaily(store,{...options,guard});

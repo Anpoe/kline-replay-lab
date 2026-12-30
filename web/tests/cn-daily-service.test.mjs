@@ -46,6 +46,16 @@ test('restore without a lab flag pins the published generation, and explicit cle
   await service.restore();assert.notEqual(stores.tdx,legacy);
   assert.equal(service.initialization.status().status,'completed');
   assert.equal((await stores.tdx.getInstruments()).length,1);
+  const version=stores.tdx.manifest.datasetVersion;
+  await assert.rejects(service.selectIncremental('tushare'),{status:409});
+  await assert.rejects(service.selectIncremental('tushare',{automatic:true,token:'fake'}),{status:409});
+  await service.selectIncremental('tushare',{token:'fake'});
+  await service.close();await service.restore();
+  assert.equal(stores.tdx.manifest.incrementalSource,'tushare');
+  assert.equal(stores.tdx.manifest.datasetVersion,version);
+  assert.throws(()=>service.refreshCatalog(),{status:409});
+  await service.selectIncremental('tdx-realtime');service.refresh();
+  assert.equal(stores.tdx.manifest.incrementalSource,'tdx-realtime');
   service.maintenance.running=Promise.resolve();await assert.rejects(service.clear(),{status:409});service.maintenance.running=null;
   assert.deepEqual(await service.clear(),{market:'CN',cleared:true});
   assert.equal(stores.tdx,legacy);assert.equal(await readFile(prefs,'utf8'),'{"source":"baostock"}');

@@ -803,7 +803,7 @@ export function DataSourceManager({
       const prompt = mode === 'switch-tdx'
         ? '保留现有日线，后续使用非官方通达信在线接口补缺。无需安装客户端，不自动重下完整包。确认切换？'
         : mode === 'switch-tushare'
-        ? '改用 Tushare 分类增量？保留完整包历史，不再每日重下。股票 120、指数 2000、ETF 5000 积分；不含其他基金和可转债。切换不验证权限，更新失败不会自动下载完整包。'
+        ? '改用 Tushare 分类增量？保留已有历史，仅更新股票、指数和 ETF，不含其他基金和可转债。请确认各类接口权限。切换不验证权限，失败不会自动下载完整包。'
         : mode === "switch-package"
         ? "立即下载通达信官方完整日线包？成功后改为每次更新都重新下载完整包（不复权），会增加流量和临时磁盘占用。每日定时执行需开启自动更新。"
         : dailyPackage
@@ -814,7 +814,7 @@ export function DataSourceManager({
           : "系统将回查最近 30 个自然日，使用 BaoStock 修复 A 股前复权日线缺口；停牌和休市不会造数据。确定开始吗？"
         : localIncrementalSource === "tushare"
           ? mode === "incremental"
-            ? "系统将使用初始化方案绑定的 Tushare，从本地最新日线逐日更新至最近一个已收盘交易日；缺口修复也只使用 Tushare。确定开始吗？"
+            ? "系统将按股票、指数、ETF 分别请求 Tushare 已收盘日线；其他基金不会更新。确定开始吗？"
             : "系统将使用初始化方案绑定的 Tushare daily 回查最近 30 个自然日并修复缺口，不会混入通达信或 BaoStock。确定开始吗？"
         : mode === "incremental"
           ? "系统将从每个品种最后一根完整日线之后继续，更新至最近一个已收盘交易日，并核对近 30 天的缺失日线；未收盘的当天不会写入。确定开始吗？"
@@ -844,7 +844,7 @@ export function DataSourceManager({
       setCnMaintenanceTask(switched ? null : result.maintenanceTask ?? null);
       if (result.maintenanceTask?.status === 'completed' && (switched || result.maintenanceTask.source === 'tdx-package')) await loadLocalTask();
       setNotice(action === "pause" && !packageTask
-        ? "任务已暂停，已经写入的日期和游标均已保存。"
+        ? result.maintenanceTask?.atomic ? '已暂停，未提交的行情已丢弃，继续时重新检查。' : "任务已暂停，已经写入的日期和游标均已保存。"
         : result.maintenanceTask?.message ?? "任务已开始。");
       if (result.maintenanceTask?.status === "completed") notifyDataChanged();
     } catch (error) {
@@ -1832,7 +1832,7 @@ export function DataSourceManager({
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && !corporateTaskBusy && corporateTaskStatus !== "paused" && corporateTaskStatus !== "failed" && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("start")}><Database size={14} />{corporateActions?.enabled ? "更新权息信息" : "建立权息信息"}</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && corporateTaskBusy && <button className="danger" disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("pause")}><Pause size={14} />暂停权息维护</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && ["paused", "failed"].includes(corporateTaskStatus ?? "") && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("resume")}><Play size={14} />继续权息维护</button>}
-            {localTask?.status === "completed" && catalogTask?.status !== "running" && <button disabled={maintenanceBusy || ['queued','running'].includes(cnMaintenanceTask?.status ?? '')} onClick={() => void refreshCatalog()}><RefreshCw size={14} />{unifiedPreview ? '更新名称与新上市品种' : '更新中文名称'}</button>}
+            {(!unifiedPreview || localIncrementalSource !== 'tushare') && localTask?.status === "completed" && catalogTask?.status !== "running" && <button disabled={maintenanceBusy || ['queued','running'].includes(cnMaintenanceTask?.status ?? '')} onClick={() => void refreshCatalog()}><RefreshCw size={14} />{unifiedPreview ? '更新名称与新上市品种' : '更新中文名称'}</button>}
             {localTask?.status === "running" && <button onClick={() => void updateLocalTask("pause")}><Pause size={14} />暂停</button>}
             {(localTask?.status === "paused" || localTask?.status === "failed") && <button onClick={() => void updateLocalTask("resume")}><Play size={14} />继续</button>}
             {!unifiedPreview && localTask && !["running", "queued"].includes(localTask.status) && <button className="danger" onClick={() => void removeLocalTaskRecord()}><Trash2 size={14} />移除任务记录</button>}
@@ -1921,12 +1921,13 @@ export function DataSourceManager({
             )}
           </div>
           {localIncrementalSource === 'tdx-realtime' && <small>通达信在线增量 · 非官方接口，无需安装客户端。{unifiedPreview ? '失败保留原行情' : '失败保留进度'}，不自动下载完整包。</small>}
+          {unifiedPreview && localIncrementalSource === 'tushare' && <small>仅更新股票、指数和 ETF；其他基金保留原历史。超过 60 天请切回通达信补齐。</small>}
           {localInitialSource === 'tdx-zip' && <small>看盘、列表和沪深北快照筛选优先通达信，沪深缺报时尝试交易所。临时报价不写入历史库。{dailyPackage && ' 自动检查沿用设置中的每日启动或定时任务。'}</small>}
           <div className="market-maintenance-actions">
-            {!unifiedPreview && localServiceAvailable && localInitialSource === 'tdx-zip' && (dailyPackage || !incrementalEnabled) && !['queued','running','paused'].includes(cnMaintenanceTask?.status ?? '') && (
+            {localServiceAvailable && localInitialSource === 'tdx-zip' && (dailyPackage || !incrementalEnabled || (unifiedPreview && localIncrementalSource === 'tushare')) && !['queued','running','paused'].includes(cnMaintenanceTask?.status ?? '') && (
               <button className="primary" disabled={maintenanceBusy || catalogTask?.status === 'running'} onClick={() => void updateCnMaintenance('start','switch-tdx')}>改用通达信在线增量</button>
             )}
-            {localServiceAvailable && dailyPackage && !['queued','running','paused'].includes(cnMaintenanceTask?.status ?? '') && (
+            {localServiceAvailable && (dailyPackage || (unifiedPreview && localIncrementalSource === 'tdx-realtime')) && !['queued','running','paused'].includes(cnMaintenanceTask?.status ?? '') && (
               <button disabled={maintenanceBusy || catalogTask?.status === 'running'} onClick={() => void updateCnMaintenance('start', 'switch-tushare')}>改用 Tushare 分类增量</button>
             )}
             {!unifiedPreview && localServiceAvailable && localInitialSource === "tdx-zip" && !dailyPackage && !packageTask

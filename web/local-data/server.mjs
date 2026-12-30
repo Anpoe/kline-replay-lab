@@ -168,7 +168,7 @@ async function datasetStatus(source = activeSource) {
       : null,
     ...providerStatus,
     ...(daily.reader && source === 'tdx' ? {storage:'unified', source:manifest.seriesSource, adjustmentSource:'cn-unified-raw', quality:manifest.quality,
-      incrementalSource:'tdx-realtime'} : {}),
+      incrementalSource:manifest.incrementalSource} : {}),
   };
 }
 
@@ -290,9 +290,17 @@ const server = http.createServer(async (request, response) => {
     if (maintenanceRoute) {
       const payload = await readJson(request);
       if (daily.catalogRunning) return send(response,409,{error:'请等待目录更新完成'});
+      if(url.pathname.endsWith('/start') && ['switch-tushare','switch-tdx'].includes(payload.mode)){
+        const provider=payload.mode==='switch-tushare'?'tushare':'tdx-realtime';
+        return send(response,200,{maintenanceTask:await daily.selectIncremental(provider,payload)});
+      }
+      const provider=store.manifest.incrementalSource;
+      const token=typeof payload.token==='string'?payload.token.trim():'';
+      const requestDaily=provider==='tushare' && token
+        ? (api,params,signal)=>daily.legacy.fetchTushareTradeDate(token,api,params,signal) : undefined;
       const maintenanceTask = url.pathname.endsWith('/pause') ? await maintenance.pause()
-        : url.pathname.endsWith('/resume') ? maintenance.resume()
-        : maintenance.start({mode:payload.mode,automatic:payload.automatic===true,scheduledReview:payload.scheduledReview===true},store.manifest.instruments.length);
+        : url.pathname.endsWith('/resume') ? maintenance.resume(requestDaily)
+        : maintenance.start({provider,request:requestDaily,mode:payload.mode,automatic:payload.automatic===true,scheduledReview:payload.scheduledReview===true},store.manifest.instruments.length);
       return send(response, url.pathname.endsWith('/start') ? 202 : 200, {maintenanceTask});
     }
     if (request.method === "GET" && url.pathname === "/maintenance/cn/status") {
