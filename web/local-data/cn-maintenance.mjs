@@ -1,6 +1,13 @@
 const DAY_MS = 86_400_000;
 const CN_TIME_ZONE = "Asia/Shanghai";
-const CN_MARKET_CLOSE_MINUTES = 15 * 60;
+// Closing price and final daily totals have different cutoffs. Fixed-price
+// trading ends at 15:30; allow five minutes for publication. Recompute on
+// every invocation (including a cold start); no intraday polling is required.
+const CN_MARKET_CLOSE_MINUTES = 15 * 60 + 35;
+
+export function cnIngestionTime(dayTimestamp) {
+  return dayTimestamp + (CN_MARKET_CLOSE_MINUTES - 8 * 60) * 60000;
+}
 
 function dateText(timestamp) {
   return new Date(timestamp).toISOString().slice(0, 10);
@@ -38,7 +45,7 @@ function cnNowParts(nowProvider) {
 }
 
 /**
- * Return the most recent weekday whose 15:00 China close has passed.
+ * Return the most recent weekday past the 15:35 China ingestion guard.
  * Holidays are intentionally left to the provider trading calendar; a
  * provider response with no rows is treated as a non-trading day.
  */

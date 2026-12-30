@@ -55,7 +55,8 @@ test('TDX socket setup and response framing stay intact under overlapping caller
   assert.deepEqual(events, []);
   assert.equal(otherHistory[0].instrumentId, '000002.SZ');
   assert.equal(fixture.sockets.length, 1);
-  assert.equal(fixture.writes.length, 6, 'one handshake and three business requests');
+  assert.equal(fixture.writes.length, 5, 'two initialization frames and three business requests');
+  assert.equal(fixture.writes[1].subarray(12,20).toString(), 'tdxlevel');
   assert.equal(fixture.peak(), 1);
 });
 

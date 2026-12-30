@@ -307,6 +307,8 @@ test("每日完整包重新下载并替换同长度修订，保留范围、原�
   assert.equal(beforeClose.instruments.length, 1);
   assert.equal((await store.getCandles("600519.SH")).candles.length, 3);
   f.clock = "2026-07-28T15:01:00+08:00";
+  assert.equal((await f.run({ automatic: true })).deferred, true);
+  f.clock = "2026-07-28T15:35:00+08:00";
   const updated = await f.run({ automatic: true });
   assert.equal(updated.status, "completed", updated.error);
   assert.equal(updated.progress.targetBars, 2);

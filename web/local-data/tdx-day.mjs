@@ -19,9 +19,10 @@ export function classifyTdxInstrument(instrumentId) {
     if (code.startsWith("399")) return "index";
     if (/^(123|127|128)/.test(code)) return "convertible-bond";
     if (/^(15|16|18)/.test(code)) return "fund";
-    if (/^(000|001|002|003|300|301)/.test(code)) return "stock";
+    if (/^(000|001|002|003|300|301|302)/.test(code)) return "stock";
   }
   if (exchange === "BJ") {
+    if (code.startsWith('899')) return 'index';
     if (/^[489]/.test(code)) return "stock";
   }
   return "other";
@@ -30,7 +31,7 @@ export function classifyTdxInstrument(instrumentId) {
 export function cnPriceLimitRatio(instrumentId) {
   const normalized = String(instrumentId).toUpperCase();
   if (/^(?:688|689)\d{3}\.SH$/.test(normalized)) return 0.2;
-  if (/^(?:300|301)\d{3}\.SZ$/.test(normalized)) return 0.2;
+  if (/^(?:300|301|302)\d{3}\.SZ$/.test(normalized)) return 0.2;
   if (/^[489]\d{5}\.BJ$/.test(normalized)) return 0.3;
   return 0.1;
 }
@@ -66,7 +67,16 @@ function validRecord(date, open, high, low, close) {
   );
 }
 
+// ETF eligibility is narrower than the exchange fund price format.
+export function isEtfDay(id = '') {
+  return /^(?:5[168]\d{4}\.SH|159\d{3}\.SZ)$/.test(id);
+}
+
+import { usesFundTicks } from '../app/lib/cnObservationRules.ts';
+export { usesFundTicks };
+
 export function parseTdxDayBuffer(buffer, options = {}) {
+  const scale = usesFundTicks(options.instrumentId) ? 1000 : 100;
   const startTimestamp = Number(options.startTimestamp ?? Number.NEGATIVE_INFINITY);
   const endTimestamp = Number(options.endTimestamp ?? Number.POSITIVE_INFINITY);
   const bars = [];
@@ -82,16 +92,27 @@ export function parseTdxDayBuffer(buffer, options = {}) {
     const month = Math.trunc((date % 10000) / 100);
     const day = date % 100;
     const timestamp = Date.UTC(year, month - 1, day);
+    // Date.UTC rolls invalid dates into the next month. A bad record must
+    // never overwrite a genuine March 1st or May 1st bar.
+    if (day > 28 && new Date(timestamp).getUTCDate() !== day) continue;
     if (timestamp < startTimestamp || timestamp > endTimestamp) continue;
+    let volume = buffer.readUInt32LE(offset + 24);
+    const turnover = Number(buffer.readFloatLE(offset + 20).toFixed(2));
+    // A 32-bit quantity cannot hold some ETF sessions. Only infer lots when
+    // the implied price is in range AND the share count would overflow uint32.
+    if (scale === 1000 && volume * 100 > 0xffffffff && turnover > 0) {
+      const implied = turnover / (volume * 100);
+      if (implied >= lowRaw / scale - 0.001 && implied <= highRaw / scale + 0.001) volume *= 100;
+    }
     bars.push({
       ...(options.includeOffset ? { offset } : {}),
       timestamp,
-      open: openRaw / 100,
-      high: highRaw / 100,
-      low: lowRaw / 100,
-      close: closeRaw / 100,
-      turnover: Number(buffer.readFloatLE(offset + 20).toFixed(2)),
-      volume: buffer.readInt32LE(offset + 24),
+      open: openRaw / scale,
+      high: highRaw / scale,
+      low: lowRaw / scale,
+      close: closeRaw / scale,
+      turnover,
+      volume,
     });
   }
   // Some vendor packages contain an exact duplicate record or a late-added

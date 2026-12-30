@@ -262,10 +262,11 @@ test("BaoStock local store coexists with legacy A-share files and serves qfq dai
   await writeFile(legacyDay, Buffer.from("legacy"));
   await writeFile(path.join(root, "task.json"), JSON.stringify({ kind: "tdx-full-daily", status: "completed" }));
   const client = createFakeClient();
+  let clock = '2026-07-28T12:00:00+08:00';
   const store = await new BaoStockLocalStore({
     root,
     client,
-    nowProvider: () => new Date("2026-07-28T12:00:00+08:00"),
+    nowProvider: () => new Date(clock),
   }).init();
   context.after(async () => {
     store.close();
@@ -304,6 +305,7 @@ test("BaoStock local store coexists with legacy A-share files and serves qfq dai
   assert.equal(monthly.candles.length, 1);
   assert.equal((await store.getCoverage({})).total, 6);
 
+  clock = '2026-07-28T15:35:00+08:00';
   client.setHistory([
     ...fakeHistory().map((row) => row.date === "2026-07-21" ? { ...row, close: "11.9" } : row),
     { date: "2026-07-28", code: "sh.600519", open: "11.2", high: "12.4", low: "11.1", close: "12.1", volume: "400", amount: "4800", adjustflag: "2" },
@@ -323,6 +325,49 @@ test("BaoStock local store coexists with legacy A-share files and serves qfq dai
   const deleted = await store.deleteInstruments(["600519.SH"]);
   assert.deepEqual(deleted, { deletedInstruments: 1, instrumentIds: ["600519.SH"] });
   assert.equal(await store.getCandles("600519.SH", "1d"), null);
+});
+
+test('BaoStock delayed publication keeps the prior version and detects a later retry',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'bao-publish-'));
+  const client=createFakeClient();
+  const store=await new BaoStockLocalStore({root,client,nowProvider:()=>new Date('2026-07-28T15:36:00+08:00')}).init();
+  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
+  const id='600519.SH';
+  store.manifestCache={datasetVersion:'prior',assets:['stock'],adjustmentStatus:'ready',instruments:[{
+    id,name:id,assetType:'stock',status:'1',barCount:3,lastTimestamp:day('2026-07-27'),firstTimestamp:day('2026-07-20'),
+  }]};
+  store.writeDaily(id,normalizeBaoStockRows(fakeHistory()).candles);
+  async function run(){
+    await store.startCnMaintenance({mode:'incremental'});
+    for(let n=0;n<300 && (store.maintenanceRunning || store.getCnMaintenanceTask().status==='queued');n++)await new Promise(r=>setTimeout(r,10));
+    const task=store.getCnMaintenanceTask();assert.equal(task.status,'completed',task.error);return task;
+  }
+  const early=await run();assert.equal(early.progress.targetBars,0);assert.match(early.coverageWarning,/发布延迟/);
+  assert.equal((await store.getManifest()).datasetVersion,'prior');
+  client.setHistory([...fakeHistory(),{...fakeHistory().at(-1),date:'2026-07-28'}]);
+  const late=await run();assert.equal(late.progress.targetBars,1);assert.equal(late.coverageWarning,undefined);
+  assert.notEqual((await store.getManifest()).datasetVersion,'prior');
+});
+
+test('BaoStock target coverage cannot hide a stale exchange behind another exchange',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'bao-coverage-'));
+  const client=createFakeClient();
+  client.queryHistory=async({code})=>{
+    const rows=fakeHistory().map(r=>({...r,code}));
+    if(code.startsWith('sh.'))rows.push({...rows.at(-1),date:'2026-07-28'});
+    return rows;
+  };
+  const store=await new BaoStockLocalStore({root,client,nowProvider:()=>new Date('2026-07-28T18:00:00+08:00')}).init();
+  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
+  store.manifestCache={datasetVersion:'prior',assets:['stock'],adjustmentStatus:'ready',instruments:
+    ['600519.SH','000001.SZ'].map(id=>({id,name:id,assetType:'stock',status:'1',barCount:3,
+      firstTimestamp:day('2026-07-20'),lastTimestamp:day('2026-07-27')}))};
+  for(const {id} of store.manifestCache.instruments)store.writeDaily(id,normalizeBaoStockRows(fakeHistory()).candles);
+  await store.startCnMaintenance({mode:'incremental'});
+  for(let n=0;n<300 && (store.maintenanceRunning || store.getCnMaintenanceTask().status==='queued');n++)await new Promise(r=>setTimeout(r,10));
+  const task=store.getCnMaintenanceTask();
+  assert.equal(task.status,'completed',task.error);assert.equal(task.progress.targetBars,1);
+  assert.match(task.coverageWarning,/stock:SZ 0\/1/);assert.equal(task.progress.groups['stock:SH'].received,1);
 });
 
 test("BaoStock daily maintenance follows the selected asset categories", async (context) => {

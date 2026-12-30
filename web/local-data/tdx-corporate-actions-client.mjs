@@ -1,4 +1,5 @@
 import net from "node:net";
+import { usesFundTicks } from './tdx-day.mjs';
 import { promisify } from "node:util";
 import { inflate } from "node:zlib";
 import { setTimeout as wait } from "node:timers/promises";
@@ -45,10 +46,13 @@ const DEFAULT_HOSTS = [
 const MAX_QUOTE_HOST_ATTEMPTS = 8;
 const DEFAULT_RETRY_DELAY_MS = 1_500;
 const MAX_RETRY_DELAY_MS = 30_000;
+// Public 7709 protocol compatibility: init then tdxlevel, each with its own response.
+// Reference: https://github.com/minionszyw/xmtdx (4.0, commands/setup.py).
+// The older broker greeting connects but can yield a count without any bars.
 const SETUP_PACKETS = [
-  Buffer.from("0c0218930001030003000d0001", "hex"),
-  Buffer.from("0c0218940001030003000d0002", "hex"),
-  Buffer.from("0c031899000120002000db0fd5d0c9ccd6a4a8af0000008fc22540130000d500c9ccbdf0d7ea00000002", "hex"),
+  Buffer.from('0c0218940001030003000d0001', 'hex'),
+  Buffer.concat([Buffer.from('0c031899000120002000db0f', 'hex'), Buffer.from('tdxlevel'),
+    Buffer.from('000000295cf740110000000000000000000000000005', 'hex')]),
 ];
 const CORPORATE_ACTIONS_PREFIX = Buffer.from("0c1f187600010b000b000f000100", "hex");
 const QUOTES_REQUEST_HEADER_BYTES = 22;
@@ -93,7 +97,7 @@ export function buildTdxCorporateActionsRequest(instrumentId) {
 function normalizeSecurityQuoteInstrumentId(instrumentId) {
   const match = /^(\d{6})\.(SH|SZ|BJ)$/.exec(String(instrumentId).toUpperCase());
   if (!match) throw new Error("当前仅支持沪深京股票实时行情");
-  return { instrumentId: `${match[1]}.${match[2]}`, code: match[1], market: match[2] === "SH" ? 1 : 0 };
+  return { instrumentId: `${match[1]}.${match[2]}`, code: match[1], market: match[2] === 'BJ' ? 2 : match[2] === 'SH' ? 1 : 0 };
 }
 
 export function buildTdxSecurityQuotesRequest(instrumentIds) {
@@ -161,31 +165,13 @@ function readTdxPrice(body, state) {
   return negative ? -value : value;
 }
 
-function decodeTdxVolume(raw) {
-  const logpoint = raw >>> 24;
-  const hleax = (raw >>> 16) & 0xff;
-  const lheax = (raw >>> 8) & 0xff;
-  const lleax = raw & 0xff;
-  const dwEcx = logpoint * 2 - 0x7f;
-  const dwEdx = logpoint * 2 - 0x86;
-  const dwEsi = logpoint * 2 - 0x8e;
-  const dwEax = logpoint * 2 - 0x96;
-  const first = 2 ** Math.abs(dwEcx);
-  const base = dwEcx < 0 ? 1 / first : first;
-  let middle;
-  if (hleax > 0x80) {
-    const scale = 2 ** (dwEdx + 1);
-    middle = 2 ** dwEdx * 128 + (hleax & 0x7f) * scale;
-  } else {
-    middle = dwEdx >= 0 ? 2 ** dwEdx * hleax : (1 / 2 ** dwEdx) * hleax;
-  }
-  let low = 2 ** dwEsi * lheax;
-  let tail = 2 ** dwEax * lleax;
-  if (hleax & 0x80) {
-    low *= 2;
-    tail *= 2;
-  }
-  return base + middle + low + tail;
+// Historical lots and turnover are IEEE-754 binary32. Snapshot lots use
+// readTdxPrice instead. Above 2^24 lots, not every integer is representable.
+function readTdxTotal(body, state) {
+  const value = body.readFloatLE(state.offset);
+  state.offset += 4;
+  if (!Number.isFinite(value) || value < 0) throw new Error('通达信成交量额无效');
+  return value;
 }
 
 export function parseTdxSecurityQuotesResponse(input) {
@@ -210,8 +196,7 @@ export function parseTdxSecurityQuotesResponse(input) {
     const volume = readTdxPrice(body, state);
     readTdxPrice(body, state); // current volume
     if (state.offset + 4 > body.length) throw new Error("实时行情响应不完整");
-    const turnover = decodeTdxVolume(body.readUInt32LE(state.offset));
-    state.offset += 4;
+    const turnover = readTdxTotal(body, state);
     readTdxPrice(body, state); // sell volume
     readTdxPrice(body, state); // buy volume
     readTdxPrice(body, state);
@@ -229,16 +214,18 @@ export function parseTdxSecurityQuotesResponse(input) {
     state.offset += 2; // price-speed field
     const active2 = body.readUInt16LE(state.offset);
     state.offset += 2;
+    const instrumentId = `${code}.${['SZ','SH','BJ'][market]}`;
+    const scale = usesFundTicks(instrumentId) ? 1000 : 100;
     rows.push({
-      instrumentId: `${code}.${market === 1 ? "SH" : "SZ"}`,
+      instrumentId,
       market,
       code,
       active: Boolean(active1 || active2),
-      price: price / 100,
-      lastClose: (price + lastCloseDiff) / 100,
-      open: (price + openDiff) / 100,
-      high: (price + highDiff) / 100,
-      low: (price + lowDiff) / 100,
+      price: price / scale,
+      lastClose: (price + lastCloseDiff) / scale,
+      open: (price + openDiff) / scale,
+      high: (price + highDiff) / scale,
+      low: (price + lowDiff) / scale,
       volume,
       turnover,
     });
@@ -262,10 +249,8 @@ export function parseTdxSecurityBarsResponse(input, { assetType = "stock" } = {}
     const highDiff = readTdxPrice(body, state);
     const lowDiff = readTdxPrice(body, state);
     if (state.offset + 8 > body.length) throw new Error("历史日线响应不完整");
-    const volume = decodeTdxVolume(body.readUInt32LE(state.offset));
-    state.offset += 4;
-    const turnover = decodeTdxVolume(body.readUInt32LE(state.offset));
-    state.offset += 4;
+    const volume = readTdxTotal(body, state);
+    const turnover = readTdxTotal(body, state);
     // Index bars append rise/fall counts after amount; security bars do not.
     if (assetType === "index") {
       if (state.offset + 4 > body.length) throw new Error("历史指数日线响应不完整");
@@ -280,15 +265,16 @@ export function parseTdxSecurityBarsResponse(input, { assetType = "stock" } = {}
     const month = Math.trunc((compactDate % 10000) / 100);
     const day = compactDate % 100;
     const timestamp = Date.UTC(year, month - 1, day);
-    if (!Number.isFinite(timestamp) || year < 1990 || month < 1 || month > 12 || day < 1 || day > 31) continue;
+    if (!Number.isFinite(timestamp) || year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        (day > 28 && new Date(timestamp).getUTCDate() !== day)) throw Error('历史日线日期无效');
     rows.push({
       timestamp,
       open: openBase / 1000,
       high: highBase / 1000,
       low: lowBase / 1000,
       close: closeBase / 1000,
-      volume: Number.isFinite(volume) ? Math.round(volume) : null,
-      turnover: Number.isFinite(turnover) ? Number(turnover.toFixed(2)) : null,
+      volume: Math.round(volume),
+      turnover: Number(turnover.toFixed(2)),
     });
   }
   return rows;
@@ -351,6 +337,7 @@ export class TdxCorporateActionsClient {
   constructor(options = {}) {
     this.hosts = options.hosts ?? hostsFromEnvironment();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? this.timeoutMs;
     this.socketFactory = options.socketFactory ?? ((host, port) => net.createConnection({ host, port }));
     this.socket = null;
     this.connecting = null;
@@ -361,6 +348,7 @@ export class TdxCorporateActionsClient {
     this.requestTail = Promise.resolve();
     this.closeController = new AbortController();
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    this.dailyBudgetMs = options.dailyBudgetMs ?? 12000;
   }
 
   enqueueRequest(operation, signal) {
@@ -441,7 +429,9 @@ export class TdxCorporateActionsClient {
     const socket = this.socketFactory(host, port);
     this.socket = socket;
     socket.setNoDelay?.(true);
-    socket.setTimeout?.(this.timeoutMs);
+    // Reads and connect attempts have independent short deadlines. Preserve an
+    // idle healthy socket across display refreshes rather than renegotiating.
+    socket.setTimeout?.(this.idleTimeoutMs);
     socket.on("data", chunk => {
       if (this.socket !== socket) return;
       this.readBuffer = Buffer.concat([this.readBuffer, chunk]);
@@ -528,7 +518,7 @@ export class TdxCorporateActionsClient {
     return await inflateAsync(body);
   }
 
-  async fetchEvents(instrumentId) {
+  async fetchEvents(instrumentId, {signal: outerSignal} = {}) {
     buildTdxCorporateActionsRequest(instrumentId);
     return this.enqueueRequest(async signal => {
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -545,18 +535,14 @@ export class TdxCorporateActionsClient {
         }
       }
       throw new Error("权息数据请求失败");
-    });
+    }, outerSignal);
   }
 
-  async fetchDailyQuotes(instrumentIds) {
+  async fetchDailyQuotes(instrumentIds, { signal: outerSignal } = {}) {
     const request = buildTdxSecurityQuotesRequest(instrumentIds);
     const requested = new Map(instrumentIds.map((instrumentId) => {
       const stock = normalizeSecurityQuoteInstrumentId(instrumentId);
       return [`${stock.market}:${stock.code}`, stock.instrumentId];
-    }));
-    const requestedByCode = new Map(instrumentIds.map((instrumentId) => {
-      const stock = normalizeSecurityQuoteInstrumentId(instrumentId);
-      return [stock.code, stock.instrumentId];
     }));
     return this.enqueueRequest(async signal => {
       let lastError = null;
@@ -567,18 +553,14 @@ export class TdxCorporateActionsClient {
       for (let attempt = 0; attempt < hostAttempts; attempt += 1) {
         try {
           await this.connect(signal);
-          const rows = parseTdxSecurityQuotesResponse(await this.requestResponse(request));
+          const rows = parseTdxSecurityQuotesResponse(await this.requestResponse(request))
+            .filter(row => requested.has(`${row.market}:${row.code}`));
           if (rows.length === 0) {
             lastError = new Error("行情节点未返回实时数据");
             this.reset(lastError);
             continue;
           }
-          return rows.map((row) => ({
-            ...row,
-            instrumentId: requested.get(`${row.market}:${row.code}`)
-              ?? requestedByCode.get(row.code)
-              ?? row.instrumentId,
-          }));
+          return rows;
         } catch (error) {
           lastError = error;
           this.reset(error);
@@ -587,41 +569,60 @@ export class TdxCorporateActionsClient {
         }
       }
       throw new Error(`实时日线行情请求失败：${errorMessage(lastError ?? new Error("未返回可用实时数据"))}`);
-    });
+    }, outerSignal);
   }
 
   async fetchDailyBars(instrumentId, { assetType = "stock", start = 0, count = 800, signal, onRetry } = {}) {
     const request = buildTdxSecurityBarsRequest(instrumentId, { start, count });
+    const deadline = AbortSignal.timeout(this.dailyBudgetMs);
+    const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
     return this.enqueueRequest(async requestSignal => {
       let lastError = null;
-      const hostAttempts = Math.min(
-        Math.max(3, this.hosts.length),
-        MAX_QUOTE_HOST_ATTEMPTS,
-      );
+      let malformed = 0;
+      const hostAttempts = 3;
       for (let attempt = 0; attempt < hostAttempts; attempt += 1) {
         requestSignal.throwIfAborted();
         try {
           await this.connect(requestSignal);
           requestSignal.throwIfAborted();
-          const rows = parseTdxSecurityBarsResponse(
-            await this.requestResponse(request),
-            { assetType },
-          );
-          return rows.map((row) => ({ instrumentId, ...row }));
+          const body = await this.requestResponse(request);
+          const declared = body.length >= 2 ? body.readUInt16LE(0) : -1;
+          // Each record needs a date, four price deltas and two volume fields.
+          const minBytes = assetType === 'index' ? 20 : 16;
+          if (declared < 0 || declared > request.readUInt16LE(26) || body.length < 2 + minBytes * declared) {
+            malformed++;
+            throw new Error(`响应仅 ${body.length} 字节，声明 ${declared} 条`);
+          }
+          const rows = parseTdxSecurityBarsResponse(body, { assetType });
+          // Only the historical index wire format scales .day volume down by
+          // 100. Index snapshots already use .day units; do not rescale those.
+          return rows.map((row) => ({ instrumentId, ...row,
+            volume: assetType === 'index' && row.volume != null ? row.volume * 100 : row.volume,
+          }));
         } catch (error) {
           lastError = error;
           this.reset(error);
           requestSignal.throwIfAborted();
+          if (malformed >= 2) {
+            const invalid = new Error(`${instrumentId} 通达信增量源连续返回无效日线（${errorMessage(error)}），已停止重试。请在数据页选择「改用每日完整包」。`);
+            invalid.code = 'TDX_INVALID_DAILY_RESPONSE';
+            throw invalid;
+          }
           if (this.closed || attempt + 1 === hostAttempts) break;
         }
-        const delayMs = Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * (2 ** attempt));
+        const delayMs = malformed ? 150 : Math.min(MAX_RETRY_DELAY_MS, this.retryDelayMs * (2 ** attempt));
         await onRetry?.({ delayMs, attempt: attempt + 2, maxAttempts: hostAttempts });
         await wait(delayMs, undefined, { signal: requestSignal });
       }
       const error = new Error(`${instrumentId} 历史日线请求失败：${errorMessage(lastError ?? new Error("未返回可用历史日线"))}`, { cause: lastError });
       error.code = "TDX_DAILY_BARS_UNAVAILABLE";
       throw error;
-    }, signal);
+    }, bounded).catch(error => {
+      if (!deadline.aborted || signal?.aborted || this.closed) throw error;
+      const timeout = new Error(`${instrumentId} 通达信增量超时，请检查连接后继续维护。`, { cause: error });
+      timeout.code = 'TDX_DAILY_BARS_UNAVAILABLE';
+      throw timeout;
+    });
   }
 
   close() {

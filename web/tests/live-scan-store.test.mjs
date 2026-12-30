@@ -42,6 +42,15 @@ test("TDX scan reads historical matches from a clean local dataset", async (t) =
   store.root = root;
   store.overlayDbFile = path.join(root, "absent.sqlite");
   store.getManifest = async () => manifest;
+  store.nowProvider = () => new Date('2026-10-12T09:37:00+08:00');
+  const q = {instrumentId:'600519.SH',timestamp:Date.UTC(2026,9,12),previousSession:dates[2],previousClose:10,open:10,high:12,low:10,close:12,volume:100,turnover:1200};
+  store.observations = {get:async()=>new Map([[q.instrumentId,q]])};
+  const live=await store.scanLatest({exchangeView:true,filters:{minPrice:11}});
+  assert.equal(live.results[0].close,12);
+  assert.equal(live.latestTimestamp,q.timestamp);
+  assert.equal(live.snapshotCount,1);
+  q.previousSession=dates[1];
+  await assert.rejects(store.scanLatest({exchangeView:true}),/先补齐/);
   assert.equal((await store.scanLatest({ filters: { minPrice: 11 } })).matchedCount, 0);
   const result = await store.scanLatest({ filters: { minPrice: 11 }, lookbackDays: 2 });
   assert.equal(result.results[0].close, 10);

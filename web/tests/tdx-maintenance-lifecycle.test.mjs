@@ -6,6 +6,15 @@ import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { TdxLocalStore } from '../local-data/legacy-tdx-store.mjs';
 
+import {dailyFirstPageSize} from '../local-data/tdx-daily-prefetch.mjs';
+
+test('index review preserves normal page precision while stocks and funds use the short tail',()=>{
+  for(const assetType of ['index','stock','fund']){
+    assert.equal(dailyFirstPageSize({assetType},false),64);
+    assert.equal(dailyFirstPageSize({assetType},true),assetType==='index'?64:2);
+  }
+});
+
 const before = Date.UTC(2026, 8, 18);
 const target = Date.UTC(2026, 8, 21);
 const bar = (timestamp = target) => ({ timestamp, open: 10, high: 12, low: 9, close: 11, volume: 10, turnover: 11000 });
@@ -58,6 +67,57 @@ async function fixture(t, fetchDailyBars, count = 2) {
 
 const settled = store => until(() => store.getCnMaintenanceTask(), task => task && !['queued', 'running'].includes(task.status) && !store.maintenanceRunning);
 
+test('four independent lanes finish out of order; failure keeps a contiguous checkpoint and resume skips committed rows',async t=>{
+  const {store}=await fixture(t,async()=>{throw Error('unexpected fallback')},32);
+  let fail=true,active=0,peak=0,closed=0;
+  const reads=[];
+  store.dailyLaneFactory=()=>({
+    async fetchDailyBars(id){
+      const n=Number(id.split('.')[0]); reads.push(n);active++;peak=Math.max(peak,active);
+      await wait(n===1?20:2);active--;
+      if(fail && n===7) throw Error('lane 7 failed');
+      return [bar()];
+    },close(){closed++},
+  });
+  await store.startCnMaintenance({automatic:true});
+  const first=await settled(store);
+  assert.equal(first.status,'failed'); assert.equal(first.nextInstrumentIndex,6);
+  assert.equal(peak,4);assert.equal(closed,4);
+  assert.equal(store.ensureOverlayDb().prepare('SELECT count(*) n FROM daily_overlay').get().n,6);
+  fail=false; reads.length=0;
+  await store.resumeCnMaintenance();const resumed=await settled(store);
+  assert.equal(resumed.status,'completed');assert.equal(Math.min(...reads),7);
+  assert.equal(resumed.progress.insertedBars,32);assert.equal(closed,8);
+});
+
+test('a transient lane timeout receives exactly one fresh connection; a second failure stays resumable',async t=>{
+  for(const persistent of [false,true]) {
+    const {store}=await fixture(t,async()=>[],24);let attempts=0;
+    store.dailyLaneFactory=lane=>({async fetchDailyBars(id){
+      if(id==='000005.SZ') {
+        attempts++;
+        if(persistent||lane<4) throw Object.assign(Error('timeout'),{code:'TDX_DAILY_BARS_UNAVAILABLE'});
+      }
+      return [bar()];
+    },close(){}});
+    await store.startCnMaintenance();const task=await settled(store);
+    assert.equal(attempts,2);assert.equal(task.status,persistent?'failed':'completed');
+    assert.equal(task.nextInstrumentIndex,persistent?4:24);
+    if(persistent) assert.equal(task.publishedCursor.index,4);
+  }
+});
+
+test('pausing aborts every prefetch lane without writing queued bars',async t=>{
+  const {store}=await fixture(t,async()=>[],24);let started=0,closed=0;
+  store.dailyLaneFactory=()=>({fetchDailyBars(id,{signal}){
+    started++;return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  },close(){closed++}});
+  await store.startCnMaintenance();await until(()=>started,n=>n===4);
+  await store.pauseCnMaintenance();const task=await settled(store);
+  assert.equal(task.status,'paused');assert.equal(task.nextInstrumentIndex,0);assert.equal(closed,4);
+  assert.equal(store.ensureOverlayDb().prepare('SELECT count(*) n FROM daily_overlay').get().n,0);
+});
+
 test('target-day coverage distinguishes stale responses from unchanged closed bars', async t => {
   let stale = true;
   const { store } = await fixture(t, async () => [bar(stale ? before : target)], 1);
@@ -68,6 +128,82 @@ test('target-day coverage distinguishes stale responses from unchanged closed ba
     assert.equal(task.progress.targetBars, bars);
     stale = false;
   }
+});
+
+test('cold start after missing the entire close window catches up and does not refetch on restart', async t => {
+  const calls=[];
+  const {store,open}=await fixture(t,async id=>{calls.push(id);return [bar()];});
+  store.nowProvider=()=>new Date('2026-09-21T20:00:00+08:00');
+  const {id}=await store.startCnMaintenance({automatic:true});
+  assert.equal((await settled(store)).progress.insertedBars,2);
+  store.close();
+  const next=await open(async()=>{throw Error('unexpected network request')});
+  assert.equal((await next.startCnMaintenance({automatic:true})).id,id);
+  assert.equal(calls.length,2);
+});
+
+test('scheduled review runs once, accepts late totals and missing rows but preserves disputed prices', async t=>{
+  let review=false, calls=0;
+  const {store}=await fixture(t,async (id,{count})=>{
+    assert.equal(count,review?2:64);
+    calls++;
+    if(!review) return id==='000003.SZ' ? [bar(before)] : [bar()];
+    return [{...bar(),volume:12,turnover:13200,close:id==='000002.SZ'?10:11}];
+  },3);
+  const start=()=>store.startCnMaintenance({automatic:true,scheduledReview:review});
+  store.nowProvider=()=>new Date('2026-09-21T16:00:00+08:00');
+  await start(); const first=await settled(store);
+  assert.equal((await start()).id,first.id);
+  review=true; store.nowProvider=()=>new Date('2026-09-21T18:00:00+08:00');
+  await start(); const task=await settled(store);
+  assert.equal(task.status,'completed'); assert.notEqual(task.id,first.id);
+  assert.equal(task.progress.correctedBars,1); assert.equal(task.progress.insertedBars,1);
+  assert.equal(task.reviewItems['000002.SZ'],'price');
+  assert.equal(store.ensureOverlayDb().prepare('SELECT close FROM daily_overlay WHERE instrument_id=?').get('000002.SZ').close,11);
+  assert.equal((await start()).id,task.id); assert.equal(calls,6);
+});
+
+test('scheduled cold start and changed dataset keep the full lookback; only the second version-matched pass uses short pages',async t=>{
+  const {store}=await fixture(t,async()=>[],20);
+  store.nowProvider=()=>new Date('2026-09-21T18:10:00+08:00');
+  const counts=[];
+  store.dailyLaneFactory=()=>({async fetchDailyBars(id,{count}){counts.push(count);return [bar(before),bar()]},close(){}});
+  const run=async scheduledReview=>{await store.startCnMaintenance({automatic:true,scheduledReview});assert.equal((await settled(store)).status,'completed')};
+  await run(false);await run(true);
+  assert.deepEqual(counts,[...Array(20).fill(64),...Array(20).fill(2)]);
+  (await store.getManifest()).datasetVersion='different';counts.length=0;
+  await run(true);assert.deepEqual(counts,Array(20).fill(64));
+  store.maintenanceTask=null;counts.length=0;await run(true);assert.deepEqual(counts,Array(20).fill(64));
+});
+
+test('stored coverage cannot hide a missing response in the evening pass',async t=>{
+  let stale=false;
+  const {store}=await fixture(t,async id=>[bar(stale&&id==='000001.SZ'?before:target)]);
+  store.nowProvider=()=>new Date('2026-09-21T18:05:00+08:00');
+  await store.startCnMaintenance({automatic:true});await settled(store);
+  stale=true;await store.startCnMaintenance({automatic:true,scheduledReview:true});
+  const partial=await settled(store);
+  assert.deepEqual(partial.unverifiedIds,['000001.SZ']);assert.match(partial.coverageWarning,/复核未收到 1/);
+  assert.equal(store.ensureOverlayDb().prepare('SELECT count(*) n FROM daily_overlay').get().n,2);
+  stale=false;await store.startCnMaintenance({automatic:true,scheduledReview:true});
+  const complete=await settled(store);assert.notEqual(complete.id,partial.id);assert.equal(complete.coverageWarning,undefined);
+});
+
+test('duplicate target rows roll back the instrument and cannot inflate coverage',async t=>{
+  const {store}=await fixture(t,async()=>[bar(),bar()],1);
+  await store.startCnMaintenance({automatic:true});const task=await settled(store);
+  assert.equal(task.status,'failed');assert.match(task.error,/重复/);assert.equal(task.progress.targetBars,0);
+  assert.equal(store.ensureOverlayDb().prepare('SELECT count(*) n FROM daily_overlay').get().n,0);
+});
+
+test('only a fraction of recent instruments returning today cannot be reused as full coverage',async t=>{
+  let partial=true;
+  const {store}=await fixture(t,async id=>[bar(partial && id!=='000001.SZ'?before:target)],20);
+  const {id}=await store.startCnMaintenance({automatic:true});
+  assert.match((await settled(store)).coverageWarning,/1\/20/);
+  partial=false;
+  assert.notEqual((await store.startCnMaintenance({automatic:true})).id,id);
+  assert.equal((await settled(store)).coverageWarning,undefined);
 });
 
 test('automatic daily retry resumes only the failed target, never a manual pause', async t => {

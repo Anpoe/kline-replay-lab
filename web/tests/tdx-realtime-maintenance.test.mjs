@@ -428,6 +428,7 @@ test('Tushare incremental source keeps both incremental and gap repair on Tushar
     tushareThrottleMs: 0,
     fetcher: async (_url, options) => {
       const body = JSON.parse(options.body);
+      if (body.api_name === 'trade_cal') return Response.json({code:0,data:{fields:['cal_date','is_open'],items:[[body.params.start_date,0]]}});
       requestedDates.push(body.params.trade_date);
       const fields = ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'vol', 'amount'];
       const items = body.params.trade_date === '20260914'
@@ -476,6 +477,41 @@ test('Tushare incremental source keeps both incremental and gap repair on Tushar
   ).get('000001.SZ', Date.UTC(2026, 8, 14));
   assert.equal(Number(row.volume), 100000);
   assert.equal(row.source, 'tushare-daily');
+});
+
+test('Tushare switches without a download, uses category cursors, retries a late ETF and batches index dates', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'cn-ts-multi-'));
+  let late = true;
+  const calls = [];
+  const store = await new TdxLocalStore({root, nowProvider:()=>new Date('2026-09-21T12:00:00+08:00'), tushareThrottleMs:0,
+    fetcher: async (_,opts) => {
+      const {api_name:api,params:p} = JSON.parse(opts.body);
+      calls.push(api);
+      if (api === 'trade_cal') return Response.json({code:0,data:{fields:['cal_date','is_open'],items:[['20260916',0],['20260917',1],['20260918',1]]}});
+      const id = {daily:'000001.SZ',index_daily:'000001.SH',fund_daily:'510300.SH'}[api];
+      const dates = api === 'index_daily' ? ['20260917','20260918'] : late && api === 'fund_daily' ? [] : [p.trade_date];
+      if (api === 'index_daily') assert.deepEqual(p,{ts_code:id,start_date:'20260917',end_date:'20260918'});
+      return Response.json({code:0,data:{fields:['ts_code','trade_date','open','high','low','close','vol','amount'],items:dates.map(day=>[id,day,4,5,3,4.123,10,20])}});
+    },corporateActionsClient:{close(){}},dailyQuotesClient:{close(){}}}).init();
+  t.after(async()=>{store.close();await rm(root,{recursive:true,force:true});});
+  store.manifestCache = {datasetVersion:'x',incrementalSource:'tdx-package',assets:['stock','index','fund'],instruments:
+    [['000001.SZ','stock',17],['000001.SH','index',15],['510300.SH','fund',15]].map(([id,assetType,d])=>({id,assetType,relativePath:id,barCount:1,firstTimestamp:Date.UTC(2026,8,d),lastTimestamp:Date.UTC(2026,8,d)}))};
+  await assert.rejects(store.startCnMaintenance({mode:'switch-tushare'}),/Token/);
+  await store.startCnMaintenance({mode:'switch-tushare',token:'fake'});
+  assert.equal(calls.length,0);
+  await store.startCnMaintenance({token:'fake'});
+  assert.match((await settled(store)).error,/fund_daily/);
+  assert.equal(store.ensureOverlayDb().prepare('select count(*) n from daily_overlay').get().n,0);
+  late=false;
+  await store.resumeCnMaintenance('fake');
+  assert.equal((await settled(store)).status,'completed');
+  assert.equal(calls.filter(api=>api==='index_daily').length,1);
+  assert.equal(calls.filter(api=>api==='daily').length,1);
+  const db = store.ensureOverlayDb();
+  assert.equal(db.prepare('select count(*) n from daily_overlay').get().n,5);
+  const etf = db.prepare("select * from daily_overlay where instrument_id='510300.SH'").get();
+  assert.deepEqual([etf.close,etf.volume,etf.turnover],[4.123,1000,20000]);
+  assert.deepEqual((await store.startCnMaintenance({token:'fake'})).dates,[]);
 });
 
 test('Tushare incremental catches up every missing closed weekday and skips the open session', async t => {
