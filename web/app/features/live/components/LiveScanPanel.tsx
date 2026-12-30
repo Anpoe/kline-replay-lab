@@ -92,7 +92,7 @@ export function LiveScanPanel({
         <div className="live-scan-market" role="group" aria-label="筛选市场">
           {(["CN", "US"] as LiveScanMarket[]).map((value) => (
             <button key={value} className={market === value ? "active" : ""} onClick={() => onMarketChange(value)}>
-              {value === "CN" ? "A 股" : "美股"}<small>{value === "CN" ? "本地日线数据" : "Alpaca SIP/IEX"}</small>
+              {value === "CN" ? "A 股" : "美股"}<small>{value === "CN" ? "正式日线 / 盘中快照" : "Alpaca 已收盘日线"}</small>
             </button>
           ))}
         </div>
@@ -112,7 +112,7 @@ export function LiveScanPanel({
         </fieldset>
 
         <div className="live-scan-filter-grid">
-          <label title="回看最近 1–60 个交易日，包含最近一个已收盘交易日；任一天同时满足筛选条件即可入选。">回看交易日<input type="number" min="1" max="60" step="1" aria-description="范围为 1–60 个交易日，包含最近一个已收盘交易日。" value={lookbackDays} onChange={(event) => onLookbackDaysChange(Number(event.target.value))} /></label>
+          <label title="回看最近 1–60 个交易日，包含最近一个已收盘交易日；任一天同时满足筛选条件即可入选。">回看交易日<input type="number" min="1" max="60" step="1" aria-label="回看交易日，范围为 1–60 个交易日，包含最近一个已收盘交易日。" value={lookbackDays} onChange={(event) => onLookbackDaysChange(Number(event.target.value))} /></label>
           <label>最低收盘价<input type="number" min="0" step="0.01" placeholder="不限" value={minPrice} onChange={(event) => onMinPriceChange(event.target.value)} /></label>
           <label>最高收盘价<input type="number" min="0" step="0.01" placeholder="不限" value={maxPrice} onChange={(event) => onMaxPriceChange(event.target.value)} /></label>
           <label>20 日平均成交量<input type="number" min="0" step="1000" placeholder="不限" value={minVolume} onChange={(event) => onMinVolumeChange(event.target.value)} /></label>
@@ -132,6 +132,7 @@ export function LiveScanPanel({
           </div>
         )}
 
+        <div className="pattern-scan-status">{market === 'CN' ? '快照筛选按沪深北分批读取。只叠加与上个交易日相符的临时日 K，不写入历史。已收录今日正式日线时优先用正式数据。' : '美股按最近已收盘交易日筛选，不含盘中报价。'}</div>
         {status && <div className="pattern-scan-status"><Activity size={14} />{status}</div>}
         {error && <div className="task-error"><strong>{error}</strong><button type="button" onClick={() => onStart(true)}>使用本地现有最新数据筛选</button></div>}
 
@@ -158,7 +159,8 @@ export function LiveScanPanel({
         <div className="task-modal-actions">
           <button className="ghost-button" disabled={running} onClick={onClose}>关闭</button>
           <button className="ghost-button" disabled={running || !data?.results.length} title="恢复上次筛选结果和浮动导航位置" onClick={onRestore}><RotateCcw size={15} />恢复筛选</button>
-          <button className="primary-button" disabled={running} onClick={() => onStart(false)}><Activity size={16} />{running ? "正在更新并筛选…" : "更新数据并开始筛选"}</button>
+          {market === 'CN' && <button className="ghost-button" disabled={running} onClick={() => onStart(false)}>沪深北 · 快照筛选</button>}
+          <button className="primary-button" disabled={running} onClick={() => onStart(market === 'CN')}><Activity size={16} />{running ? "正在筛选…" : market === 'CN' ? '全市场 · 正式日线筛选' : "更新数据并开始筛选"}</button>
         </div>
       </section>
     </div>

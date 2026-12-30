@@ -29,6 +29,8 @@ function socketFixture() {
       peak = Math.max(peak, active);
       callback();
       const body = packet.length === 38 ? dailyBody : Buffer.alloc(11);
+      // A valid empty history still identifies its exchange and security.
+      if (writes.length === 4) Buffer.from('0100013630303030300000','hex').copy(body);
       const header = Buffer.alloc(16);
       header.writeUInt16LE(body.length, 12);
       header.writeUInt16LE(body.length, 14);
@@ -55,7 +57,8 @@ test('TDX socket setup and response framing stay intact under overlapping caller
   assert.deepEqual(events, []);
   assert.equal(otherHistory[0].instrumentId, '000002.SZ');
   assert.equal(fixture.sockets.length, 1);
-  assert.equal(fixture.writes.length, 6, 'one handshake and three business requests');
+  assert.equal(fixture.writes.length, 5, 'two initialization frames and three business requests');
+  assert.equal(fixture.writes[1].subarray(12,20).toString(), 'tdxlevel');
   assert.equal(fixture.peak(), 1);
 });
 
@@ -76,6 +79,14 @@ test('aborting a queued history request never resets another caller\'s active so
   assert.equal((await first)[0].instrumentId, '000001.SZ');
   await aborted;
   assert.equal(resets, 0);
+});
+
+test('a mismatched TDX response cannot erase Beijing action history', async t => {
+  const client = new TdxCorporateActionsClient();
+  t.after(() => client.close());
+  client.connect = async () => {};
+  client.requestResponse = async () => Buffer.from('0100013630303030300000','hex');
+  await assert.rejects(client.fetchEvents('920001.BJ'), /品种不匹配/);
 });
 
 async function until(read, predicate) {

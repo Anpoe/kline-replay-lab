@@ -241,8 +241,10 @@ test('empty successful history still enables daily upkeep, supported stocks only
   assert.equal(status.enabled, true);
   assert.equal(status.task.status, 'completed');
   assert.equal(status.eventCount, 0);
-  assert.equal(status.task.skipped, 2);
-  assert.deepEqual(calls, ['600000.SH', '000001.SZ']);
+  assert.equal(status.task.skipped, 1);
+  assert.deepEqual(calls, ['600000.SH', '000001.SZ', '920001.BJ']);
+  const {buildTdxCorporateActionsRequest}=await import('../local-data/tdx-corporate-actions-client.mjs');
+  assert.deepEqual(buildTdxCorporateActionsRequest('920001.BJ').subarray(-7),Buffer.from([2,...Buffer.from('920001')]));
   records = [raw, raw];
   await store.start(stocks);
   await settled(store);
@@ -281,7 +283,7 @@ test('failed symbol preserves cached events, retry processes only failed symbols
   store.close();
   const reopened = await new CorporateActionsStore({ root, client: { close() {} } }).init();
   assert.equal(reopened.getStatus().enabled, true);
-  assert.equal(reopened.getStatus().eventCount, 2);
+  assert.equal(reopened.getStatus().eventCount, 3);
   reopened.close();
 });
 

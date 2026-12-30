@@ -24,7 +24,31 @@ function patternInteger(value, fallback, minimum, maximum) {
   return Math.max(minimum, Math.min(maximum, Math.round(finite(value, fallback))));
 }
 
-function alwaysInDirectionAt(candles, targetIndex, parameters) {
+// Match the actual indicator warm-up, not elapsed calendar days. A plain
+// quote filter only reads the last 20 bars, including the selected close.
+export function scanHistoryLength(presets, lookbackDays) {
+  let length = 20;
+  for (const preset of presets) {
+    if (preset.enabled === false) continue;
+    const p = preset.parameters ?? {};
+    const period = value => patternInteger(value, 0, 0, 300);
+    length = Math.max(length, 340, 1 + 4 * Math.max(period(p.fastPeriod), period(p.slowPeriod)) + period(p.slopeLookback),
+      2 * period(p.lookback), 1 + period(p.lookback) + period(p.retestWindow));
+    if (preset.kind === 'always_in_long' || preset.kind === 'always_in_short') {
+      length = Math.max(length, 1 + alwaysInParameters(p).history);
+    }
+    if (preset.kind === 'custom' && Array.isArray(preset.conditions)) {
+      for (const condition of preset.conditions) {
+        const c = condition.parameters ?? {};
+        const ema = Math.max(period(c.period), period(c.slowPeriod), period(c.fastPeriod));
+        length = Math.max(length, 1 + ema * 4 + period(c.lookback));
+      }
+    }
+  }
+  return length + lookbackDays - 1;
+}
+
+function alwaysInParameters(parameters) {
   const emaPeriod = patternInteger(parameters.emaPeriod, 20, 5, 100);
   const pivotStrength = patternInteger(parameters.pivotStrength, 2, 1, 5);
   const followThroughBars = patternInteger(parameters.followThroughBars, 2, 1, 4);
@@ -35,6 +59,13 @@ function alwaysInDirectionAt(candles, targetIndex, parameters) {
   const minimumTrendCloses = patternInteger(parameters.minimumTrendCloses, 9, 3, controlWindow);
   const maximumEmaCrosses = patternInteger(parameters.maximumEmaCrosses, 1, 0, 6);
   const history = stateLookback + emaPeriod * 4 + pivotStrength * 4 + followThroughBars + emaSlopeBars + controlWindow;
+  return {emaPeriod, pivotStrength, followThroughBars, emaSlopeBars, stateLookback, recentBreakoutBars,
+    controlWindow, minimumTrendCloses, maximumEmaCrosses, history};
+}
+
+function alwaysInDirectionAt(candles, targetIndex, parameters) {
+  const {emaPeriod, pivotStrength, followThroughBars, emaSlopeBars, stateLookback, recentBreakoutBars,
+    controlWindow, minimumTrendCloses, maximumEmaCrosses, history} = alwaysInParameters(parameters);
   const startIndex = Math.max(0, targetIndex - history);
   const bars = candles.slice(startIndex, targetIndex + 1);
   if (!bars.length) return 0;
@@ -351,7 +382,7 @@ function roundToTick(value, tick) {
 }
 
 function isLimitUpCandle(latest, previous, ratio = 0.1, tick = 0.01) {
-  const referenceClose = finite(previous?.close, Number.NaN);
+  const referenceClose = finite(latest?.cashDividend ? latest.previousClose : previous?.close, Number.NaN);
   const close = finite(latest?.close, Number.NaN);
   const parsedRatio = Number(ratio);
   const parsedTick = Number(tick);
@@ -488,7 +519,8 @@ export function screenLatestCandles(candles, presets, filters = {}) {
   if (!latest) return null;
   const averageVolume = average(candles.slice(-20).map((bar) => finite(bar.volume)));
   const averageTurnover = average(candles.slice(-20).map((bar) => finite(bar.turnover)));
-  const changePct = previous?.close ? (latest.close / previous.close - 1) * 100 : 0;
+  const referenceClose = latest.cashDividend ? latest.previousClose : previous?.close;
+  const changePct = referenceClose ? (latest.close / referenceClose - 1) * 100 : 0;
   if (filters.minPrice != null && latest.close < filters.minPrice) return null;
   if (filters.maxPrice != null && latest.close > filters.maxPrice) return null;
   if (filters.minAverageVolume != null && averageVolume < filters.minAverageVolume) return null;

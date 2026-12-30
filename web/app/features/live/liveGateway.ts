@@ -46,6 +46,7 @@ export type TradingCommandGateway = {
 };
 
 export type LivePriceRefreshPayload = {
+  datasetVersion?: string;
   prices?: Array<{
     instrumentId: string;
     timestamp: number;

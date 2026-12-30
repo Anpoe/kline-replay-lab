@@ -318,11 +318,26 @@ test("后台自动更新可用当前 token 续租", async () => {
       now,
     });
     assert.equal(renewed.renewed, true);
-    assert.equal(renewed.settings.lastStartedAt, now.toISOString());
+    assert.equal(renewed.settings.lastStartedAt, '2026-08-23T07:00:00.000Z');
+    assert.equal(renewed.settings.lastRenewedAt, now.toISOString());
+    assert.equal(shouldClaimDataAutoUpdate(renewed.settings,today,now.getTime()+590000),false);
+    assert.equal(shouldClaimDataAutoUpdate(renewed.settings,today,now.getTime()+610000),true);
     assert.equal(renewed.settings.lastRunToken, "current-token");
   } finally {
     store.close();
   }
+});
+
+test('17:59 启动的任务在 18:01 续租，不吞掉当晚复核',async()=>{
+  const store=createDb(settings({scheduledEnabled:true,scheduledTime:'18:00',lastStatus:'running',lastRunToken:'cross',lastStartedAt:new Date(2026,7,23,17,59).toISOString()}));
+  try {
+    const after=new Date(2026,7,23,18,1);
+    await renewDataAutoUpdate(store,{runToken:'cross',now:after});
+    const result=await completeDataAutoUpdate(store,{runToken:'cross',now:after,status:'completed',message:'ok'});
+    assert.equal(result.completed,true);
+    assert.equal(result.settings.lastRenewedAt,undefined);
+    assert.equal(shouldClaimDataAutoUpdate(result.settings,today,after.getTime(),'scheduled'),true);
+  } finally {store.close()}
 });
 
 test("设置写入不会覆盖并发 claim 的运行状态", async () => {

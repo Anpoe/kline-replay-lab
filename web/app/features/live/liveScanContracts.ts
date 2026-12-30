@@ -24,6 +24,8 @@ export type LiveScanResponse = {
   latestTimestamp: number;
   lookbackDays?: number;
   scannedCount: number;
+  coverage?: string;
+  universeCount?: number;
   matchedCount: number;
   results: LiveScanResult[];
   error?: string;

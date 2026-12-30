@@ -4,6 +4,10 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import { Activity, ArrowDown, ArrowUp, ChevronLeft, ListChecks, Plus, RotateCcw, Star, Trash2, X } from 'lucide-react';
 import { normalizeLists, updateLists, type ListAction, type Watchlist, type WatchlistItem, type WatchlistQuote } from './watchlistController';
 import { loadWatchlistQuotes } from './watchlistGateway';
+import { usesFundTicks } from '../../lib/cnObservationRules';
+import { pollCnQuotes } from '../live/cnQuoteCadence';
+
+type DisplayQuote = WatchlistQuote & { direction?: string };
 
 export type WatchlistSource = 'watchlist' | 'recent' | 'scan' | `custom:${string}`;
 const storageKey = 'kline-training:watchlists:v1';
@@ -32,7 +36,7 @@ export function WatchlistPanel(props: Props) {
   const [manage, setManage] = useState(false), [adding, setAdding] = useState(false);
   const [name, setName] = useState(''), [query, setQuery] = useState('');
   const [creating, setCreating] = useState(false), [deleting, setDeleting] = useState(false);
-  const [quotes, setQuotes] = useState<Record<string, WatchlistQuote>>({});
+  const [quotes, setQuotes] = useState<Record<string, DisplayQuote>>({});
   const [loading, setLoading] = useState(false), [refresh, setRefresh] = useState(0);
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -51,23 +55,38 @@ export function WatchlistPanel(props: Props) {
     [props.source, props.recent, props.scan, customId, current, props.favorites]);
   const quoteKey = JSON.stringify(items.map(item => ({ instrumentId: item.instrumentId, market: item.market })));
   useEffect(() => {
-    const controller = new AbortController();
-    let running = false;
-    const refreshQuotes = async () => {
-      if (running || controller.signal.aborted) return;
-      running = true;
-      setLoading(true);
-      const next = await loadWatchlistQuotes(JSON.parse(quoteKey), fetch, controller.signal, partial => {
-        if (!controller.signal.aborted) setQuotes(previous => ({ ...previous, ...partial }));
+    const all: WatchlistItem[] = JSON.parse(quoteKey);
+    const cn = all.filter(i => i.market === 'CN');
+    const other = all.filter(i => i.market !== 'CN');
+    const ids = new Set(all.map(i => i.instrumentId));
+    let pending = 0;
+    function watch(group: WatchlistItem[], count: number) {
+      if (!group.length) return () => {};
+      return pollCnQuotes(count, async (signal, first) => {
+        if (first) { pending++; setLoading(true); }
+        const seen = new Set<string>();
+        try {
+          const next = await loadWatchlistQuotes(group, fetch, signal, partial => {
+            if (signal.aborted) return;
+            const changes = Object.entries(partial).filter(([id]) => !seen.has(id));
+            changes.forEach(([id]) => seen.add(id));
+            setQuotes(previous => {
+              const result: Record<string, DisplayQuote> = { ...previous };
+              for (const id of Object.keys(result)) if (!ids.has(id)) delete result[id];
+              for (const [id, q] of changes) {
+                const p = previous[id];
+                const moved = count && !p?.stale && !q.stale && p?.close != null && q.close != null && q.close !== p.close;
+                result[id] = moved ? { ...q, direction: q.close! > p.close! ? 'tick-up' : 'tick-down' } : q;
+              }
+              return result;
+            });
+          });
+          return Object.values(next).some(q => !q.error && !q.stale && q.close != null);
+        } finally { if (first && !signal.aborted && --pending === 0) setLoading(false); }
       });
-      if (!controller.signal.aborted) { setQuotes(next); setLoading(false); }
-      running = false;
-    };
-    const timer = window.setTimeout(() => void refreshQuotes(), 0);
-    const interval = window.setInterval(() => { if (document.visibilityState !== 'hidden') void refreshQuotes(); }, 60_000);
-    const focus = () => { if (document.visibilityState !== 'hidden') void refreshQuotes(); };
-    window.addEventListener('focus', focus);
-    return () => { controller.abort(); window.clearTimeout(timer); window.clearInterval(interval); window.removeEventListener('focus', focus); };
+    }
+    const stopCn = watch(cn, cn.length), stopOther = watch(other, 0);
+    return () => { stopCn(); stopOther(); };
   }, [quoteKey, refresh]);
 
   const commit = (action: ListAction) => {
@@ -110,7 +129,7 @@ export function WatchlistPanel(props: Props) {
     <div className="watchlist-toolbar">
       <button type="button" className="ghost-button" aria-expanded={manage} onClick={() => { setManage(!manage); setName(current?.name ?? ''); setCreating(false); setDeleting(false); }}><ListChecks size={13} />管理</button>
       <button type="button" className="ghost-button" disabled={!editable || !ready || (!customId && !props.ready)} aria-expanded={adding} onClick={() => setAdding(!adding)}><Plus size={13} />品种</button>
-      <button type="button" className="ghost-button" disabled={loading || !items.length} aria-label="刷新列表涨跌幅" title="读取最新可用行情，每分钟自动刷新" onClick={() => setRefresh(value => value + 1)}><RotateCcw size={13} className={loading ? 'spin' : undefined} /></button>
+      <button type="button" className="ghost-button" disabled={loading || !items.length} aria-label="刷新列表涨跌幅" title="A 股盘中按列表大小约 3–60 秒刷新；美股、外汇每分钟重读本地日线" onClick={() => setRefresh(value => value + 1)}><RotateCcw size={13} className={loading ? 'spin' : undefined} /></button>
     </div>
     {error && <div className="watchlist-message" role="alert">{error}<button type="button" onClick={() => setStorageRetry(value => value + 1)}>重试读取</button></div>}
     {manage && <div className="watchlist-management" aria-label="列表管理">
@@ -133,13 +152,16 @@ export function WatchlistPanel(props: Props) {
       {items.map((item, index) => {
         const quote = quotes[item.instrumentId];
         const hasChange = quote?.changePct != null && Number.isFinite(quote.changePct);
-        const status = quote?.error ? '读取失败' : quote?.close ? '缺少前收' : quote ? '缺少日线' : loading ? '读取中' : '缺少日线';
-        const description = hasChange ? `最新可用交易日涨跌幅 ${quote.changePct!.toFixed(2)}%，行情时间 ${quote.timestamp ? new Date(quote.timestamp).toLocaleString('zh-CN') : '未知'}` : `${status}，可刷新重试或到“管理行情”补齐日线`;
+        const status = quote?.error ? '读取失败' : quote?.close ? '缺少前收' : quote ? (item.market === 'CN' ? '无快照' : '缺少日线') : loading ? '读取中' : '缺少日线';
+        const description = hasChange ? `${item.market === 'CN' ? '最新可用涨跌幅' : '本地日线涨跌幅'} ${quote.changePct!.toFixed(2)}%，${item.market === 'CN' ? '报价或接收时间' : '日线日期'} ${quote.timestamp ? new Date(quote.timestamp).toLocaleString('zh-CN') : '未知'}` : `${status}，可刷新重试或到“管理行情”补齐日线`;
         const favorite = props.favorites.some(existing => existing.instrumentId === item.instrumentId);
         return <div role="listitem" key={item.instrumentId}>
           <button type="button" className={`watchlist-row${props.selectedId === item.instrumentId ? ' active' : ''}`} onClick={() => props.onOpen(item, quote, items)}>
             <span className="watchlist-row-main"><strong>{item.symbol}</strong><small>{item.name} · {item.market === 'CN' ? 'A 股' : item.market === 'US' ? '美股' : item.market === 'GOLD' ? '黄金' : '外汇'}</small></span>
-            <span className={hasChange ? (quote.changePct! >= 0 ? 'up' : 'down') : 'watchlist-quote-status'} title={description} aria-label={description}>{hasChange ? `${quote.changePct! >= 0 ? '+' : ''}${quote.changePct!.toFixed(2)}%` : status}</span>
+            <span className="watchlist-numbers" title={description}>
+              {item.market === 'CN' && quote?.close != null && <strong key={quote.close} className={quote.direction}>{quote.close.toFixed(usesFundTicks(item.instrumentId) ? 3 : 2)}</strong>}
+              <span className={hasChange ? (quote.changePct! >= 0 ? 'up' : 'down') : 'watchlist-quote-status'}>{hasChange ? `${quote.stale ? '旧 ' : ''}${quote.changePct! >= 0 ? '+' : ''}${quote.changePct!.toFixed(2)}%` : status}</span>
+            </span>
             {favorite && <Star className="watchlist-row-star" size={13} fill="currentColor" aria-label="已加入自选" />}
           </button>
           {manage && <div className="watchlist-item-actions">

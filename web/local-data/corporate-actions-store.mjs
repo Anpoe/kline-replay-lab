@@ -83,7 +83,7 @@ export class CorporateActionsStore {
     const counts = this.db.prepare('SELECT COUNT(*) AS checked, COALESCE(SUM(json_array_length(events)), 0) AS events FROM records').get();
     // Do not send the full work queue to the browser on every poll.
     const task = this.state.task && { ...this.state.task, ids: undefined };
-    return { ...this.state, task, eventCount: counts.events, checkedInstruments: counts.checked, source: 'tdx', coverage: '沪深股票' };
+    return { ...this.state, task, eventCount: counts.events, checkedInstruments: counts.checked, source: 'tdx', coverage: '沪深北股票' };
   }
 
   getEvents(instrumentId) {
@@ -109,7 +109,7 @@ export class CorporateActionsStore {
     if (this.running || busy(this.state.task)) return this.getStatus();
     // An interrupted initial build must not be silently discarded by a daily update.
     if (this.state.task && ['paused', 'failed'].includes(this.state.task.status)) return this.resume();
-    const ids = [...new Set(instruments.filter(item => (item.asset ?? item.assetType) === 'stock' && /^\d{6}\.(SH|SZ)$/.test(item.id)).map(item => item.id))];
+    const ids = [...new Set(instruments.filter(item => (item.asset ?? item.assetType) === 'stock' && /^\d{6}\.(SH|SZ|BJ)$/.test(item.id)).map(item => item.id))];
     this.state.enabled = true;
     this.state.task = { status: 'queued', ids, nextIndex: 0, total: ids.length, processed: 0, failed: [],
       skipped: instruments.length - ids.length, message: '等待更新权息信息', startedAt: stamp(), error: null };

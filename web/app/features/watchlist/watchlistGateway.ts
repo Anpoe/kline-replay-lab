@@ -4,20 +4,21 @@ type Fetcher = (url: string, init?: RequestInit) => Promise<{ ok: boolean; json(
 export async function loadWatchlistQuotes(items: readonly WatchlistItem[], fetcher: Fetcher = fetch, signal?: AbortSignal, onProgress?: (quotes: Record<string, WatchlistQuote>) => void): Promise<Record<string, WatchlistQuote>> {
   const quotes: Record<string, WatchlistQuote> = {};
   const read = async (url: string, init?: RequestInit) => {
-    const response = await fetcher(url, { ...init, signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(10000)]), cache: 'no-store' });
+    const response = await fetcher(url, { ...init, signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(45000)]), cache: 'no-store' });
     if (!response.ok) throw new Error('行情读取失败');
     return response.json();
   };
   await Promise.all(['CN', 'US'].map(async market => {
     const group = items.filter(item => item.market === market);
     if (!group.length || signal?.aborted) return;
-    for (let start = 0; start < group.length && !signal?.aborted; start += 40) {
-      const batch = group.slice(start, start + 40);
+    const batchSize = market === 'CN' ? 80 : 40;
+    for (let start = 0; start < group.length && !signal?.aborted; start += batchSize) {
+      const batch = group.slice(start, start + batchSize);
       try {
-        const payload = await read('/api/live-scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'refresh', storedOnly: true, market, instrumentIds: batch.map(item => item.instrumentId) }) }) as { prices?: { instrumentId: string; close: number; previousClose?: number; timestamp: number; quoteTimestamp?: number }[] };
+        const payload = await read('/api/live-scan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'refresh', ...(market === 'CN' ? { exchangeView: true } : { storedOnly: true }), market, instrumentIds: batch.map(item => item.instrumentId) }) }) as { prices?: { instrumentId: string; close: number; previousClose?: number; timestamp: number; quoteTimestamp?: number; stale?: boolean }[] };
         for (const item of batch) {
           const price = payload.prices?.find(price => price.instrumentId === item.instrumentId);
-          quotes[item.instrumentId] = price ? { close: price.close, timestamp: price.quoteTimestamp ?? price.timestamp, changePct: Number.isFinite(price.close) && price.close > 0 && Number.isFinite(price.previousClose) && Number(price.previousClose) > 0 ? (price.close - Number(price.previousClose)) / Number(price.previousClose) * 100 : null } : { changePct: null };
+          quotes[item.instrumentId] = price ? { stale: price.stale, close: price.close, timestamp: price.quoteTimestamp ?? price.timestamp, changePct: Number.isFinite(price.close) && price.close > 0 && Number.isFinite(price.previousClose) && Number(price.previousClose) > 0 ? (price.close - Number(price.previousClose)) / Number(price.previousClose) * 100 : null } : { changePct: null };
         }
       } catch {
         for (const item of batch) quotes[item.instrumentId] = { changePct: null, error: true };

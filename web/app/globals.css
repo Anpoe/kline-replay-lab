@@ -1115,7 +1115,14 @@ button { color: inherit; }
 .watchlist-row-main { min-width: 0; display: grid; gap: 2px; }
 .watchlist-row-main strong { overflow: hidden; color: #e0e9e6; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .watchlist-row-main small { overflow: hidden; color: var(--faint); font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
-.watchlist-row > .up, .watchlist-row > .down { font: 10px var(--font-geist-mono), monospace; white-space: nowrap; }
+.watchlist-numbers { display: grid; justify-items: end; gap: 2px; font: 10px var(--font-geist-mono), monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.watchlist-numbers strong { font-size: 11px; color: var(--foreground); }
+@media (prefers-reduced-motion: no-preference) {
+  .tick-up, .tick-down { animation: quote-tick .65s ease-out; border-radius: 3px; }
+  .tick-up { --tick-color: var(--accent); }
+  .tick-down { --tick-color: var(--danger); }
+}
+@keyframes quote-tick { from { color: var(--tick-color); background-color: color-mix(in srgb, var(--tick-color) 24%, transparent); } to { background-color: transparent; } }
 .watchlist-row-star { color: var(--accent-strong); }
 .watchlist-empty { padding: 18px 12px; color: var(--faint); font-size: 9px; line-height: 1.6; }
 .watchlist-toolbar, .watchlist-recovery { display: flex; align-items: center; gap: 5px; padding: 0 10px 8px; flex-wrap: wrap; }

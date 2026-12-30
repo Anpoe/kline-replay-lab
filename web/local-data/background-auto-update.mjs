@@ -237,12 +237,12 @@ export function createBackgroundAutoUpdateRunner({
     log("info", message, { market, taskId });
   }
 
-  async function startCnUpdate() {
+  async function startCnUpdate(scheduledReview, followingResume = false) {
     let taskId;
     try {
       const started = await requestJson("/api/cn-maintenance", {
         method: "POST",
-        body: JSON.stringify({ action: "start", mode: "incremental", automatic: true }),
+        body: JSON.stringify({ action: "start", mode: "incremental", automatic: true, scheduledReview }),
       });
       taskId = started?.maintenanceTask?.id;
     } catch (error) {
@@ -266,7 +266,7 @@ export function createBackgroundAutoUpdateRunner({
         attempts: CN_POLL_LIMIT,
         progress: ({ maintenanceTask: task }) => task.kind === "tdx-package-daily-maintenance"
           ? (task.progress.downloadedBytes ?? 0) + (task.progress.processedFiles ?? 0)
-          : task.nextInstrumentIndex,
+          : task.source === 'tushare' ? task.nextDateIndex * 100000 + task.nextInstrumentIndex : task.nextInstrumentIndex,
         intervalMs: 900,
         timeoutMessage: "A 股自动更新等待超时，请到数据页查看任务状态",
       },
@@ -280,10 +280,21 @@ export function createBackgroundAutoUpdateRunner({
     ))) return "deferred";
     // TDX has no holiday calendar. Retry a delayed publication once, without
     // continuously scanning every instrument on a weekday exchange holiday.
+    const restricted = task.kind === 'tdx-realtime-daily-maintenance' && task.publication === 'restricted'
+      && task.writeCompleted === true && task.progress?.targetBars > 0 && task.progress?.held > 0;
+    if (!restricted && (historical || task.kind === 'baostock-cn-daily-maintenance') && task.coverageWarning) throw new Error(task.coverageWarning);
     if (historical && task.progress?.targetBars === 0) {
       if (task.recheck) return "no-target-bars";
       throw new Error("未收到目标日的通达信日线，已有行情已保留");
     }
+    // Joining or resuming a pre-schedule job only verifies its remaining suffix.
+    // Request a full pass once; never mark a second incomplete pass as reviewed.
+    if (scheduledReview && task.kind === 'tdx-realtime-daily-maintenance' && task.scheduledReview === false) {
+      if (followingResume) throw new Error('日线已补齐，定时复核尚未完成');
+      return startCnUpdate(true, true);
+    }
+    // Repeating the same network pass cannot resolve a quarantined session.
+    if (restricted) return { held: task.progress.held };
     return "completed";
   }
 
@@ -427,7 +438,7 @@ export function createBackgroundAutoUpdateRunner({
         action: "claim",
         date: localDate,
         runToken,
-        trigger: state.autoUpdateEnabled ? "startup" : "scheduled",
+        trigger: scheduledDue ? "scheduled" : "startup",
       }),
     });
     if (!claim?.shouldRun) {
@@ -476,9 +487,10 @@ export function createBackgroundAutoUpdateRunner({
       if (cn.needsUpdate) {
         try {
           setMarket("CN", "正在执行 A 股每日增量");
-          const result = await startCnUpdate();
-          if (result === "deferred") deferredMarkets.push("A股（收盘后自动补查当日日线）");
+          const result = await startCnUpdate(scheduledDue);
+          if (result === "deferred") deferredMarkets.push("A股（15:35 后运行时或下次启动补查当日日线）");
           else if (result === "no-target-bars") skipped.push("A股（补查仍无目标日日线，可能休市或发布延迟，可在数据页重试）");
+          else if (result?.held) updated.push(`A股（${result.held} 个品种待核，已隔离）`);
           else updated.push("A股");
         } catch (error) {
           const message = `A股：${errorMessage(error)}`;
@@ -491,6 +503,10 @@ export function createBackgroundAutoUpdateRunner({
         skipped.push(`A股（${cn.reason ?? "无需更新"}）`);
       }
 
+      if (cn.recheckAfterClose && !failures.length && !latestClosedRealtimeDate(now)
+          && new Date(now().getTime() + 8 * 3600000).getUTCDay() % 6 && !deferredMarkets.length) {
+        deferredMarkets.push('A股（本次只补历史，盘后再检查当日日线）');
+      }
       if (us.needsUpdate) {
         try {
           setMarket("US", "正在执行美股同步");

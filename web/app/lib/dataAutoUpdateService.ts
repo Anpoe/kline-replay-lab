@@ -73,6 +73,7 @@ async function readLocalCnSummary() {
     activeSource?: string;
     dataset?: {
       initialSource?: string | null;
+      commonThrough?: number | null;
       incrementalSource?: string | null;
       includeCorporateActions?: boolean;
       corporateActions?: { enabled?: boolean } | null;
@@ -97,7 +98,7 @@ async function readLocalCnSummary() {
       : Boolean(dataset?.corporateActions?.enabled),
     instrumentCount: instruments.length,
     barCount: instruments.reduce((sum, item) => sum + Math.max(0, Number(item.barCount ?? 0)), 0),
-    lastTimestamp: maxTimestamp(...instruments.map((item) => finiteTimestamp(item.lastTimestamp))),
+    lastTimestamp: finiteTimestamp(dataset?.commonThrough) ?? maxTimestamp(...instruments.map((item) => finiteTimestamp(item.lastTimestamp))),
   };
 }
 
@@ -145,6 +146,17 @@ async function inspectCnUpdate(
       reason: "初始化方案未设置日线增量来源，已跳过自动更新",
     };
   }
+  if (incrementalSource === 'tdx-package' && latestTimestamp) {
+    // A morning run must still return deferred, or the daily lease swallows the close check.
+    const sh = new Date(Date.now() + 8 * 3600_000);
+    const today = Date.UTC(sh.getUTCFullYear(), sh.getUTCMonth(), sh.getUTCDate());
+    const target = today - (sh.getUTCDay() === 0 ? 2 : sh.getUTCDay() === 6 ? 1 : 0) * 86400000;
+    if ((sh.getUTCHours() >= 15 || target !== today) && latestTimestamp === target) {
+      return { existing: true, configured: true, needsUpdate: false,
+        latestDate: dateFromTimestamp(target), expectedLatestDate: dateFromTimestamp(target),
+        reason: '完整包已含目标日记录，不重复下载；如需重新校验可手动更新' };
+    }
+  }
   if (incrementalSource === "tdx-realtime" || incrementalSource === "tdx-package") {
     return {
       existing: true,
@@ -154,7 +166,7 @@ async function inspectCnUpdate(
       expectedLatestDate: null,
       reason: incrementalSource === "tdx-package"
         ? "收盘后重新下载通达信官方完整日线包（不复权）"
-        : `通达信不复权日线可直接拉取最新交易日快照${local.corporateActionsEnabled ? "，并维护权息信息" : ""}`,
+        : `通达信在线增量补齐已收盘日线${local.corporateActionsEnabled ? "，并维护权息信息" : ""}`,
     };
   }
   try {
@@ -182,6 +194,7 @@ async function inspectCnUpdate(
       needsUpdate,
       latestDate,
       expectedLatestDate: provider.date,
+      recheckAfterClose: incrementalSource === 'tushare',
       reason: needsUpdate
         ? `${sourceLabel} 增量数据截至 ${latestDate ?? "未知日期"}，最近完整交易日为 ${provider.date}`
         : `${sourceLabel} 已覆盖最近完整交易日 ${provider.date}`,

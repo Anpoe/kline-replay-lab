@@ -26,7 +26,8 @@ test("snapshot sessions and observation keep their mode while changing the chart
   const loadEnd = workbench.indexOf("const persistTrainingState", loadStart);
   const loader = workbench.slice(loadStart, loadEnd);
   const handlerStart = workbench.indexOf("const handleTimeframeChange");
-  const handlerEnd = workbench.indexOf("const waitForCnLiveUpdate", handlerStart);
+  const handlerEnd = workbench.indexOf("const runUsLiveUpdate", handlerStart);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, 'timeframe handler must be isolated before transpilation');
   const handler = workbench.slice(handlerStart, handlerEnd);
 
   assert.match(loader, /if \(!dataSnapshotId\)/);

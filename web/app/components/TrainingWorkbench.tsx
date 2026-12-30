@@ -38,6 +38,8 @@ import {
   X,
 } from "lucide-react";
 import type { KLineData } from "klinecharts";
+import { useSyncExternalStore } from 'react';
+import { createChartInspection, inspectedIndex, quoteDirection } from '../lib/chartInspection';
 import { loadObservationPage, useObservationHistory } from '../features/market-data/useObservationHistory';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
@@ -163,6 +165,7 @@ import {
   selectLiveNavigatorIndex,
 } from "../features/live/liveScanController";
 import { shouldRefreshLivePricesAfterAutoUpdate } from "../features/live/liveAutoRefresh";
+import { useCnObservation } from '../features/live/useCnObservation';
 import { createLiveGateway } from "../features/live/liveGateway";
 import type { LiveScanMarket, LiveScanResponse, LiveScanResult, LiveScanSort } from "../features/live/liveScanContracts";
 import { LiveScanPanel } from "../features/live/components/LiveScanPanel";
@@ -540,6 +543,8 @@ function InstrumentPicker({
   );
 }
 type Coverage = Instrument & {
+  qualityHold?: { from: number; reasons: string[] };
+  estimatedCount?: boolean;
   timeframe: string;
   barCount: number;
   firstTimestamp: number;
@@ -1685,6 +1690,19 @@ function clonePatternPresetValue(preset: PatternPreset): PatternPreset {
   };
 }
 
+function ChartOhlc({ bars, precision, inspection }: { bars: KLineData[]; precision: number; inspection: ReturnType<typeof createChartInspection> }) {
+  const hovered = useSyncExternalStore(inspection.subscribe, inspection.read, () => null);
+  const index = inspectedIndex(bars, hovered);
+  const currentBar = bars[index];
+  if (!currentBar) return null;
+  const previousClose = bars[index - 1]?.close;
+  return (['open', 'high', 'low', 'close'] as const).map(field => (
+    <span key={field} className={quoteDirection(currentBar[field], previousClose, precision)}>
+      {field[0].toUpperCase()} {currentBar[field].toFixed(precision)}
+    </span>
+  ));
+}
+
 export function TrainingWorkbench() {
   const settingsGateway = useMemo(
     () => createSettingsStorageGateway(
@@ -2262,7 +2280,11 @@ export function TrainingWorkbench() {
   const observationHistory = useObservationHistory(
     !loading && (liveMode), instrumentId, chartTimeframe, chartBars,
   );
-  const drawingBars = liveMode ? observationHistory.bars : chartBars;
+  const cnObservationId = liveMode && !loading && instrument.market === 'CN' ? instrument.id : '';
+  const cnObservation = useCnObservation(cnObservationId, chartTimeframe, observationHistory.bars);
+  const drawingBars = liveMode ? cnObservation.bars : chartBars;
+  const displayedBars = liveMode ? cnObservation.bars : renderedChartBars;
+  const inspection = useMemo(() => createChartInspection({ instrumentId, chartTimeframe, liveMode }), [instrumentId, chartTimeframe, liveMode]);
   const drawingOffset = liveMode ? 0 : snapshotDataIndexOffset;
   const projectDrawings = liveMode || !showingCanonicalChart;
   const chartDrawings = useMemo(() => projectDrawings
@@ -2325,7 +2347,7 @@ export function TrainingWorkbench() {
   const hideTaskPrice = trainingTask?.status === "active" && trainingTask.hidePrice;
   const atrLegend = useMemo(() => {
     if (!atrSettings.enabled || hideTaskPrice || loading || chartViewLoading) return undefined;
-    const atrBars = liveMode ? observationHistory.bars : renderedChartBars;
+    const atrBars = liveMode ? cnObservation.bars : renderedChartBars;
     const last = atrBars.at(-1);
     let end = atrBars.length;
     if (last && (liveMode || !showingCanonicalChart)) {
@@ -2337,7 +2359,7 @@ export function TrainingWorkbench() {
     }
     return formatAtrLegend(atrSettings, atrBars, instrument.pricePrecision, end);
   }, [atrSettings, chartTimeframe, chartViewLoading, currentBar, hideTaskPrice, instrument, liveMode, loading,
-    observationFetchedAt, observationHistory.bars, renderedChartBars, showingCanonicalChart, timeframe]);
+    observationFetchedAt, cnObservation.bars, renderedChartBars, showingCanonicalChart, timeframe]);
   const effectiveOpeningGapUnit: OpeningGapUnit = hideTaskPrice ? "percent" : openingGapUnit;
   const corporateActionMarkers = useMemo<CorporateActionMarker[]>(() => corporateActionMarkersForBars(
     corporateActionsForInstrumentId === instrument.id ? corporateActions : [],
@@ -6632,25 +6654,6 @@ export function TrainingWorkbench() {
     startFreshTraining(instrumentId, nextTimeframe);
   };
 
-  const waitForCnLiveUpdate = async () => {
-    try {
-      await marketDataGateway.cnMaintenanceAction("start", "incremental");
-    } catch (error) {
-      if (!/正在运行/.test(error instanceof Error ? error.message : "")) throw error;
-    }
-    for (let attempt = 0; attempt < 600; attempt += 1) {
-      const payload = await marketDataGateway.loadCnMaintenanceTask<{
-        maintenanceTask?: { status?: string; message?: string; error?: string };
-        error?: string;
-      }>();
-      const task = payload.maintenanceTask;
-      setLiveScanStatus(task?.message ?? "正在核对 A 股最新交易日……");
-      if (!task || task.status === "completed") return;
-      if (task.status === "failed" || task.status === "paused") throw new Error(task.error ?? task.message ?? "A 股增量更新未完成");
-      await new Promise((resolve) => window.setTimeout(resolve, 700));
-    }
-    throw new Error("A 股增量更新等待超时，请到数据页查看任务状态");
-  };
 
   const runUsLiveUpdate = async (instrumentIds?: string[]) => {
     const payload = await marketDataGateway.startMarketSync<{
@@ -6795,7 +6798,7 @@ export function TrainingWorkbench() {
         tracked.filter((item) => item.market === "US").map((item) => item.instrumentId),
       )];
       if (options.ensureMarketData !== false && usInstrumentIds.length) {
-        setLivePriceRefreshStatus("正在更新美股最新交易日…");
+        setLivePriceRefreshStatus("正在同步美股最近已收盘日线…");
         try {
           await runUsLiveUpdate(usInstrumentIds);
         } catch (error) {
@@ -6824,10 +6827,26 @@ export function TrainingWorkbench() {
             const timestamp = entryAfterByInstrument.get(instrumentId);
             if (Number.isFinite(timestamp)) entryAfter[instrumentId] = Number(timestamp);
           }
-          for (let page = 0; page < 32; page += 1) {
-            const payload = await liveGateway.refreshPrices(market, instrumentIds, entryAfter);
+          let evidenceVersion: string | undefined;
+          let pageLimit = 32;
+          let pendingIds = instrumentIds;
+          for (let page = 0; page < pageLimit; page += 1) {
+            const payload = await liveGateway.refreshPrices(market, pendingIds, entryAfter);
+            // A published WAL snapshot may advance between two 64-bar pages.
+            // Never execute orders against a mixture of two daily histories.
+            if (market === 'CN') {
+              if (page === 0) {
+                evidenceVersion = payload.datasetVersion;
+                if (evidenceVersion) pageLimit = 512;
+              } else if (payload.datasetVersion !== evidenceVersion) throw new Error('A 股行情版本已变化，请重新同步成交记录');
+              if (page > 0 && evidenceVersion) {
+                const received = new Set(payload.prices?.map(price => price.instrumentId));
+                if (pendingIds.some(id => !received.has(id))) throw new Error('A 股成交记录缺少后续分页');
+              }
+            }
             let hasMore = false;
             let progressed = false;
+            const remaining: string[] = [];
             const nextEntryAfter = { ...entryAfter };
             for (const price of payload.prices ?? []) {
               if (!Number.isFinite(price.timestamp) || !Number.isFinite(price.open) || !Number.isFinite(price.close)) continue;
@@ -6900,6 +6919,7 @@ export function TrainingWorkbench() {
                 ...(mergedEntryBars.length ? { entryBars: mergedEntryBars } : {}),
                 ...(price.hasMoreEntryBars ? { hasMoreEntryBars: true } : {}),
               });
+              if (evidenceVersion && price.hasMoreEntryBars && !entryBars.length) throw new Error('A 股成交记录返回空分页');
               if (price.hasMoreEntryBars && entryBars.length) {
                 hasMore = true;
                 const lastTimestamp = Math.max(...entryBars.map((bar) => bar.timestamp));
@@ -6907,13 +6927,19 @@ export function TrainingWorkbench() {
                 if (!Number.isFinite(previousTimestamp) || lastTimestamp > previousTimestamp) {
                   nextEntryAfter[price.instrumentId] = lastTimestamp;
                   progressed = true;
-                }
+                  remaining.push(price.instrumentId);
+                } else if (evidenceVersion) throw new Error('A 股成交记录分页未推进');
               }
+            }
+            if (evidenceVersion) pendingIds = remaining;
+            if (market === 'CN' && evidenceVersion && hasMore && (!progressed || page + 1 === pageLimit)) {
+              throw new Error('A 股成交记录分页未完成，未处理本次行情');
             }
             if (!hasMore || !progressed) break;
             entryAfter = nextEntryAfter;
           }
         } catch (error) {
+          if (market === 'CN') for (const id of instrumentIds) pricesById.delete(id);
           errors.push(error instanceof Error
             ? error.message
             : `${performanceMarketLabel(market)}最新价同步失败`);
@@ -7525,12 +7551,11 @@ export function TrainingWorkbench() {
     setLiveScanError("");
     setLiveScanData(null);
     try {
-      if (!skipUpdate) {
-        setLiveScanStatus(liveScanMarket === "CN" ? "正在检查并拉取 A 股最新交易日……" : "正在检查并拉取美股最新交易日……");
-        if (liveScanMarket === "CN") await waitForCnLiveUpdate();
-        else await runUsLiveUpdate();
+      if (!skipUpdate && liveScanMarket === 'US') {
+        setLiveScanStatus('正在同步美股最近已收盘日线……');
+        await runUsLiveUpdate();
       }
-      setLiveScanStatus(`行情已就绪，正在筛选最近 ${liveScanLookbackDays} 个交易日……`);
+      setLiveScanStatus(!skipUpdate && liveScanMarket === 'CN' ? '正在核对交易日并分批读取沪深北快照…' : `正在筛选最近 ${liveScanLookbackDays} 个交易日……`);
       const request = buildLiveScanRequest({
         market: liveScanMarket,
         presetIds: liveScanPresetIds,
@@ -7545,8 +7570,12 @@ export function TrainingWorkbench() {
         sort: liveScanSort,
         limit: liveScanLimit,
       });
-      const result = await liveGateway.scan(request);
+      const result = await liveGateway.scan(liveScanMarket === 'CN' && !skipUpdate ? { ...request, exchangeView: true } : request);
       setLiveScanData(result);
+      if (liveScanMarket === 'CN') {
+        setLiveScanStatus(`${result.coverage ?? '本地日线'} · 实算 ${result.scannedCount} / 目录 ${result.universeCount ?? result.scannedCount} · 命中 ${result.matchedCount}`);
+        return;
+      }
       await refreshLivePortfolioPrices();
       setLivePortfolios((items) => items.map((portfolio) => {
         const updated = result.results.find((item) => item.instrumentId === portfolio.instrumentId);
@@ -8631,9 +8660,10 @@ export function TrainingWorkbench() {
     }
   }, [marketDataGateway]);
 
+  const removableCoverage = coverage.filter(item => item.source !== 'cn-unified-raw');
   const deleteSelectedCoverage = async () => {
     if (coverageDeleting) return;
-    const selected = coverage.filter((item) => selectedCoverageKeys.includes(coverageKey(item)));
+    const selected = removableCoverage.filter((item) => selectedCoverageKeys.includes(coverageKey(item)));
     if (!selected.length) return;
     const localCount = new Set(
       selected.filter((item) => item.source.startsWith("baostock") || item.source.startsWith("tdx-official") || item.source.startsWith("local-zip")).map((item) => item.id),
@@ -10688,6 +10718,7 @@ export function TrainingWorkbench() {
                 <span className="market-pill">{currentAssetLabel}</span>
               </>
             )}
+            {cnObservationId && <button type="button" title={cnObservation.diagnostic} className="rule-pill" onClick={cnObservation.refresh}><span key={cnObservation.price} className={cnObservation.direction}>{cnObservation.label}</span></button>}
             <span className="rule-pill">{liveMode ? "实时模拟" : trainingTask ? trainingModeLabels[trainingTask.mode] : "自由训练"}</span>
             <span className="rule-pill">{tradingMode === "capital" ? "资金账户" : "收益率"}</span>
             {trashPreview && <span className="rule-pill read-only">{duplicateTrainingPreview ? "重复训练预览 · 未恢复" : "回收站查看 · 未恢复"}</span>}
@@ -11456,15 +11487,10 @@ export function TrainingWorkbench() {
                       : `${instrument.name} · ${timeframeLabel(chartTimeframe)} · 历史训练`}</span>
                   {desktopLayout && <ChartMarkerFilter hidden={hiddenChartMarkers} onChange={setHiddenChartMarkers} />}
                 </div>
-                {currentBar && (
+                {displayedBars.length > 0 && (
                   <div className="ohlc-line">
                     {hideTaskPrice ? <span><EyeOff size={13} />绝对价格已隐藏</span> : (
-                      <>
-                        <span>O {currentBar.open.toFixed(instrument.pricePrecision)}</span>
-                        <span>H {currentBar.high.toFixed(instrument.pricePrecision)}</span>
-                        <span>L {currentBar.low.toFixed(instrument.pricePrecision)}</span>
-                        <span className={currentBar.close >= currentBar.open ? "up" : "down"}>C {currentBar.close.toFixed(instrument.pricePrecision)}</span>
-                      </>
+                      <ChartOhlc bars={displayedBars} precision={instrument.pricePrecision} inspection={inspection} />
                     )}
                   </div>
                 )}
@@ -11546,7 +11572,8 @@ export function TrainingWorkbench() {
                     <KLineReplayChart
                       keyboardShortcuts={appSettings.shortcuts} shortcutsEnabled={shortcutsEnabled}
                       calendarClock={liveMode ? null : currentBar?.timestamp}
-                      bars={liveMode ? observationHistory.bars : renderedChartBars}
+                      bars={displayedBars}
+                      onInspectBar={inspection.set}
                       volumeSourceBars={!liveMode && canAggregateTimeframe(timeframe, chartTimeframe) ? visibleBars : undefined}
                       focusTimestamp={chartEvidenceFocus?.timestamp}
                       focusNonce={chartEvidenceFocus?.nonce}
@@ -11555,6 +11582,7 @@ export function TrainingWorkbench() {
                       onTradeInspectionClose={exitTradeInspection}
                       tradeInspectionReturnLabel="回到训练"
                       onHistoryRange={observationHistory.onRange}
+                      liveUpdates={liveMode}
                       followNewBars={!liveMode}
                       dataIndexOffset={!liveMode && showingCanonicalChart ? chartDataIndexOffset : 0}
                       symbol={hideTaskInstrument ? "BLIND" : instrument.symbol}
@@ -12732,7 +12760,7 @@ export function TrainingWorkbench() {
               <button
                 type="button"
                 className="coverage-delete-button"
-                disabled={coverageDeleting || !coverage.some(item => selectedCoverageKeys.includes(coverageKey(item)))}
+                disabled={coverageDeleting || !removableCoverage.some(item => selectedCoverageKeys.includes(coverageKey(item)))}
                 onClick={() => void deleteSelectedCoverage()}
               >
                 <Trash2 size={13} />删除所选数据
@@ -12751,9 +12779,10 @@ export function TrainingWorkbench() {
                     <input
                       type="checkbox"
                       aria-label="全选当前页数据"
-                      checked={coverage.length > 0 && coverage.every((item) => selectedCoverageKeys.includes(coverageKey(item)))}
+                      disabled={!removableCoverage.length}
+                      checked={removableCoverage.length > 0 && removableCoverage.every((item) => selectedCoverageKeys.includes(coverageKey(item)))}
                       onChange={() => {
-                        const pageKeys = coverage.map(coverageKey);
+                        const pageKeys = removableCoverage.map(coverageKey);
                         const pageKeySet = new Set(pageKeys);
                         const allSelected = pageKeys.every((key) => selectedCoverageKeys.includes(key));
                         setSelectedCoverageKeys((current) => allSelected
@@ -12786,6 +12815,8 @@ export function TrainingWorkbench() {
                     <td className="coverage-select-cell" data-label="选择">
                       <input
                         type="checkbox"
+                        disabled={item.source === 'cn-unified-raw'}
+                        title={item.source === 'cn-unified-raw' ? '统一日线按市场管理，不单独删除某个周期' : undefined}
                         aria-label={`选择 ${item.symbol} ${timeframeLabel(item.timeframe)} ${item.source}`}
                         checked={selected}
                         onClick={(event) => event.stopPropagation()}
@@ -12808,9 +12839,13 @@ export function TrainingWorkbench() {
                       </button>
                     </td>
                     <td data-label="市场">{item.market}</td><td data-label="周期"><span className="tf-badge">{timeframeLabel(item.timeframe)}</span></td>
-                    <td data-label="数量">{Number(item.barCount).toLocaleString()}</td>
+                    <td data-label="数量">{item.estimatedCount ? '约 ' : ''}{Number(item.barCount).toLocaleString()}</td>
                     <td data-label="覆盖范围">{new Date(item.firstTimestamp).toLocaleDateString("zh-CN")} — {new Date(item.lastTimestamp).toLocaleDateString("zh-CN")}</td>
-                    <td data-label="复权">{adjustmentLabel(item.adjustmentType)}</td><td data-label="来源">{item.source}</td><td data-label="状态"><span className="coverage-status-actions"><span><span className="healthy-dot" />完整</span></span></td>
+                    <td data-label="复权">{adjustmentLabel(item.adjustmentType)}</td>
+                    <td data-label="来源">{item.source === 'cn-unified-raw' ? '通达信日线' : item.source}</td>
+                    <td data-label="状态"><span className="coverage-status-actions">{item.qualityHold
+                      ? <span title={`${new Date(item.qualityHold.from).toISOString().slice(0, 10)} 起的行情尚未确认`}>部分待核</span>
+                      : <span><span className="healthy-dot" />完整</span>}</span></td>
                     <td className="coverage-watch-cell" data-label="自选">
                       <button
                         type="button"

@@ -16,6 +16,7 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import unzipper from "unzipper";
+import { refreshNames } from './cn-catalog.mjs';
 import {
   aggregateMonthly,
   aggregateWeekly,
@@ -23,19 +24,28 @@ import {
   cnPriceLimitRatio,
   fallbackInstrumentName,
   instrumentIdFromEntry,
-  parseTdxDayBuffer,
+  parseTdxDayBuffer, usesFundTicks,
   TDX_DAY_RECORD_SIZE,
 } from "./tdx-day.mjs";
-import { screenRecentCandles } from "./pattern-scan.mjs";
+import { mergeSnapshot, shStocks, shanghaiClock } from './cn-exchange.mjs';
+import { TdxObservations } from './cn-tdx-snapshot.mjs';
+import { scanHistoryLength, screenRecentCandles } from "./pattern-scan.mjs";
 import { normalizeLiveScanLookbackDays, restrictMatchesToMarketDays } from "../app/lib/liveScanLookback.mjs";
 import { CorporateActionsStore } from "./corporate-actions-store.mjs";
 import { TdxCorporateActionsClient } from "./tdx-corporate-actions-client.mjs";
 import { writeJsonAtomic } from "./atomic-json.mjs";
+import { dailyFirstPageSize, prefetchDailyPages } from './tdx-daily-prefetch.mjs';
 import { CN_ASSET_TYPES, DEFAULT_CN_ASSETS, filterCnInstruments, normalizeCnAssets } from "./cn-asset-scope.mjs";
-import { closedCnDateWindow, closedCnDatesAfter, latestClosedCnDate, latestClosedRealtimeDate } from "./cn-maintenance.mjs";
+import { ReferenceVerifier } from './cn-reference.mjs';
+import { snapshotJoin } from '../app/lib/cnObservationRules.ts';
+import { indexOverlay, pendingCoverage, prepareOverlayWindow, withScanOverlay } from './tdx-overlay.mjs';
+import { reviewDailyChange } from './cn-daily-review.mjs';
+import { cnIngestionTime, closedCnDateWindow, closedCnDatesAfter, latestClosedCnDate, latestClosedRealtimeDate } from "./cn-maintenance.mjs";
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SOURCE_URL = "https://data.tdx.com.cn/vipdoc/hsjday.zip";
+import { packagePublication } from './tdx-publication.mjs';
+import { commonThrough, tushareReader } from './tushare-cn.mjs';
 const DEFAULT_TUSHARE_URL = "https://api.tushare.pro";
 const DAY_MS = 86_400_000;
 const PACKAGE_TASK = "tdx-package-daily-maintenance";
@@ -56,7 +66,9 @@ function displayDate(value) {
 
 function timestampFromCompactDate(value) {
   if (!/^\d{8}$/.test(String(value))) return Number.NaN;
-  return Date.UTC(Number(value.slice(0, 4)), Number(value.slice(4, 6)) - 1, Number(value.slice(6, 8)));
+  const text = String(value);
+  const timestamp = Date.UTC(Number(text.slice(0, 4)), Number(text.slice(4, 6)) - 1, Number(text.slice(6, 8)));
+  return new Date(timestamp).toISOString().slice(0,10).replaceAll('-', '') === text ? timestamp : Number.NaN;
 }
 
 function currentCnDateTimestamp(nowProvider) {
@@ -157,10 +169,22 @@ export function normalizeTdxDailyQuote(instrumentId, quote, timestamp, assetType
     && candle.low > 0
     && candle.low <= Math.min(candle.open, candle.close)
     && candle.high >= Math.max(candle.open, candle.close)
-    && (candle.volume == null || Number.isFinite(candle.volume))
-    && (candle.turnover == null || Number.isFinite(candle.turnover))
+    && (candle.volume == null || (Number.isFinite(candle.volume) && candle.volume >= 0))
+    && (candle.turnover == null || (Number.isFinite(candle.turnover) && candle.turnover >= 0))
+    && !(['stock','fund'].includes(assetType) && candle.volume === 0 && candle.turnover === 0)
   );
   return valid ? { instrumentId, ...candle } : null;
+}
+
+// Multiply decimal provider units without introducing an artificial fraction
+// of a share or cent (e.g. 0.29 lots * 100 in binary floating point).
+function tushareUnits(value,places){
+  if(value==null)return null;
+  const text=String(value).trim();
+  const match=/^(\d+)(?:\.(\d+))?$/.exec(text);
+  if(!match)return Number.NaN;
+  const fraction=(match[2]??'').padEnd(places,'0');
+  return Number(`${match[1]}${fraction.slice(0,places)}.${fraction.slice(places)}`);
 }
 
 export function normalizeTushareDailyRows(payload) {
@@ -182,8 +206,8 @@ export function normalizeTushareDailyRows(payload) {
       high: Number(row.high),
       low: Number(row.low),
       close: Number(row.close),
-      volume: row.vol == null ? null : Number(row.vol) * 100,
-      turnover: row.amount == null ? null : Number(row.amount) * 1000,
+      volume: tushareUnits(row.vol,2),
+      turnover: tushareUnits(row.amount,3),
     };
     const valid = (
       /^\d{6}\.(SH|SZ|BJ)$/.test(instrumentId)
@@ -195,6 +219,8 @@ export function normalizeTushareDailyRows(payload) {
       && candle.low > 0
       && candle.low <= Math.min(candle.open, candle.close)
       && candle.high >= Math.max(candle.open, candle.close)
+      && (candle.volume == null || (Number.isFinite(candle.volume) && candle.volume >= 0))
+      && (candle.turnover == null || (Number.isFinite(candle.turnover) && candle.turnover >= 0))
     );
     if (!valid) {
       invalid += 1;
@@ -238,8 +264,23 @@ function safePlan(input = {}) {
   };
 }
 
-export class TdxLocalStore {
+export class TdxReadView {
+  async scanLatest(options) { return scanLatest.call(this, options); }
+  async scanWindow(options) { return scanWindow.call(this, options); }
+  async getCoverage(options) { return getCoverage.call(this, options); }
+  async getLatestClosedTradeDate() { return latestClosedCnDate(this.nowProvider); }
+  async getInstruments() {
+    const instruments = (await this.getManifest())?.instruments ?? [];
+    return instruments.map((instrument) => ({
+      ...instrument,
+      timeframes: instrument.timeframes?.length ? instrument.timeframes : ['1d', '1w', '1mo'],
+    }));
+  }
+}
+
+class TdxMaintenanceStore extends TdxReadView {
   constructor(options = {}) {
+    super();
     this.root = path.resolve(options.root ?? process.env.KLINE_DATA_DIR ?? path.join(moduleDir, "..", ".local-data"));
     this.sourceUrl = options.sourceUrl ?? process.env.TDX_DAY_ZIP_URL ?? DEFAULT_SOURCE_URL;
     this.tushareUrl = options.tushareUrl ?? process.env.TUSHARE_API_URL ?? DEFAULT_TUSHARE_URL;
@@ -269,6 +310,15 @@ export class TdxLocalStore {
     this.manifestCache = undefined;
     this.corporateActionsClient = options.corporateActionsClient;
     this.dailyQuotesClient = options.dailyQuotesClient ?? new TdxCorporateActionsClient();
+    this.dailyLaneCount = [4, 6, 8].includes(options.dailyLaneCount) ? options.dailyLaneCount : 4;
+    this.dailyLaneFactory = options.dailyLaneFactory ?? (options.dailyQuotesClient ? null : lane => {
+      const client = new TdxCorporateActionsClient({idleTimeoutMs:30000});
+      client.hostCursor = lane % client.hosts.length;
+      return client;
+    });
+    this.observations = options.observations ?? new TdxObservations();
+    this.displayQuotes = new TdxObservations(undefined, Date.now, 1000);
+    this.references = options.references ?? (options.observations || options.dailyQuotesClient ? null : new ReferenceVerifier(new TdxCorporateActionsClient({timeoutMs:1800,idleTimeoutMs:30000})));
     this.corporateActions = new CorporateActionsStore({ root: this.root, client: this.corporateActionsClient });
   }
 
@@ -319,7 +369,11 @@ export class TdxLocalStore {
 
   close() {
     this.corporateActions.close();
+    this.maintenanceAbortController?.abort();
     this.dailyQuotesClient?.close();
+    this.observations.close();
+    this.displayQuotes.close();
+    this.references?.close();
     this.overlayDb?.close();
     this.overlayDb = null;
   }
@@ -351,6 +405,7 @@ export class TdxLocalStore {
     if (!columns.some((column) => column.name === "volume_unit")) {
       this.overlayDb.exec("ALTER TABLE daily_overlay ADD COLUMN volume_unit TEXT");
     }
+    indexOverlay(this.overlayDb);
     return this.overlayDb;
   }
 
@@ -359,6 +414,10 @@ export class TdxLocalStore {
     if (!(await exists(this.manifestFile))) return null;
     try {
       const manifest = JSON.parse(await readFile(this.manifestFile, "utf8"));
+      for (const item of manifest.instruments ?? []) {
+        if (usesFundTicks(item.id)) item.pricePrecision = 3;
+        if (/^899\d{3}\.BJ$/.test(item.id)) item.assetType = 'index';
+      }
       let changed = false;
       if (!manifest.initialSource) {
         manifest.initialSource = "tdx-zip";
@@ -451,17 +510,50 @@ export class TdxLocalStore {
     return changed;
   }
 
-  async startCnMaintenance({ mode = "incremental", repairDays = 30, token, automatic = false } = {}) {
-    if (!["incremental", "repair", "switch-package"].includes(mode)) throw new Error("不支持的 A 股维护模式");
+  async startCnMaintenance({ mode = "incremental", repairDays = 30, token, automatic = false, scheduledReview = false } = {}) {
+    if (!["incremental", "repair", "switch-package", "switch-tushare", "switch-tdx"].includes(mode)) throw new Error("不支持的 A 股维护模式");
     const manifest = await this.getManifest();
     if (this.maintenanceRunning || ["queued", "running"].includes(this.maintenanceTask?.status)) {
       throw new Error("已有 A 股维护任务正在运行");
     }
+    if (this.catalogRunning || this.catalogTask?.status === 'running') throw new Error('请等待中文名称更新完成');
     if (!manifest) throw new Error("请先完成 TDX A 股全市场日线初始化");
     const days = Math.min(120, Math.max(7, Math.trunc(Number(repairDays) || 30)));
     if (this.running || this.task?.status === "queued") throw new Error("请等待日线初始化完成");
+    if (mode === 'switch-tdx') {
+      if (automatic || !['tdx-package','none'].includes(manifest.incrementalSource) || this.maintenanceTask?.status === 'paused' || this.catalogTask?.status === 'running') throw new Error('请等待现有任务处理完成，再从完整包手动切换');
+      if (this.ensureOverlayDb().prepare('SELECT 1 FROM daily_overlay WHERE source IN (?,?) LIMIT 1').get(...TDX_OVERLAY_SOURCES)) throw new Error('检测到旧通达信覆盖记录，请先核对版本。未切换。');
+      const next = { ...manifest, incrementalSource:'tdx-realtime' };
+      await writeJsonAtomic(this.manifestFile,next);
+      this.manifestCache = next;
+      this.maintenanceTask = null;
+      await rm(this.maintenanceTaskFile,{force:true});
+      return {status:'completed',source:'tdx-realtime',message:'已切换通达信在线增量，无需安装客户端。历史数据已保留。'};
+    }
+    if (mode === 'switch-tushare') {
+      if (automatic || manifest.incrementalSource !== 'tdx-package') throw new Error('仅支持手动从完整包切换');
+      if (!String(token ?? '').trim()) throw new Error('请先在设置 → 数据中保存 Tushare Token');
+      if (this.maintenanceTask?.status === 'paused') throw new Error('请先处理已暂停的维护任务');
+      if (!commonThrough(manifest.instruments)) throw new Error('没有可更新的股票、指数或 ETF');
+      // Old overlays from a previous source must not override a newer package.
+      if (await exists(this.overlayDbFile)) {
+        const db = this.ensureOverlayDb();
+        if (db.prepare('SELECT 1 FROM daily_overlay WHERE source = ? LIMIT 1').get(TUSHARE_DAILY_SOURCE)) {
+          throw new Error('检测到旧版 Tushare 历史覆盖记录，需先核对版本；未切换数据源');
+        }
+      }
+      const next = { ...manifest, incrementalSource:'tushare' };
+      await writeJsonAtomic(this.manifestFile, next);
+      this.manifestCache = next;
+      this.maintenanceTask = null;
+      await rm(this.maintenanceTaskFile, {force:true});
+      return { status:'completed', source:'tushare', message:'已切换为 Tushare 分类增量，未下载行情。请点击每日增量更新验证权限。' };
+    }
     if (mode === "switch-package" && automatic) throw new Error("请在数据页切换日线更新方式");
     const provider = mode === "switch-package" ? "tdx-package" : maintenanceProviderForManifest(manifest);
+    if (provider === 'tushare' && automatic && this.maintenanceTask?.status === 'paused' && !this.maintenanceTask.interrupted) {
+      throw new Error('维护已暂停，请到数据页继续维护');
+    }
     if (provider === "tdx-package") {
       if (mode === "repair") throw new Error("请重新下载完整包以修复日线");
       return this.startPackageMaintenance(manifest, automatic);
@@ -472,7 +564,7 @@ export class TdxLocalStore {
     }
     // The maintenance provider is part of the initialization manifest.  A
     // repair task is never allowed to substitute another provider for it.
-    const nativeRealtime = provider === "tdx-realtime" && mode === "incremental";
+    const nativeRealtime = provider === 'tdx-realtime' && mode === 'incremental';
     const tushareMaintenance = provider === "tushare";
     // A daily update must be able to catch up a stale local file before the
     // current session closes.  The TDX historical-bars endpoint returns the
@@ -485,7 +577,10 @@ export class TdxLocalStore {
         : latestClosedRealtimeDate(this.nowProvider, "compact")
       : null;
     const historicalWindow = nativeRealtime ? null : closedCnDateWindow(this.nowProvider, days, "compact");
+    const review = automatic && scheduledReview && nativeRealtime && supportsHistoricalBars &&
+      timestampFromCompactDate(realtimeDate) === currentCnDateTimestamp(this.nowProvider);
     let recheck = false;
+    let reviewBaseVersion = null;
     if (automatic && nativeRealtime) {
       const previous = this.maintenanceTask;
       if (previous?.status === "paused" && !previous.interrupted) {
@@ -493,8 +588,21 @@ export class TdxLocalStore {
       }
       if (previous?.kind === "tdx-realtime-daily-maintenance" && realtimeDate
         && previous.dates?.at(-1) === realtimeDate) {
-        if (previous.status === "failed" || (previous.interrupted && previous.status === "paused")) {
+        if (previous.status === 'failed' && previous.invalidDailyResponse) {
+          throw new Error('今日通达信增量源连续返回无效数据，自动重试已暂停；可手动重试或改用每日完整包。');
+        }
+        if (previous.source === provider && (previous.status === "failed" || (previous.interrupted && previous.status === "paused"))) {
           return this.resumeCnMaintenance(token);
+        }
+        if (previous.source === provider && previous.status === 'completed' && previous.writeCompleted && previous.progress?.targetBars > 0 && previous.progress.processedInstruments === previous.progress.totalInstruments && !previous.coverageWarning &&
+            Date.parse(previous.createdAt) >= cnIngestionTime(timestampFromCompactDate(realtimeDate)) &&
+            (!previous.resultVersion || previous.resultVersion === manifest.datasetVersion)) {
+          if (!review || previous.scheduledReview) {
+            previous.recheck = false;
+            return previous;
+          }
+          // Only shorten a second pass over a fully published, versioned day.
+          reviewBaseVersion = previous.resultVersion ?? null;
         }
         recheck = previous.status === "completed" && previous.progress?.targetBars === 0;
       }
@@ -502,7 +610,7 @@ export class TdxLocalStore {
     const dates = nativeRealtime
       ? realtimeDate ? [realtimeDate] : []
       : mode === "incremental" && tushareMaintenance
-        ? closedCnDatesAfter(this.effectiveLastTimestamp(manifest), this.nowProvider, "compact")
+        ? closedCnDatesAfter(this.tushareThrough(manifest) ?? this.effectiveLastTimestamp(manifest), this.nowProvider, "compact")
         : historicalWindow.dates;
     const maintenanceAssets = normalizeCnAssets(manifest.assets);
     const selectedInstruments = filterCnInstruments(manifest.instruments, maintenanceAssets);
@@ -517,6 +625,9 @@ export class TdxLocalStore {
       status: "queued",
       deferred: false,
       recheck,
+      automatic,
+      scheduledReview: review,
+      reviewBaseVersion,
       writeCompleted: false,
       message: dates.length
         ? tushareMaintenance
@@ -545,7 +656,7 @@ export class TdxLocalStore {
         missingRows: 0,
         processedInstruments: 0,
         totalInstruments,
-        ...(nativeRealtime && supportsHistoricalBars ? { targetBars: 0 } : {}),
+        ...(nativeRealtime && supportsHistoricalBars ? { targetBars: 0, reviewConflicts: 0 } : {}),
         skippedInstruments: 0,
       },
       nextInstrumentIndex: 0,
@@ -591,6 +702,7 @@ export class TdxLocalStore {
     this.maintenanceTask = {
       id: `tdx_package_${randomUUID()}`,
       kind: PACKAGE_TASK,
+      automatic,
       source: plan.incrementalSource,
       plan,
       assets: plan.assets,
@@ -623,6 +735,16 @@ export class TdxLocalStore {
     task.status = "running";
     this.maintenanceAbortController = new AbortController();
     try {
+      if (task.automatic && this.sourceUrl === DEFAULT_SOURCE_URL) {
+        const published = await packagePublication(this.fetcher,this.maintenanceAbortController.signal);
+        const latest = this.effectiveLastTimestamp(await this.getManifest());
+        if (timestampFromCompactDate(published) <= latest) {
+          task.status = task.stage = 'completed';
+          task.message = `官网最新完整包为 ${displayDate(published)}，未发现新版，未下载。`;
+          task.nextDateIndex = task.progress.processedDates = 1;
+          return;
+        }
+      }
       const manifest = await this.importPackage(task, this.maintenanceAbortController.signal);
       task.writeCompleted = true;
       task.nextDateIndex = task.progress.processedDates = 1;
@@ -644,6 +766,11 @@ export class TdxLocalStore {
       this.maintenanceRunning = false;
       await this.persistMaintenanceTask();
     }
+    // Keep metadata independent of package publication: a name lookup failure
+    // must never turn a successful daily import into a failed price update.
+    if (task.writeCompleted && this.autoRefreshCatalog && this.maintenanceTask === task) {
+      await this.startCatalogRefresh().catch(error => console.warn('中文名称更新未启动', error.message));
+    }
   }
 
   async pauseCnMaintenance() {
@@ -661,6 +788,7 @@ export class TdxLocalStore {
   }
 
   async resumeCnMaintenance(token) {
+    if (this.catalogRunning || this.catalogTask?.status === 'running') throw new Error('请等待中文名称更新完成');
     if (this.maintenanceRunning && this.maintenanceTask?.status === "paused") {
       await this.maintenanceRunPromise;
     }
@@ -674,6 +802,7 @@ export class TdxLocalStore {
       this.maintenanceTask.status = "queued";
       this.maintenanceTask.error = null;
       this.maintenanceTask.interrupted = false;
+      this.maintenanceTask.automatic = false;
       this.maintenanceTask.dates = [latestClosedCnDate(this.nowProvider, "compact")];
       this.maintenanceRunPromise = this.runPackageMaintenance();
       return this.maintenanceTask;
@@ -700,6 +829,10 @@ export class TdxLocalStore {
           : this.runCnMaintenance(token);
     });
     return this.maintenanceTask;
+  }
+
+  tushareThrough(manifest) {
+    return commonThrough(filterCnInstruments(manifest.instruments, manifest.assets));
   }
 
   effectiveLastTimestamp(manifest) {
@@ -733,28 +866,40 @@ export class TdxLocalStore {
       await handle.close();
     }
     return new Map(
-      parseTdxDayBuffer(buffer, { startTimestamp }).map((candle) => [candle.timestamp, candle]),
+      parseTdxDayBuffer(buffer, { startTimestamp, instrumentId: instrument.id }).map((candle) => [candle.timestamp, candle]),
     );
   }
 
-  async fetchTushareTradeDate(token, tradeDate) {
-    this.maintenanceAbortController = new AbortController();
+  async fetchTushareTradeDate(token, api, params, signal = this.maintenanceAbortController.signal) {
     const response = await this.fetcher(this.tushareUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        api_name: "daily",
+        api_name: api,
         token,
-        params: { trade_date: tradeDate },
-        fields: "ts_code,trade_date,open,high,low,close,vol,amount",
+        params,
+        fields: api === 'trade_cal' ? 'cal_date,is_open' : 'ts_code,trade_date,open,high,low,close,vol,amount',
       }),
       signal: AbortSignal.any([
-        this.maintenanceAbortController.signal,
+        signal,
         AbortSignal.timeout(25_000),
       ]),
     });
     if (!response.ok) throw new Error(`Tushare 请求失败（HTTP ${response.status}）`);
-    return normalizeTushareDailyRows(await response.json());
+    const payload = await response.json();
+    if (payload.code !== 0) throw new Error(String(payload.msg || '请检查 Token、积分和调用频次').replaceAll(token, '***'));
+    const { items, fields } = payload.data ?? {};
+    if (!Array.isArray(items) || !Array.isArray(fields)) throw new Error('返回格式不完整');
+    if (api === 'trade_cal') {
+      const calendar = new Map();
+      for (const row of items) {
+        const flag = String(row[fields.indexOf('is_open')]);
+        if (['0','1'].includes(flag)) calendar.set(row[fields.indexOf('cal_date')], flag === '1');
+      }
+      return calendar;
+    }
+    if (api === 'fund_daily' && items.length >= 5000) throw new Error('ETF 返回达到 5000 行上限，已阻止截断写入');
+    return normalizeTushareDailyRows(payload);
   }
 
   async runTdxDailyMaintenance() {
@@ -797,27 +942,23 @@ export class TdxLocalStore {
   }
 
   async reconcileMaintenanceCoverage(manifest, instruments) {
-    const rowsByInstrument = new Map();
-    for (const row of this.ensureOverlayDb().prepare(`
-      SELECT instrument_id, timestamp, imported_at FROM daily_overlay WHERE source IN (?, ?)
-    `).all(...TDX_OVERLAY_SOURCES)) {
-      const rows = rowsByInstrument.get(row.instrument_id) ?? [];
-      rows.push(row);
-      rowsByInstrument.set(row.instrument_id, rows);
-    }
+    const db = this.ensureOverlayDb();
+    const unpublishedIds = pendingCoverage(db, TDX_OVERLAY_SOURCES, manifest.updatedAt);
+    const history = db.prepare(`SELECT timestamp FROM daily_overlay WHERE instrument_id = ? AND source IN (?, ?)`);
     let changed = false;
+    const saved = this.maintenanceTask.publishedCursor;
+    const published = saved?.version === manifest.datasetVersion ? saved.index : 0;
     for (let index = 0; index < instruments.length; index += 1) {
       const instrument = instruments[index];
-      const rows = rowsByInstrument.get(instrument.id) ?? [];
-      const unpublished = rows.some(row => !manifest.updatedAt || row.imported_at >= manifest.updatedAt);
-      if (index >= Number(this.maintenanceTask.nextInstrumentIndex ?? 0) && !unpublished) continue;
+      const unpublished = unpublishedIds.has(instrument.id);
+      if (!unpublished && (index < published || index >= Number(this.maintenanceTask.nextInstrumentIndex ?? 0))) continue;
       // Only interrupted work needs this full local reconciliation. The merged
       // timestamps recover both appended bars and gaps inside the base file.
       const target = path.resolve(this.root, instrument.relativePath);
       const timestamps = new Set(target.startsWith(this.root) && await exists(target)
-        ? parseTdxDayBuffer(await readFile(target)).map(bar => bar.timestamp)
+        ? parseTdxDayBuffer(await readFile(target), { instrumentId: instrument.id }).map(bar => bar.timestamp)
         : []);
-      for (const row of rows) timestamps.add(Number(row.timestamp));
+      for (const row of history.iterate(instrument.id, ...TDX_OVERLAY_SOURCES)) timestamps.add(Number(row.timestamp));
       if (!timestamps.size) continue;
       const sorted = [...timestamps].sort((left, right) => left - right);
       if (instrument.barCount !== sorted.length || instrument.firstTimestamp !== sorted[0]
@@ -827,7 +968,13 @@ export class TdxLocalStore {
         instrument.lastTimestamp = sorted.at(-1);
         changed = true;
       }
-      changed ||= unpublished;
+      // Millisecond ties between the last SQLite write and manifest publication
+      // still require a coverage check. A completed version-matched review base
+      // already includes that commit; do not invalidate it solely on a clock tie.
+      const publishedTie = this.maintenanceTask.reviewBaseVersion &&
+        this.maintenanceTask.reviewBaseVersion === manifest.datasetVersion &&
+        unpublishedIds.get(instrument.id) === manifest.updatedAt;
+      changed ||= unpublished && !publishedTie;
     }
     return changed;
   }
@@ -853,6 +1000,7 @@ export class TdxLocalStore {
       );
       const targetTimestamp = timestampFromCompactDate(this.maintenanceTask.dates?.at(-1));
       if (!Number.isFinite(targetTimestamp)) throw new Error("当前没有可用的完整交易日");
+      const cursor = Number(this.maintenanceTask.nextInstrumentIndex) || 0;
       const overlayDb = this.ensureOverlayDb();
       const staleOverlays = overlayDb.prepare(`
         DELETE FROM daily_overlay
@@ -865,20 +1013,12 @@ export class TdxLocalStore {
       }
       changed = await this.reconcileMaintenanceCoverage(manifest, instruments) || changed;
       await this.migrateRealtimeVolumeUnits(manifest);
-      const existingRows = overlayDb.prepare(`
-        SELECT instrument_id, timestamp, open, high, low, close, volume, turnover, is_new
-        FROM daily_overlay WHERE timestamp <= ? AND source IN (?, ?)
-      `).all(targetTimestamp, ...TDX_OVERLAY_SOURCES);
-      const existingOverlay = new Map(
-        existingRows.map((row) => [`${row.instrument_id}:${row.timestamp}`, row]),
-      );
-      const latestOverlayByInstrument = new Map();
-      for (const row of existingRows) {
-        const timestamp = Number(row.timestamp) || 0;
-        if (timestamp > (latestOverlayByInstrument.get(row.instrument_id) ?? 0)) {
-          latestOverlayByInstrument.set(row.instrument_id, timestamp);
-        }
-      }
+      const tailReview = this.maintenanceTask.scheduledReview && !!this.maintenanceTask.reviewBaseVersion &&
+        this.maintenanceTask.reviewBaseVersion === manifest.datasetVersion && !changed;
+      const readWindow = prepareOverlayWindow(overlayDb, TDX_OVERLAY_SOURCES);
+      const latestOverlay = overlayDb.prepare(`SELECT timestamp FROM daily_overlay
+        WHERE instrument_id = ? AND timestamp <= ? AND source IN (?, ?)
+        ORDER BY timestamp DESC LIMIT 1`);
       const upsert = overlayDb.prepare(`
         INSERT INTO daily_overlay (
           instrument_id, timestamp, open, high, low, close, volume, turnover,
@@ -896,22 +1036,23 @@ export class TdxLocalStore {
           is_new = excluded.is_new,
           volume_unit = excluded.volume_unit
       `);
-      for (let index = Number(this.maintenanceTask.nextInstrumentIndex) || 0; index < instruments.length; index += 1) {
+      if (this.dailyLaneFactory && instruments.length - cursor >= 16) {
+        const lanes = Array.from({length:this.dailyLaneCount}, (_,lane)=>this.dailyLaneFactory(lane));
+        this.dailyPrefetch = prefetchDailyPages(instruments,cursor,lanes,this.maintenanceAbortController.signal,this.dailyLaneFactory,tailReview);
+      }
+      for (let index = cursor; index < instruments.length; index += 1) {
         if (this.maintenanceTask.status !== "running") {
           const error = new Error("维护任务已暂停");
           error.name = "AbortError";
           throw error;
         }
         const instrument = instruments[index];
-        let lastKnownTimestamp = Math.max(
-          Number(instrument.lastTimestamp) || 0,
-          latestOverlayByInstrument.get(instrument.id) ?? 0,
-        );
+        const overlayTimestamp = latestOverlay.get(instrument.id, targetTimestamp, ...TDX_OVERLAY_SOURCES)?.timestamp ?? 0;
+        let lastKnownTimestamp = Math.max(Number(instrument.lastTimestamp) || 0, overlayTimestamp);
         let base = null;
         if (lastKnownTimestamp > targetTimestamp) {
           base = await this.readRecentBaseCandles(instrument, targetTimestamp - 14 * DAY_MS);
           const baseTimestamp = [...base.keys()].filter(timestamp => timestamp <= targetTimestamp).at(-1) ?? 0;
-          const overlayTimestamp = latestOverlayByInstrument.get(instrument.id) ?? 0;
           const correctedTimestamp = Math.max(overlayTimestamp, baseTimestamp);
           if (correctedTimestamp !== Number(instrument.lastTimestamp) || correctedTimestamp < lastKnownTimestamp) {
             instrument.lastTimestamp = correctedTimestamp;
@@ -924,26 +1065,26 @@ export class TdxLocalStore {
           Date.UTC(1990, 0, 1),
           targetTimestamp - (recentDays - 1) * DAY_MS,
         );
-        const scanStartTimestamp = Math.min(
+        const scanStartTimestamp = tailReview ? targetTimestamp : Math.min(
           Math.max(Date.UTC(1990, 0, 1), lastKnownTimestamp + DAY_MS),
           recentStartTimestamp,
         );
         this.maintenanceTask.message = `正在核对 ${instrument.id} 的完整日线并补齐缺失日期（${index + 1} / ${instruments.length}）。`;
-        await this.persistMaintenanceTask();
+        if (!index) await this.persistMaintenanceTask();
         const rows = [];
         let pageStart = 0;
         let previousOldestTimestamp = Number.POSITIVE_INFINITY;
         let reachedScanStart = false;
         for (let pageIndex = 0; pageIndex < 128; pageIndex += 1) {
-          const pageCount = pageStart ? 800 : 64;
-          const page = await this.fetchMaintenanceDailyBars(instrument.id, {
+          const pageCount = pageStart ? 800 : dailyFirstPageSize(instrument, tailReview);
+          const page = !pageStart && this.dailyPrefetch ? await this.dailyPrefetch.take(index) : await this.fetchMaintenanceDailyBars(instrument.id, {
             assetType: instrument.assetType,
             count: pageCount,
             ...(pageStart ? { start: pageStart } : {}),
           });
           rows.push(...page);
           this.maintenanceTask.progress.receivedRows += page.length;
-          if (page.length < pageCount || page.some((row) => Number(row?.timestamp) < scanStartTimestamp)) {
+          if (page.length < pageCount || page.some((row) => Number(row?.timestamp) < scanStartTimestamp || (tailReview && row.timestamp === targetTimestamp))) {
             reachedScanStart = true;
             break;
           }
@@ -955,7 +1096,10 @@ export class TdxLocalStore {
           pageStart += page.length;
         }
         if (!reachedScanStart) throw new Error(`通达信历史日线分页超过安全范围：${instrument.id}，请稍后重试`);
-        base = rows.length
+        const existingOverlay = readWindow(instrument.id, scanStartTimestamp, targetTimestamp);
+        const needBase = !tailReview || (rows.some(row=>row.timestamp === targetTimestamp) &&
+          !existingOverlay.has(targetTimestamp));
+        base = rows.length && needBase
           ? await this.readRecentBaseCandles(instrument, scanStartTimestamp)
           : new Map();
         if (this.maintenanceTask.status !== "running") {
@@ -966,6 +1110,8 @@ export class TdxLocalStore {
         const coverageBeforeWrite = { barCount: instrument.barCount, firstTimestamp: instrument.firstTimestamp, lastTimestamp: instrument.lastTimestamp };
         const progressBeforeWrite = { ...this.maintenanceTask.progress };
         const changedBeforeWrite = changed;
+        let targetSeen = false;
+        let conflict;
         overlayDb.exec("BEGIN IMMEDIATE");
         try {
           for (const row of rows) {
@@ -985,13 +1131,26 @@ export class TdxLocalStore {
               continue;
             }
             this.maintenanceTask.progress.acceptedRows += 1;
-            if (timestamp === targetTimestamp && this.maintenanceTask.progress.targetBars != null) {
-              this.maintenanceTask.progress.targetBars += 1;
+            if (timestamp === targetTimestamp) {
+              if (targetSeen) throw new Error(`${instrument.id} 通达信目标日日线重复，已停止写入`);
+              targetSeen = true;
+              if (this.maintenanceTask.progress.targetBars != null) this.maintenanceTask.progress.targetBars++;
             }
-            const key = `${instrument.id}:${timestamp}`;
-            const overlay = existingOverlay.get(key);
+            const overlay = existingOverlay.get(timestamp);
             const current = overlay ?? base.get(timestamp);
-            if (sameCandle(current, normalized)) {
+            // Online quantities can be rounded to whole lots. Do not replace
+            // precise official package data during routine incremental checks.
+            if (overlay && (this.maintenanceTask.automatic || this.maintenanceTask.scheduledReview || timestamp < targetTimestamp)) {
+              const decision = reviewDailyChange(overlay, normalized, instrument.assetType);
+              if (decision !== 'increase') {
+                if (decision !== 'same' && timestamp === targetTimestamp) {
+                  conflict = decision;
+                }
+                this.maintenanceTask.progress.unchangedBars++;
+                continue;
+              }
+            }
+            if ((!overlay && current) || sameCandle(current, normalized)) {
               this.maintenanceTask.progress.unchangedBars += 1;
               if (!overlay && timestamp > Number(instrument.lastTimestamp ?? 0)) {
                 instrument.lastTimestamp = timestamp;
@@ -1016,11 +1175,7 @@ export class TdxLocalStore {
               now(),
               isNew,
             );
-            existingOverlay.set(key, { ...normalized, instrument_id: instrument.id, is_new: isNew });
-            latestOverlayByInstrument.set(
-              instrument.id,
-              Math.max(latestOverlayByInstrument.get(instrument.id) ?? 0, timestamp),
-            );
+            existingOverlay.set(timestamp, { ...normalized, is_new: isNew });
             updateDailyCoverage(instrument, timestamp, !current);
             changed = true;
           }
@@ -1033,11 +1188,22 @@ export class TdxLocalStore {
           }
           throw error;
         }
-        this.maintenanceTask.nextInstrumentIndex = index + 1;
-        this.maintenanceTask.progress.processedInstruments = index + 1;
-        this.maintenanceTask.progress.processedDates = 1;
-        this.maintenanceTask.progress.totalDates = 1;
-        await this.persistMaintenanceTask();
+        // A stored row cannot stand in for a response during verification.
+        // Publish diagnostics only after the instrument transaction commits.
+        const currentTask = this.maintenanceTask;
+        if (currentTask.scheduledReview && !targetSeen && coverageBeforeWrite.lastTimestamp === targetTimestamp) {
+          currentTask.progress.unverifiedBars = (currentTask.progress.unverifiedBars ?? 0) + 1;
+          (currentTask.unverifiedIds ??= []).push(instrument.id);
+        }
+        if (conflict) {
+          currentTask.progress.reviewConflicts = (currentTask.progress.reviewConflicts ?? 0) + 1;
+          (currentTask.reviewItems ??= {})[instrument.id] = conflict;
+        }
+        currentTask.nextInstrumentIndex = index + 1;
+        currentTask.progress.processedInstruments = index + 1;
+        currentTask.progress.processedDates = 1;
+        currentTask.progress.totalDates = 1;
+        if ((index + 1) % 50 === 0) await this.persistMaintenanceTask();
       }
       if (instruments.length > 0 && Number(this.maintenanceTask.progress.receivedRows ?? 0) === 0) {
         this.maintenanceTask.nextInstrumentIndex = 0;
@@ -1050,11 +1216,33 @@ export class TdxLocalStore {
       }
       this.maintenanceTask.status = "completed";
       this.maintenanceTask.writeCompleted = true;
-      this.maintenanceTask.message = `每日完整日线更新完成：新增 ${this.maintenanceTask.progress.insertedBars.toLocaleString()} 根，校正 ${this.maintenanceTask.progress.correctedBars.toLocaleString()} 根。`;
+      const task = this.maintenanceTask;
+      task.resultVersion = manifest.datasetVersion;
+      const groups = new Map();
+      for (const instrument of instruments) {
+        const key = `${instrument.assetType}.${instrument.id.slice(-2)}`;
+        const group = groups.get(key) ?? { recent: 0, current: 0 };
+        if (instrument.lastTimestamp >= targetTimestamp - 7 * DAY_MS) group.recent++;
+        if (instrument.lastTimestamp === targetTimestamp) group.current++;
+        groups.set(key,group);
+      }
+      task.coverageByGroup = Object.fromEntries(groups);
+      const low = [...groups].filter(([,g]) => g.recent && (!g.current || (g.recent >= 20 && g.current < g.recent * 0.9)));
+      if (task.progress.targetBars && low.length) {
+        task.coverageWarning = `目标日覆盖不足：${low.map(([key,g])=>`${key} ${g.current}/${g.recent}`).join('、')}（近 7 天有记录的品种），请复查`;
+      } else delete task.coverageWarning;
+      if (task.progress.unverifiedBars) {
+        task.coverageWarning = `${task.coverageWarning ?? ''} 复核未收到 ${task.progress.unverifiedBars} 个已有目标日记录的有效响应，已保留原值。`.trim();
+      }
+      const reviewNote = task.progress.reviewConflicts ? ` ${task.progress.reviewConflicts} 个品种量价不一致，已保留原值待核。` : '';
+      task.message = `${task.scheduledReview ? '定时复核' : '每日完整日线更新'}完成：新增 ${task.progress.insertedBars.toLocaleString()} 根，校正 ${task.progress.correctedBars.toLocaleString()} 根。${reviewNote}${task.coverageWarning ?? ''}`;
       await this.persistMaintenanceTask();
     } catch (error) {
       try {
-        if (changed && manifest) await this.persistTdxMaintenanceManifest(manifest, TDX_REALTIME_SOURCE);
+        if (changed && manifest) {
+          await this.persistTdxMaintenanceManifest(manifest, TDX_REALTIME_SOURCE);
+          this.maintenanceTask.publishedCursor = {version: manifest.datasetVersion, index: this.maintenanceTask.nextInstrumentIndex};
+        }
       } catch (persistError) {
         error = persistError;
       }
@@ -1074,9 +1262,13 @@ export class TdxLocalStore {
           : String(this.maintenanceTask.error).includes("分页")
             ? "通达信日线读取未继续前进，任务已安全停止；请检查行情连接后继续维护。"
           : "A 股完整日线更新失败；已完成的品种和写入内容均已保留。";
+        this.maintenanceTask.invalidDailyResponse = error?.code === 'TDX_INVALID_DAILY_RESPONSE';
+        if (this.maintenanceTask.invalidDailyResponse) this.maintenanceTask.message = this.maintenanceTask.error;
         await this.persistMaintenanceTask();
       }
     } finally {
+      if (this.dailyPrefetch) await this.dailyPrefetch.stop();
+      this.dailyPrefetch = null;
       this.maintenanceAbortController = null;
       this.maintenanceRunning = false;
     }
@@ -1321,14 +1513,7 @@ export class TdxLocalStore {
       }
       changed = await this.reconcileMaintenanceCoverage(manifest, instruments) || changed;
       await this.migrateRealtimeVolumeUnits(manifest);
-      const existingRows = overlayDb.prepare(`
-        SELECT instrument_id, timestamp, open, high, low, close, volume, turnover, is_new, source
-        FROM daily_overlay
-        WHERE timestamp BETWEEN ? AND ? AND source IN (?, ?)
-      `).all(startTimestamp, endTimestamp, ...TDX_OVERLAY_SOURCES);
-      const existingOverlay = new Map(
-        existingRows.map((row) => [`${row.instrument_id}:${row.timestamp}`, row]),
-      );
+      const readWindow = prepareOverlayWindow(overlayDb, TDX_OVERLAY_SOURCES);
       const upsert = overlayDb.prepare(`
         INSERT INTO daily_overlay (
           instrument_id, timestamp, open, high, low, close, volume, turnover,
@@ -1381,6 +1566,7 @@ export class TdxLocalStore {
         }
 
         const base = await this.readRecentBaseCandles(instrument, startTimestamp);
+        const existingOverlay = readWindow(instrument.id, startTimestamp, endTimestamp);
         const byTimestamp = new Map();
         for (const row of rows) {
           const timestamp = Number(row?.timestamp);
@@ -1415,8 +1601,7 @@ export class TdxLocalStore {
               continue;
             }
             this.maintenanceTask.progress.acceptedRows += 1;
-            const key = `${instrument.id}:${timestamp}`;
-            const overlay = existingOverlay.get(key);
+            const overlay = existingOverlay.get(timestamp);
             const current = overlay ?? base.get(timestamp);
             if (sameCandle(current, normalized)) {
               this.maintenanceTask.progress.unchangedBars += 1;
@@ -1443,13 +1628,6 @@ export class TdxLocalStore {
               now(),
               isNew,
             );
-            existingOverlay.set(key, {
-              ...normalized,
-              instrument_id: instrument.id,
-              timestamp,
-              source: TDX_GAP_REPAIR_SOURCE,
-              is_new: isNew,
-            });
             updateDailyCoverage(instrument, timestamp, !current);
             changed = true;
           }
@@ -1653,17 +1831,19 @@ export class TdxLocalStore {
   async migrateRealtimeVolumeUnits(manifest) {
     if (!manifest) return 0;
     const overlayDb = this.ensureOverlayDb();
+    const legacy = overlayDb.prepare(`
+      SELECT instrument_id, timestamp, volume, turnover, close
+      FROM daily_overlay
+      WHERE source = ? AND volume IS NOT NULL
+        AND (volume_unit IS NULL OR volume_unit <> 'shares') LIMIT 512
+    `);
+    let rows = legacy.all(TDX_REALTIME_SOURCE);
+    if (!rows.length && manifest.realtimeVolumeMigration === 'asset-aware-v1' && manifest.realtimeVolumeUnit === 'shares') return 0;
     const instrumentTypes = new Map(
       (manifest.instruments ?? []).map((instrument) => [
         String(instrument.id).toUpperCase(), instrument.assetType,
       ]),
     );
-    const rows = overlayDb.prepare(`
-      SELECT instrument_id, timestamp, volume, turnover, close
-      FROM daily_overlay
-      WHERE source = ? AND volume IS NOT NULL
-        AND (volume_unit IS NULL OR volume_unit <> 'shares')
-    `).all(TDX_REALTIME_SOURCE);
     let changes = 0;
     overlayDb.exec("BEGIN IMMEDIATE");
     try {
@@ -1676,22 +1856,19 @@ export class TdxLocalStore {
         UPDATE daily_overlay SET volume_unit = 'shares'
         WHERE instrument_id = ? AND timestamp = ?
       `);
-      for (const row of rows) {
-        const instrumentId = String(row.instrument_id).toUpperCase();
-        const scale = volumeScaleForAsset(
-          instrumentTypes.get(instrumentId) ?? classifyTdxInstrument(instrumentId),
-        );
-        const rawVolume = Number(row.volume);
-        const close = Number(row.close);
-        const turnover = Number(row.turnover);
-        const ratio = Number.isFinite(turnover) && Number.isFinite(close) && rawVolume > 0
-          ? turnover / close / rawVolume
-          : Number.NaN;
-        const shouldConvert = scale !== 1 && ratio >= 50 && ratio <= 200;
-        const result = shouldConvert
-          ? updateVolume.run(rawVolume * scale, row.instrument_id, row.timestamp)
-          : markShares.run(row.instrument_id, row.timestamp);
-        changes += Number(result.changes ?? result.meta?.changes ?? 0);
+      while (rows.length) {
+        for (const row of rows) {
+          const instrumentId = String(row.instrument_id).toUpperCase();
+          const scale = volumeScaleForAsset(instrumentTypes.get(instrumentId) ?? classifyTdxInstrument(instrumentId));
+          const rawVolume = Number(row.volume);
+          const ratio = rawVolume > 0 ? row.turnover / row.close / rawVolume : Number.NaN;
+          const result = scale !== 1 && ratio >= 50 && ratio <= 200
+            ? updateVolume.run(rawVolume * scale, row.instrument_id, row.timestamp)
+            : markShares.run(row.instrument_id, row.timestamp);
+          if (!result.changes) throw new Error('成交量单位迁移未推进');
+          changes += Number(result.changes);
+        }
+        rows = legacy.all(TDX_REALTIME_SOURCE);
       }
       overlayDb.exec("COMMIT");
     } catch (error) {
@@ -1725,6 +1902,16 @@ export class TdxLocalStore {
       ).map((instrument) => [instrument.id, instrument]),
     );
     await this.migrateRealtimeVolumeUnits(manifest);
+    this.maintenanceAbortController = new AbortController();
+    const readDate = tushareReader({ instruments:[...instrumentMap.values()], dates:this.maintenanceTask.dates,
+      signal:this.maintenanceAbortController.signal, throttle:Math.min(this.tushareThrottleMs, 350),
+      repair:this.maintenanceTask.mode === 'repair', request:(api, params) => this.fetchTushareTradeDate(token, api, params),
+      progress: async (done,total) => {
+        this.maintenanceTask.nextInstrumentIndex = done;
+        this.maintenanceTask.message = `正在读取指数区间日线 ${done}/${total}`;
+        await this.persistMaintenanceTask();
+      },
+    });
     const firstDate = this.maintenanceTask.dates[this.maintenanceTask.nextDateIndex];
     const startTimestamp = firstDate ? timestampFromCompactDate(firstDate) : Date.now();
     const baseCache = new Map();
@@ -1750,7 +1937,8 @@ export class TdxLocalStore {
         turnover = excluded.turnover,
         source = excluded.source,
         imported_at = excluded.imported_at,
-        is_new = excluded.is_new
+        is_new = excluded.is_new,
+        volume_unit = excluded.volume_unit
     `);
     try {
       while (this.maintenanceTask.nextDateIndex < this.maintenanceTask.dates.length) {
@@ -1763,7 +1951,8 @@ export class TdxLocalStore {
         this.maintenanceTask.message = `正在读取 ${displayDate(tradeDate)} 全市场不复权日线。`;
         await this.persistMaintenanceTask();
         const startedAt = Date.now();
-        const normalized = await this.fetchTushareTradeDate(token, tradeDate);
+        const normalized = await readDate(tradeDate, this.maintenanceTask.nextDateIndex);
+        this.maintenanceAbortController.signal.throwIfAborted();
         this.maintenanceTask.progress.receivedRows += normalized.received;
         this.maintenanceTask.progress.invalidRows += normalized.invalid;
         let changed = false;
@@ -1851,6 +2040,7 @@ export class TdxLocalStore {
       this.maintenanceTask.message = this.maintenanceTask.mode === "incremental"
         ? `增量检查完成：新增 ${this.maintenanceTask.progress.insertedBars.toLocaleString()} 根，校正 ${this.maintenanceTask.progress.correctedBars.toLocaleString()} 根。`
         : `缺口回查完成：补入 ${this.maintenanceTask.progress.insertedBars.toLocaleString()} 根，校正 ${this.maintenanceTask.progress.correctedBars.toLocaleString()} 根。`;
+      if (!this.maintenanceTask.progress.receivedRows) this.maintenanceTask.message = '查询区间没有已确认的交易日，未写入行情。';
       await this.persistMaintenanceTask();
     } catch (error) {
       if (this.maintenanceTask?.status === "paused" || error?.name === "AbortError") {
@@ -1878,7 +2068,7 @@ export class TdxLocalStore {
   }
 
   async startCatalogRefresh() {
-    if (this.maintenanceTask?.kind === PACKAGE_TASK) this.assertPackageIdle();
+    if (this.maintenanceRunning || ['queued','running'].includes(this.maintenanceTask?.status)) throw new Error('请等待日线维护完成');
     if (["queued", "running"].includes(this.task?.status)) throw new Error("请等待日线初始化完成");
     if (this.catalogTask?.status === "running") return this.catalogTask;
     const manifest = await this.getManifest();
@@ -1903,10 +2093,6 @@ export class TdxLocalStore {
     await writeJsonAtomic(this.catalogFile, names);
     await writeJsonAtomic(this.manifestFile, manifest);
     this.manifestCache = manifest;
-    if (this.catalogTask) {
-      this.catalogTask.updatedAt = now();
-      await writeJsonAtomic(this.catalogTaskFile, this.catalogTask);
-    }
   }
 
   async runCatalogRefresh() {
@@ -1914,54 +2100,23 @@ export class TdxLocalStore {
     try {
       const manifest = await this.getManifest();
       if (!manifest) throw new Error("本机数据版本不存在");
-      const names = await this.loadCatalogNames();
-      const manifestIds = new Set(manifest.instruments.map((instrument) => instrument.id));
-      const batchSize = 120;
-      for (let offset = 0; offset < manifest.instruments.length; offset += batchSize) {
-        const batch = manifest.instruments.slice(offset, offset + batchSize);
-        const requested = new Map(batch.map((instrument) => {
-          const [code, exchange] = instrument.id.split(".");
-          const marketNumber = exchange === "SH" ? "1" : "0";
-          return [`${marketNumber}.${code}`, instrument.id];
-        }));
-        const secids = [...requested.keys()].join(",");
-        const endpoint = `https://82.push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12%2Cf13%2Cf14&secids=${encodeURIComponent(secids)}`;
-        let diff = [];
-        try {
-          const response = await fetch(endpoint, {
-            headers: { "user-agent": "KLine-Training-Camp/0.16 local-catalog" },
-            signal: AbortSignal.timeout(12000),
-          });
-          if (response.ok) {
-            const payload = await response.json();
-            diff = Array.isArray(payload?.data?.diff) ? payload.data.diff : [];
-          }
-        } catch {
-          diff = [];
-        }
-        for (const item of diff) {
-          const instrumentId = requested.get(`${Number(item.f13)}.${String(item.f12).padStart(6, "0")}`);
-          const name = String(item.f14 ?? "").trim();
-          if (instrumentId && name && name !== "-") names[instrumentId] = name;
-        }
-        this.catalogTask.processed = Math.min(manifest.instruments.length, offset + batch.length);
-        this.catalogTask.resolved = Object.keys(names).filter((id) => manifestIds.has(id)).length;
-        this.catalogTask.message = `已处理 ${this.catalogTask.processed.toLocaleString()} / ${manifest.instruments.length.toLocaleString()} 个代码。`;
-        this.catalogTask.updatedAt = now();
-        await writeJsonAtomic(this.catalogTaskFile, this.catalogTask);
-        await new Promise((resolve) => setTimeout(resolve, 80));
-      }
-      manifest.instruments = manifest.instruments.map((instrument) => ({
+      const { names, failed, verified, candidates } = await refreshNames(manifest.instruments, await this.loadCatalogNames(), this.fetcher);
+      if (!verified) throw new Error(`在线名称更新失败，保留本地名称。${failed.join('；')}`);
+      if (manifest !== await this.getManifest()) throw new Error('日线库已切换，请重新更新名称');
+      this.catalogTask.processed = manifest.instruments.length;
+      const next = { ...manifest, instruments: manifest.instruments.map((instrument) => ({
         ...instrument,
         name: names[instrument.id] ?? instrument.name,
         nameResolved: Boolean(names[instrument.id]),
-      }));
-      manifest.catalogSource = "eastmoney-quote-directory";
-      manifest.catalogUpdatedAt = now();
-      this.catalogTask.status = "completed";
-      this.catalogTask.resolved = manifest.instruments.filter((instrument) => instrument.nameResolved).length;
-      this.catalogTask.message = `名称目录更新完成：已匹配 ${this.catalogTask.resolved.toLocaleString()} / ${manifest.instruments.length.toLocaleString()} 个品种。`;
-      await this.persistCatalogState(names, manifest);
+      })), catalogSource: 'cninfo-sse-szse-cache', catalogUpdatedAt: now() };
+      const scope = normalizeCnAssets(manifest.assets);
+      this.catalogTask.candidates = candidates.filter(i=>scope.includes(i.assetType) && classifyTdxInstrument(i.id)===i.assetType);
+      this.catalogTask.resolved = next.instruments.filter((instrument) => instrument.nameResolved).length;
+      this.catalogTask.message = `本次在线核对 ${verified.toLocaleString()} 个，未覆盖的保留本地名称。${failed.length ? '部分来源不可用：' + failed.join('；') : ''}`;
+      await this.persistCatalogState(names, next);
+      const completed = {...this.catalogTask, status: 'completed', updatedAt: now()};
+      await writeJsonAtomic(this.catalogTaskFile, completed);
+      this.catalogTask = completed;
     } catch (error) {
       if (!this.catalogTask) return;
       this.catalogTask.status = "failed";
@@ -2102,16 +2257,16 @@ export class TdxLocalStore {
         this.maintenanceTask = null;
         await rm(this.maintenanceTaskFile, { force: true }).catch(() => {});
       }
-      this.task.status = "completed";
-      this.task.stage = "completed";
-      this.task.message = `初始化完成：${manifest.instruments.length.toLocaleString()} 个品种，日线可直接训练，周线按需生成。`;
-      await this.persistTask(true);
+      const completed = { ...this.task, status: 'completed', stage: 'completed', updatedAt: now(),
+        message: `初始化完成：${manifest.instruments.length.toLocaleString()} 个品种，日线可直接训练，周线按需生成。` };
+      await writeJsonAtomic(this.taskFile, completed);
       if (manifest.includeCorporateActions === true) {
         await this.startCorporateActions();
       } else if (this.corporateActions.state.enabled) {
         this.corporateActions.state.enabled = false;
         this.corporateActions.save();
       }
+      Object.assign(this.task, completed);
       if (this.autoRefreshCatalog) await this.startCatalogRefresh();
     } catch (error) {
       if (this.task?.status === "paused" || error?.name === "AbortError") {
@@ -2235,9 +2390,11 @@ export class TdxLocalStore {
     const seen = new Set();
     const startTimestamp = this.historyCutoff(plan);
     const daily = plan.incrementalSource === "tdx-package";
-    const target = daily ? timestampFromCompactDate(task.dates?.[0] ?? latestClosedCnDate(this.nowProvider, "compact")) : undefined;
-    // The same ZIP can produce different closed bars before and after 15:00.
-    const version = daily ? createHash("sha256") : null;
+    const closed = Date.parse(latestClosedCnDate(this.nowProvider));
+    const target = daily && task.dates?.[0] ? Math.min(closed, timestampFromCompactDate(task.dates[0])) : closed;
+    if (!Number.isFinite(target)) throw Error('无效的日线截止日期');
+    // Initialization must obey the same publication cutoff as incremental updates.
+    const version = createHash("sha256");
     const directories = new Set();
 
     for (const entry of entries) {
@@ -2259,14 +2416,14 @@ export class TdxLocalStore {
       if (data.length !== entry.uncompressedSize || data.length % TDX_DAY_RECORD_SIZE || crc32(data) !== entry.crc32) {
         throw new Error(`${instrumentId} 的日线文件校验失败`);
       }
-      const bars = parseTdxDayBuffer(data, { startTimestamp, endTimestamp: target, includeOffset: true });
+      const bars = parseTdxDayBuffer(data, { instrumentId, startTimestamp, endTimestamp: target, includeOffset: true });
       if (bars.length) {
         const compact = Buffer.allocUnsafe(bars.length * TDX_DAY_RECORD_SIZE);
         for (let i = 0; i < bars.length; i++) {
           const offset = bars[i].offset;
           data.copy(compact, i * TDX_DAY_RECORD_SIZE, offset, offset + TDX_DAY_RECORD_SIZE);
         }
-        version?.update(instrumentId).update(compact);
+        version.update(instrumentId).update(compact);
         await writeFile(file, compact);
         instruments.push({
           id: instrumentId,
@@ -2276,7 +2433,7 @@ export class TdxLocalStore {
           market: "CN",
           exchange,
           timezone: "Asia/Shanghai",
-          pricePrecision: 2,
+          pricePrecision: usesFundTicks(instrumentId) ? 3 : 2,
           assetType,
           relativePath: path.relative(this.root, file).replaceAll("\\", "/"),
           barCount: bars.length,
@@ -2312,7 +2469,7 @@ export class TdxLocalStore {
       keepRawPackage: plan.keepRawPackage,
       packageSlot: slot,
       sourceUrl: this.sourceUrl,
-      datasetVersion: `tdx-${(version?.digest("hex") ?? checksum).slice(0, 16)}`,
+      datasetVersion: `tdx-${version.digest("hex").slice(0, 16)}`,
       checksum,
       createdAt: now(),
       historyRange: plan.historyRange,
@@ -2327,21 +2484,9 @@ export class TdxLocalStore {
     return Date.UTC(this.nowProvider().getUTCFullYear() - years, 0, 1);
   }
 
-  async getInstruments() {
-    const instruments = (await this.getManifest())?.instruments ?? [];
-    return instruments.map((instrument) => ({
-      ...instrument,
-      timeframes: instrument.timeframes?.length ? instrument.timeframes : ["1d", "1w", "1mo"],
-    }));
-  }
+}
 
-  async getLatestClosedTradeDate() {
-    // TDX does not expose a calendar endpoint. Weekends are skipped here;
-    // a holiday simply produces an empty daily-maintenance response.
-    return latestClosedCnDate(this.nowProvider);
-  }
-
-  async getCoverage({ offset = 0, limit = 100, query = "" } = {}) {
+async function getCoverage({ offset = 0, limit = 100, query = "" } = {}) {
     const manifest = await this.getManifest();
     if (!manifest) return {
       coverage: [],
@@ -2380,7 +2525,9 @@ export class TdxLocalStore {
         firstTimestamp: instrument.firstTimestamp,
         lastTimestamp: instrument.lastTimestamp,
         adjustmentType: "none",
-        source: tdxDatasetSource(manifest.maintenanceSource, manifest.incrementalSource),
+        source: manifest.seriesSource ?? tdxDatasetSource(manifest.maintenanceSource, manifest.incrementalSource),
+        ...(instrument.qualityHold ? {qualityHold:instrument.qualityHold} : {}),
+        ...(timeframe !== '1d' ? {estimatedCount:true} : {}),
         datasetVersion: manifest.datasetVersion,
       });
     }
@@ -2399,6 +2546,7 @@ export class TdxLocalStore {
     };
   }
 
+export class TdxLocalStore extends TdxMaintenanceStore {
   async getCandles(instrumentId, timeframe = "1d") {
     if (!["1d", "1w", "1mo"].includes(timeframe)) return null;
     const manifest = await this.getManifest();
@@ -2406,7 +2554,7 @@ export class TdxLocalStore {
     if (!instrument) return null;
     const target = path.resolve(this.root, instrument.relativePath);
     if (!target.startsWith(this.root) || !(await exists(target))) return null;
-    const daily = parseTdxDayBuffer(await readFile(target));
+    const daily = parseTdxDayBuffer(await readFile(target), { instrumentId });
     const overlaySources = overlaySourcesForManifest(manifest);
     const overlays = (await exists(this.overlayDbFile))
       ? this.ensureOverlayDb().prepare(`
@@ -2479,8 +2627,14 @@ export class TdxLocalStore {
       } finally {
         await handle.close();
       }
-      const merged = new Map(parseTdxDayBuffer(buffer).map((bar) => [bar.timestamp, bar]));
       const afterTimestamp = Number(entryAfter?.[instrument.id]);
+      let archive = parseTdxDayBuffer(buffer, { instrumentId: instrument.id });
+      // A later tail bar is not proof that it is the FIRST session after entry.
+      if (info.size > byteLength && Number.isFinite(afterTimestamp) &&
+          (!archive.length || afterTimestamp < archive[0].timestamp)) {
+        archive = parseTdxDayBuffer(await readFile(target), { instrumentId: instrument.id });
+      }
+      const merged = new Map(archive.map((bar) => [bar.timestamp, bar]));
       if (overlayDbAvailable) {
         const overlays = Number.isFinite(afterTimestamp)
           ? this.ensureOverlayDb().prepare(`
@@ -2503,18 +2657,10 @@ export class TdxLocalStore {
           });
         }
       }
-      let sorted = [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
-      let entry = Number.isFinite(afterTimestamp)
+      const sorted = [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
+      const entry = Number.isFinite(afterTimestamp)
         ? sorted.find((bar) => bar.timestamp > afterTimestamp)
         : undefined;
-      if (Number.isFinite(afterTimestamp) && !entry) {
-        // The fast path reads recent records only.  Fall back to the complete
-        // file when a very old watch record needs its first later session.
-        const complete = new Map(parseTdxDayBuffer(await readFile(target)).map((bar) => [bar.timestamp, bar]));
-        for (const [timestamp, bar] of merged) complete.set(timestamp, bar);
-        sorted = [...complete.values()].sort((left, right) => left.timestamp - right.timestamp);
-        entry = sorted.find((bar) => bar.timestamp > afterTimestamp);
-      }
       const latest = sorted.at(-1);
       const previous = sorted.at(-2);
       if (latest) {
@@ -2617,58 +2763,119 @@ export class TdxLocalStore {
     };
   }
 
-  async scanLatest({ presets = [], filters = {}, limit = 100, sort = "turnover", lookbackDays = 1 } = {}) {
+  async scanDayTail(instrument, records, cache) {
+    const target = path.resolve(this.root, instrument.relativePath);
+    if (!target.startsWith(path.resolve(this.root) + path.sep)) return null;
+    const saved = cache.data.get(target);
+    if (saved) return saved;
+    let handle;
+    try {
+      handle = await open(target, 'r');
+      const {size} = await handle.stat();
+      const bytes = Math.min(records, Math.floor(size / TDX_DAY_RECORD_SIZE)) * TDX_DAY_RECORD_SIZE;
+      if (!bytes) return null;
+      const buffer = Buffer.allocUnsafe(bytes);
+      const {bytesRead} = await handle.read(buffer,0,bytes,size-bytes);
+      if (bytesRead !== bytes) throw new Error(`${instrument.id} 日线文件读取不完整，请稍后重试`);
+      if (cache.bytes + bytes <= 80 * 1024 * 1024) {
+        cache.data.set(target,buffer);
+        cache.bytes += bytes;
+      }
+      return buffer;
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    } finally { await handle?.close(); }
+  }
+
+  async readScanWindow(options) {
+    const file = await exists(this.overlayDbFile) ? this.overlayDbFile : null;
+    return withScanOverlay(file, overlaySourcesForManifest(options.manifest), scanOverlay => this.scanWindow({...options, scanOverlay}));
+  }
+
+  scanLoader(manifest, records, scanOverlay, latestTimestamp) {
+    const version = `${manifest.datasetVersion}:${records}`;
+    if (this.scanCache?.version !== version || this.scanCache.manifest !== manifest || this.scanCache.until < Date.now()) {
+      this.scanCache = {manifest,version,data:new Map(),bytes:0,until:Date.now()+300000};
+    }
+    const cache = this.scanCache;
+    return async batch => Promise.all(batch.map(async instrument => {
+      const buffer = await this.scanDayTail(instrument,records,cache);
+      if (!buffer) return null;
+      const merged = new Map(parseTdxDayBuffer(buffer, { instrumentId: instrument.id }).map((bar) => [bar.timestamp, bar]));
+      if (scanOverlay) {
+        for (const [timestamp, open, high, low, close, volume, turnover] of scanOverlay(instrument.id, latestTimestamp, records)) {
+          merged.set(timestamp, { timestamp, open, high, low, close, volume, turnover });
+        }
+      }
+      return [...merged.values()].sort((left, right) => left.timestamp - right.timestamp).slice(-records);
+    }));
+  }
+}
+
+async function scanLatest({ presets = [], filters = {}, limit = 100, sort = 'turnover', lookbackDays = 1, exchangeView = false } = {}) {
     lookbackDays = normalizeLiveScanLookbackDays(lookbackDays);
     const manifest = await this.getManifest();
     if (!manifest) throw new Error("请先完成 A 股全市场日线初始化");
-    const stocks = manifest.instruments.filter((instrument) => instrument.assetType === "stock");
+    const stocks = manifest.instruments.filter((instrument) => instrument.assetType === 'stock' && (!instrument.state || instrument.state === 'listed') && !/^899\d{3}\.BJ$/.test(instrument.id));
     const latestTimestamp = stocks.reduce(
       (maximum, instrument) => Math.max(maximum, Number(instrument.lastTimestamp) || 0),
       0,
     );
-    const overlaySources = overlaySourcesForManifest(manifest);
-    const overlayRows = (await exists(this.overlayDbFile))
-      ? this.ensureOverlayDb().prepare(`SELECT instrument_id, timestamp, open, high, low, close, volume, turnover
-          FROM daily_overlay WHERE timestamp >= ? AND source IN (${overlaySources.map(() => "?").join(", ")}) ORDER BY instrument_id, timestamp`)
-        .all(latestTimestamp - (420 + (lookbackDays - 1) * 3) * DAY_MS, ...overlaySources)
-      : [];
-    const overlays = new Map();
-    for (const row of overlayRows) {
-      const list = overlays.get(row.instrument_id) ?? [];
-      list.push({
-        timestamp: Number(row.timestamp), open: Number(row.open), high: Number(row.high),
-        low: Number(row.low), close: Number(row.close), volume: row.volume == null ? null : Number(row.volume),
-        turnover: row.turnover == null ? null : Number(row.turnover),
-      });
-      overlays.set(row.instrument_id, list);
+    const clock = shanghaiClock(this.nowProvider ? +this.nowProvider() : Date.now());
+    const today = Date.parse(clock.day + 'T00:00:00Z');
+    let quotes = null;
+    let coverage = '沪深北 · 本地正式日线';
+    if (exchangeView && clock.weekday % 6 && clock.minutes >= 570 && latestTimestamp < today) {
+      const ids = stocks.filter(i=>i.lastTimestamp === latestTimestamp).map(i=>i.id);
+      quotes = await this.observations.get(ids,45000);
+      const counts = ['SH','SZ','BJ'].map(m=>[...quotes.keys()].filter(id=>id.endsWith('.'+m)).length);
+      if (!counts[0]) {
+        const backup = await shStocks().catch(()=>new Map());
+        for (const id of ids) if (backup.has(id)) { quotes.set(id,backup.get(id)); counts[0]++; }
+      }
+      if (!quotes.size) throw new Error('暂无可核验日期的当日快照，请改用正式日线');
+      coverage = `快照 ${quotes.size}/${ids.length}（沪 ${counts[0]}、深 ${counts[1]}、北 ${counts[2]}）${quotes.size<ids.length ? ' · 部分覆盖' : ''}`;
     }
+    if (quotes && clock.minutes === 780) coverage += ' · 复市首分钟，部分报价可能仍为午间值';
+    const viewDate = quotes ? today : latestTimestamp;
+    return this.readScanWindow({manifest, stocks, quotes, coverage, latestTimestamp, viewDate,
+      presets, filters, limit, sort, lookbackDays});
+  }
+
+async function scanWindow({scanOverlay, manifest, stocks, quotes, coverage, latestTimestamp, viewDate,
+    presets, filters, limit, sort, lookbackDays}) {
+    const records = scanHistoryLength(presets, lookbackDays);
+    const loadBatch = this.scanLoader(manifest, records, scanOverlay, latestTimestamp);
+    let evaluated = 0;
     const matches = [];
     const tradingDates = new Set();
-    for (const instrument of stocks) {
-      if (Number(instrument.lastTimestamp) < latestTimestamp - 3 * DAY_MS) continue;
-      const target = path.resolve(this.root, instrument.relativePath);
-      if (!target.startsWith(this.root) || !(await exists(target))) continue;
-      const info = await stat(target);
-      const recordCount = Math.min(340 + lookbackDays - 1, Math.trunc(info.size / TDX_DAY_RECORD_SIZE));
-      if (!recordCount) continue;
-      const byteLength = recordCount * TDX_DAY_RECORD_SIZE;
-      const buffer = Buffer.allocUnsafe(byteLength);
-      const handle = await open(target, "r");
-      try {
-        await handle.read(buffer, 0, byteLength, Math.max(0, info.size - byteLength));
-      } finally {
-        await handle.close();
-      }
-      const merged = new Map(parseTdxDayBuffer(buffer).map((bar) => [bar.timestamp, bar]));
-      for (const overlay of overlays.get(instrument.id) ?? []) merged.set(overlay.timestamp, overlay);
-      const candles = [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
+    const eligible = stocks.filter(i => (!quotes || quotes.has(i.id)) && Number(i.lastTimestamp) >= latestTimestamp - 3 * DAY_MS);
+    let incompatible = 0, verifiedDividends = 0;
+    let referenceBudget;
+    for (let offset=0; offset<eligible.length; offset+=8) {
+      const batch = eligible.slice(offset,offset+8);
+      const series = await loadBatch(batch);
+      for (const [index,instrument] of batch.entries()) {
+      const candles = series[index];
+      if (!candles) continue;
       const scanFilters = filters.excludeLimitUp
         ? { ...filters, limitUpRatio: cnPriceLimitRatio(instrument.id), priceTick: 0.01 }
         : filters;
       if (candles.at(-1)?.timestamp !== latestTimestamp) continue;
+      if (quotes) {
+        let q = quotes.get(instrument.id);
+        if (this.references && snapshotJoin(candles.at(-1),q)==='reference') {
+          referenceBudget ??= AbortSignal.timeout(4000);
+          q = await this.references.verify(candles.at(-1),q,referenceBudget);
+        }
+        if (!mergeSnapshot(candles,q)) { incompatible++; continue; }
+        if (q.cashDividend) verifiedDividends++;
+      }
+      evaluated++;
       for (const candle of candles) tradingDates.add(candle.timestamp);
       const match = screenRecentCandles(candles, presets, scanFilters, lookbackDays);
-      if (!match || match.timestamp !== latestTimestamp) continue;
+      if (!match || match.timestamp !== viewDate) continue;
       matches.push({
         instrumentId: instrument.id,
         symbol: instrument.symbol,
@@ -2677,19 +2884,26 @@ export class TdxLocalStore {
         ...match,
       });
     }
+    }
+
+    if (verifiedDividends) coverage += ` · 已核现金除息 ${verifiedDividends} 只`;
+    if (incompatible) coverage += ` · 昨收或日期不符 ${incompatible} 只`;
+    if (quotes && !evaluated) throw new Error('当日快照无法与本地上一交易日衔接，请先补齐已收盘日线或使用正式日线筛选');
     const results = restrictMatchesToMarketDays(matches, tradingDates, lookbackDays);
     const sortKey = sort === "change" ? "changePct" : sort === "volume" ? "averageVolume" : "averageTurnover";
     results.sort((left, right) => Number(right[sortKey]) - Number(left[sortKey]));
     const resultLimit = Number(limit);
     return {
       market: "CN",
-      latestTimestamp,
+      latestTimestamp: viewDate,
       lookbackDays,
-      scannedCount: stocks.length,
+      scannedCount: evaluated,
+      universeCount: stocks.length,
+      snapshotCount: quotes?.size ?? 0,
+      coverage,
       matchedCount: results.length,
       results: resultLimit === 0
         ? results
         : results.slice(0, Math.min(500, Math.max(1, resultLimit || 100))),
     };
-  }
 }

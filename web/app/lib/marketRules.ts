@@ -131,7 +131,7 @@ export const CN_UNSUPPORTED_RULES_V1: MarketRuleProfile = Object.freeze({
 
 const MAINBOARD_SYMBOL = /^(?:60[0135]\d{3}\.SH|00[0123]\d{3}\.SZ)$/;
 const STAR_MARKET_SYMBOL = /^(?:688|689)\d{3}\.SH$/;
-const CHINEXT_SYMBOL = /^(?:300|301)\d{3}\.SZ$/;
+const CHINEXT_SYMBOL = /^(?:300|301|302)\d{3}\.SZ$/;
 const BEIJING_SYMBOL = /^[489]\d{5}\.BJ$/;
 
 export const CN_STAR_MARKET_RULES_V1: MarketRuleProfile = Object.freeze({

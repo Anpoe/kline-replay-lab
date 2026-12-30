@@ -16,8 +16,9 @@ import {
   dateTimestamp,
   normalizeBaoStockCatalog,
   normalizeBaoStockRows,
+  normalizeBaoStockRaw,
 } from "./baostock.mjs";
-import { screenRecentCandles } from "./pattern-scan.mjs";
+import { scanHistoryLength, screenRecentCandles } from "./pattern-scan.mjs";
 import { normalizeLiveScanLookbackDays, restrictMatchesToMarketDays } from "../app/lib/liveScanLookback.mjs";
 import { writeJsonAtomic } from "./atomic-json.mjs";
 import { CN_ASSET_TYPES, DEFAULT_CN_ASSETS, filterCnInstruments, normalizeCnAssets } from "./cn-asset-scope.mjs";
@@ -45,8 +46,17 @@ function dateOffset(value, days) {
   return Number.isFinite(timestamp) ? dateText(timestamp + days * DAY_MS) : "";
 }
 
-function todayText(nowProvider) {
-  return dateText(nowProvider().getTime());
+function checkedHistory(rows, instrument, endDate) {
+  const options={instrumentId:instrument.id, through:Date.parse(endDate)};
+  // Index levels are not individual equities and have no share adjustment.
+  // BaoStock reports flag 3 even when the index request uses flag 2.
+  if (instrument.assetType === 'index' && rows.length && rows.every(r=>String(r.adjustflag)==='3')) {
+    return normalizeBaoStockRaw(rows,options);
+  }
+  if (instrument.assetType === 'fund' && rows.length && rows.every(r=>String(r.adjustflag)==='3')) {
+    return {candles:[],report:{received:rows.length,accepted:0,invalid:rows.length,duplicates:0,missingAdjustment:true}};
+  }
+  return normalizeBaoStockRows(rows,options);
 }
 
 function historyConcurrency(value) {
@@ -56,7 +66,7 @@ function historyConcurrency(value) {
 }
 
 function sameValue(left, right) {
-  if (left == null && right == null) return true;
+  if (left == null || right == null) return left == null && right == null;
   return Number.isFinite(Number(left)) && Number.isFinite(Number(right))
     && Math.abs(Number(left) - Number(right)) < 0.000001;
 }
@@ -188,6 +198,7 @@ export class BaoStockLocalStore {
 
   ensureDb() {
     if (this.db) return this.db;
+    this.scanTail = null;
     this.db = new DatabaseSync(this.dbFile);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -509,7 +520,12 @@ export class BaoStockLocalStore {
     }
   }
 
-  readDaily(instrumentId, startTimestamp = Number.NEGATIVE_INFINITY) {
+  readDaily(instrumentId, startTimestamp = Number.NEGATIVE_INFINITY, tail) {
+    if (tail) {
+      this.scanTail ??= this.ensureDb().prepare(`SELECT timestamp,open,high,low,close,volume,turnover FROM candles
+        WHERE instrument_id=? AND adjustment_type=? AND timestamp<=? ORDER BY timestamp DESC LIMIT ?`);
+      return this.scanTail.all(instrumentId, BAOSTOCK_ADJUSTMENT_TYPE, tail.end, tail.count).reverse();
+    }
     const query = Number.isFinite(startTimestamp)
       ? `SELECT timestamp, open, high, low, close, volume, turnover
         FROM candles WHERE instrument_id = ? AND adjustment_type = ? AND timestamp >= ?
@@ -552,7 +568,7 @@ export class BaoStockLocalStore {
       for (const candle of candles) {
         const current = select.get(instrumentId, candle.timestamp, BAOSTOCK_ADJUSTMENT_TYPE);
         if (!current) inserted += 1;
-        else if (sameCandle(current, candle)) unchanged += 1;
+        else if (sameCandle(current, candle)) { unchanged += 1; continue; }
         else corrected += 1;
         upsert.run(
           instrumentId,
@@ -599,15 +615,16 @@ export class BaoStockLocalStore {
   }
 
   async downloadInstrument(manifest, instrument, plan) {
+    const endDate = latestClosedCnDate(this.nowProvider);
     const rows = await this.client.queryHistory({
       code: instrument.baostockCode ?? baoStockCodeFromInstrumentId(instrument.id),
       startDate: this.historyStartDate(instrument, plan.historyRange),
-      endDate: todayText(this.nowProvider),
+      endDate,
       frequency: "d",
       adjustflag: BAOSTOCK_ADJUSTFLAG,
     });
     this.assertRunning();
-    const normalized = normalizeBaoStockRows(rows);
+    const normalized = checkedHistory(rows, instrument, endDate);
     const stats = this.writeDaily(instrument.id, normalized.candles);
     this.updateInstrumentMetadata(manifest, instrument);
     return { report: normalized.report, stats, hasData: normalized.candles.length > 0 };
@@ -659,6 +676,7 @@ export class BaoStockLocalStore {
           this.task.progress.insertedBars += result.stats.inserted;
           this.task.progress.correctedBars += result.stats.corrected;
           this.task.progress.unchangedBars += result.stats.unchanged;
+          if (result.report.missingAdjustment) this.task.progress.missingAdjustment = (this.task.progress.missingAdjustment ?? 0) + 1;
           if (!result.hasData) this.task.progress.skippedInstruments += 1;
         }
         this.task.progress.processedFiles = batchEnd;
@@ -677,7 +695,8 @@ export class BaoStockLocalStore {
       await this.persistManifest(manifest);
       this.task.status = "completed";
       this.task.stage = "completed";
-      this.task.message = `BaoStock 初始化完成：已处理 ${instruments.length.toLocaleString()} 个品种，训练统一使用前复权价格。`;
+      this.task.message = `BaoStock 初始化完成：已处理 ${instruments.length.toLocaleString()} 个品种，股票使用前复权，指数使用指数点位。` +
+        (this.task.progress.missingAdjustment ? ` ${this.task.progress.missingAdjustment} 个基金未提供前复权，已跳过。` : '');
       await this.persistTask(true);
     } catch (error) {
       if (this.task?.status === "paused" || error?.name === "AbortError") {
@@ -909,13 +928,16 @@ export class BaoStockLocalStore {
     const latestTimestamp = stocks.reduce((maximum, instrument) => Math.max(maximum, Number(instrument.lastTimestamp) || 0), 0);
     const matches = [];
     const tradingDates = new Set();
+    const count = scanHistoryLength(presets, lookbackDays);
+    let evaluated = 0;
     for (const instrument of stocks) {
       if (Number(instrument.lastTimestamp) < latestTimestamp - 3 * DAY_MS) continue;
-      const candles = this.readDaily(instrument.id, latestTimestamp - (420 + (lookbackDays - 1) * 3) * DAY_MS);
+      const candles = this.readDaily(instrument.id, undefined, {end:latestTimestamp, count});
       const scanFilters = filters.excludeLimitUp
         ? { ...filters, limitUpRatio: cnPriceLimitRatio(instrument.id), priceTick: 0.01 }
         : filters;
       if (candles.at(-1)?.timestamp !== latestTimestamp) continue;
+      evaluated++;
       for (const candle of candles) tradingDates.add(candle.timestamp);
       const match = screenRecentCandles(candles, presets, scanFilters, lookbackDays);
       if (!match || match.timestamp !== latestTimestamp) continue;
@@ -929,7 +951,9 @@ export class BaoStockLocalStore {
       market: "CN",
       latestTimestamp,
       lookbackDays,
-      scannedCount: stocks.length,
+      scannedCount: evaluated,
+      universeCount: stocks.length,
+      coverage: 'BaoStock · 本地前复权日线（不叠加未复权快照）',
       matchedCount: results.length,
       results: resultLimit === 0
         ? results
@@ -1039,6 +1063,35 @@ export class BaoStockLocalStore {
     return this.maintenanceTask;
   }
 
+  async reconcileAdjustment(instrument, window, startDate, endDate) {
+    // A new ex-date can change every older qfq price. Never splice a rebased
+    // tail onto a prefix that was outside the rolling maintenance window.
+    if (instrument.assetType === 'index' || !window.candles.length) return window;
+    const first = Number(instrument.firstTimestamp);
+    if (!(first > 0 && first < Date.parse(startDate))) return window;
+    const overlap = this.readDaily(instrument.id, Date.parse(startDate));
+    const old = new Map(overlap.map(b => [b.timestamp, b]));
+    const changed = window.candles.some(b => {
+      const prior = old.get(b.timestamp);
+      return prior && ['open','high','low','close'].some(key => prior[key] !== b[key]);
+    });
+    const anchored = window.candles.some(b => b.timestamp === instrument.lastTimestamp && old.has(b.timestamp));
+    if (!changed && (anchored || window.candles.at(-1).timestamp <= instrument.lastTimestamp)) return window;
+    const rows = await this.client.queryHistory({
+      code: instrument.baostockCode ?? baoStockCodeFromInstrumentId(instrument.id),
+      startDate: dateText(first), endDate, frequency: 'd', adjustflag: BAOSTOCK_ADJUSTFLAG,
+    });
+    if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
+    const full = checkedHistory(rows, instrument, endDate);
+    const byDate = new Map(full.candles.map(b => [b.timestamp,b]));
+    if (full.report.invalid || full.report.duplicates || full.candles[0]?.timestamp !== first ||
+        this.readDaily(instrument.id).some(b => !byDate.has(b.timestamp)) ||
+        window.candles.some(b => !byDate.has(b.timestamp) || !sameCandle(byDate.get(b.timestamp),b))) {
+      throw new Error(`${instrument.id} 前复权基准变动，完整历史未通过核对，已保留原序列`);
+    }
+    return full;
+  }
+
   async runCnMaintenance() {
     if (this.maintenanceRunning || !this.maintenanceTask || !["queued", "running"].includes(this.maintenanceTask.status)) return;
     this.maintenanceRunning = true;
@@ -1052,7 +1105,14 @@ export class BaoStockLocalStore {
       );
       const latestClosedDate = await this.getLatestClosedTradeDate();
       const endDate = latestClosedDate ?? latestClosedCnDate(this.nowProvider);
-      const startDate = dateOffset(endDate, -(this.maintenanceTask.repairDays - 1));
+      const windowStart = dateOffset(endDate, -(this.maintenanceTask.repairDays - 1));
+      const target = Date.parse(endDate);
+      if (this.maintenanceTask.targetDate && this.maintenanceTask.targetDate !== endDate) {
+        this.maintenanceTask.nextInstrumentIndex = 0;
+        this.maintenanceTask.nextDateIndex = 0;
+      }
+      delete this.maintenanceTask.coverageWarning;
+      this.maintenanceTask.targetDate = endDate;
       for (let index = Number(this.maintenanceTask.nextInstrumentIndex) || 0; index < instruments.length; index += 1) {
         if (this.maintenanceTask.status !== "running") {
           const error = new Error("BaoStock 维护任务已暂停");
@@ -1061,7 +1121,12 @@ export class BaoStockLocalStore {
         }
         const instrument = instruments[index];
         this.maintenanceTask.message = `正在回查 ${instrument.id} 的 BaoStock 前复权日线（${index + 1} / ${instruments.length}）。`;
+        const recovering = this.maintenanceTask.pendingManifestId === instrument.id;
+        this.maintenanceTask.pendingManifestId = instrument.id;
         await this.persistMaintenanceTask();
+        // Keep a rolling overlap, but never skip an older gap after a long absence.
+        const last = Number(instrument.lastTimestamp);
+        const startDate = last > 0 && last < Date.parse(windowStart) ? dateText(last) : windowStart;
         if (startDate <= endDate) {
           const rows = await this.client.queryHistory({
             code: instrument.baostockCode ?? baoStockCodeFromInstrumentId(instrument.id),
@@ -1070,9 +1135,18 @@ export class BaoStockLocalStore {
             frequency: "d",
             adjustflag: BAOSTOCK_ADJUSTFLAG,
           });
-          const normalized = normalizeBaoStockRows(rows);
+          if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
+          const window = checkedHistory(rows, instrument, endDate);
+          const normalized = await this.reconcileAdjustment(instrument, window, startDate, endDate);
+          if (this.maintenanceTask.status !== 'running') throw new DOMException('维护已暂停','AbortError');
+          if (normalized.report.missingAdjustment) this.maintenanceTask.progress.missingAdjustment = (this.maintenanceTask.progress.missingAdjustment ?? 0) + 1;
           const stats = this.writeDaily(instrument.id, normalized.candles);
-          this.updateInstrumentMetadata(manifest, instrument);
+          if (stats.inserted || stats.corrected || !instrument.barCount || recovering ||
+              normalized.candles.at(-1)?.timestamp > instrument.lastTimestamp) {
+            this.updateInstrumentMetadata(manifest, instrument);
+            manifest.datasetVersion = `baostock-${Date.now()}`;
+            await this.persistManifest(manifest);
+          }
           this.maintenanceTask.progress.receivedRows += normalized.report.received;
           this.maintenanceTask.progress.acceptedRows += normalized.report.accepted;
           this.maintenanceTask.progress.invalidRows += normalized.report.invalid;
@@ -1080,16 +1154,46 @@ export class BaoStockLocalStore {
           this.maintenanceTask.progress.correctedBars += stats.corrected;
           this.maintenanceTask.progress.unchangedBars += stats.unchanged;
         }
+        delete this.maintenanceTask.pendingManifestId;
         this.maintenanceTask.nextInstrumentIndex = index + 1;
         this.maintenanceTask.nextDateIndex = index + 1;
         this.maintenanceTask.progress.processedInstruments = index + 1;
         this.maintenanceTask.progress.processedDates = index + 1;
-        manifest.datasetVersion = `baostock-${Date.now()}`;
-        await this.persistManifest(manifest);
         await this.persistMaintenanceTask();
       }
+      // Calendar availability is not evidence of publication. Check committed
+      // rows, including the prefix of a resumed run, not the last API response.
+      const tail = this.ensureDb().prepare(`SELECT timestamp FROM candles WHERE instrument_id=? AND adjustment_type=?
+        AND timestamp<=? ORDER BY timestamp DESC LIMIT 2`);
+      const groups = {};
+      let targetBars = 0;
+      for (const item of instruments) {
+        const [last, prior] = tail.all(item.id, BAOSTOCK_ADJUSTMENT_TYPE, target);
+        const current = last?.timestamp === target;
+        if (current) targetBars++;
+        const previous = (current ? prior : last)?.timestamp;
+        if (!previous || item.status === '0') continue;
+        const key = `${item.assetType}:${item.id.slice(-2)}`;
+        const group = groups[key] ??= { previous: 0, expected: 0, received: 0 };
+        if (previous > group.previous) Object.assign(group, { previous, expected: 0, received: 0 });
+        if (previous === group.previous) {
+          group.expected++;
+          if (current) group.received++;
+        }
+      }
+      this.maintenanceTask.progress.groups = groups;
+      const stale = Object.entries(groups).filter(([, g]) => g.received < g.expected * 0.8)
+        .map(([key, g]) => `${key} ${g.received}/${g.expected}`);
+      this.maintenanceTask.progress.targetBars = targetBars;
       this.maintenanceTask.status = "completed";
       this.maintenanceTask.message = `BaoStock 增量回查完成：补入 ${this.maintenanceTask.progress.insertedBars.toLocaleString()} 根，校正 ${this.maintenanceTask.progress.correctedBars.toLocaleString()} 根。`;
+      if (!targetBars && instruments.length) {
+        this.maintenanceTask.coverageWarning = `BaoStock 尚未取得 ${endDate} 的有效日线，可能休市、停牌或发布延迟；已保留历史，请稍后重试。`;
+      } else if (stale.length) {
+        this.maintenanceTask.coverageWarning = `BaoStock ${endDate} 部分分组覆盖不足（${stale.join('、')}），请稍后复查。`;
+      }
+      if (this.maintenanceTask.coverageWarning) this.maintenanceTask.message += ` ${this.maintenanceTask.coverageWarning}`;
+      if (this.maintenanceTask.progress.missingAdjustment) this.maintenanceTask.message += ` ${this.maintenanceTask.progress.missingAdjustment} 个基金缺少前复权，未写入。`;
       await this.persistMaintenanceTask();
     } catch (error) {
       if (this.maintenanceTask?.status === "paused" || error?.name === "AbortError") {
