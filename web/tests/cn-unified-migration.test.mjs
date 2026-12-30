@@ -6,6 +6,8 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {UnifiedDaily} from '../local-data/cn-unified-store.mjs';
 import {stageTdxSnapshot} from '../local-data/cn-unified-migration.mjs';
+import {prepareOfflineUpgrade} from '../local-data/cn-offline-upgrade.mjs';
+import {openRelease} from '../local-data/cn-unified-release.mjs';
 import {UnifiedPreview} from '../local-data/cn-unified-view.mjs';
 
 const firstTimestamp=Date.UTC(2025,0,2),lastTimestamp=firstTimestamp+86400000;
@@ -52,6 +54,22 @@ test('matching an anomalous legacy row does not authorize publishing it for exec
   assert.equal(JSON.parse(f.store.getMeta.get('cursor').v).quality,'review');
   assert.throws(()=>new UnifiedPreview(f.file),/incomplete/);
   assert.throws(()=>new UnifiedPreview(f.file,{allowRestricted:true}),/coverage after quarantine/);
+});
+
+test('offline upgrade requires an empty destination outside the source, verifies before activation and never replaces the backup',async t=>{
+  const f=await fixture(t);const target=await mkdtemp(join(tmpdir(),'cn-offline-'));
+  t.after(()=>rm(target,{recursive:true,force:true}));
+  const dest=join(target,'new'),manifest=join(f.root,'tdx','manifest.json');
+  await assert.rejects(prepareOfflineUpgrade(f.root,dest),/全历史/);
+  await writeFile(manifest,JSON.stringify({...f.manifest,historyRange:'all',assets:['stock','index','fund']}));
+  await assert.rejects(prepareOfflineUpgrade(f.root,join(f.root,'new')),/之外/);
+  await assert.rejects(prepareOfflineUpgrade(f.root,target),{code:'EEXIST'});
+  const report=await prepareOfflineUpgrade(f.root,dest);
+  assert.equal(report.checked,6);assert.equal(report.instruments,3);assert.equal(report.excluded,0);
+  const view=openRelease(join(dest,'cn-daily'));
+  try{assert.equal(view.manifest.quality.status,'accepted');}finally{view.close();}
+  await assert.rejects(prepareOfflineUpgrade(f.root,dest),{code:'EEXIST'});
+  assert.equal((await stageTdxSnapshot(f.store,f.root)).checked,6);
 });
 
 test('modified archive prefix, source metadata or provenance never receives verification',async t=>{

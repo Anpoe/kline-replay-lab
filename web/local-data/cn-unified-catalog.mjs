@@ -40,7 +40,7 @@ export async function completeTdxCatalog(store,{signal,lookup=refreshNames,facto
   const revision=store.db.prepare('PRAGMA data_version').get().data_version;
   let client;
   try{
-    const coverage=JSON.parse(store.getMeta.get('zipCoverage')?.v??'null');
+    const coverage=JSON.parse(store.getMeta.get('zipCoverage')?.v??store.getMeta.get('migrationScope')?.v??'null');
     const cursor=JSON.parse(store.getMeta.get('cursor')?.v??'null');
     if(!coverage||!cursor?.complete||cursor.auditVersion!==1||coverage.historyRange!=='all'||
        cursor.version!==Number(store.getMeta.get('version')?.v??0)||!['accepted','review'].includes(cursor.quality))throw Error('Expected audited all-history ZIP');

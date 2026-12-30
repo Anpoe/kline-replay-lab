@@ -19,7 +19,7 @@ function checkRows(id,expected,actual) {
 
 // Offline rehearsal only. Source must be an immutable snapshot; no pointer
 // switch, no deletion, no initialization of a legacy store or its task files.
-export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()=>{},now}={}) {
+export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()=>{},now,tradeDaysOnly=false}={}) {
   if(!Number.isInteger(chunk)||chunk<1||chunk>256)throw Error('Invalid migration chunk');
   const root=realpathSync(source),manifestFile=path.join(root,'tdx','manifest.json');
   const raw=readFileSync(manifestFile,'utf8'),m=JSON.parse(raw);
@@ -31,7 +31,7 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
   try {
     owner=store.claimWriter();
     if(store.getMeta.get('verified')||store.getMeta.get('cursor'))throw Error('Expected unpublished migration staging');
-    const signature=fingerprint(raw);
+    const signature=fingerprint(tradeDaysOnly?'trade-days-v2:'+raw:raw);
     const prior=JSON.parse(store.getMeta.get('migration')?.v??'null');
     const start=prior?.next??0;
     if((prior && prior.signature!==signature)||!Number.isInteger(start)||start<0||start>m.instruments.length ||
@@ -54,7 +54,19 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
       const rows=[...bars.values()].sort((a,b)=>a.timestamp-b.timestamp);
       if(!rows.length||rows.length!==item.barCount||rows[0].timestamp!==item.firstTimestamp||
          rows.at(-1).timestamp!==item.lastTimestamp||item.lastTimestamp>through)throw Error(`Manifest mismatch: ${item.id}`);
-      return {rows,sources};
+      if(!tradeDaysOnly || item.assetType==='index')return {rows,sources};
+      const traded=rows.filter(b=>b.volume!==0 || b.turnover!==0 || b.high!==b.low);
+      const placeholders=[];
+      for(const b of rows){
+        if(b.volume!==0 || b.turnover!==0 || b.high!==b.low || !sources.has(b.timestamp))continue;
+        // Only exclude an overlay when the underlying .day agrees. Preserve
+        // provenance separately, never resurrect a conflicting archived trade.
+        const base=parseTdxDayBuffer(data,{instrumentId:item.id}).find(row=>row.timestamp===b.timestamp);
+        if(!base || fields.some(key=>base[key]!==b[key]))throw Error(`Unverified overlay: ${item.id}`);
+        placeholders.push({id:item.id,timestamp:b.timestamp,source:sources.get(b.timestamp)});
+        sources.delete(b.timestamp);
+      }
+      return {rows:traded,sources,placeholders};
     }
     for(let i=start;i<m.instruments.length;i+=chunk){
       signal?.throwIfAborted();
@@ -69,9 +81,9 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
     // Re-read even the previously committed prefix. A changed .day or overlay
     // cannot pass by reusing a cursor for the same manifest.
     const origins=store.db.prepare('SELECT day,source FROM daily WHERE sid=? AND source<>1 ORDER BY day');
-    let checked=0,overlays=0;
+    let checked=0,overlays=0,excluded=0;
     const target=Math.max(...m.instruments.map(i=>i.lastTimestamp));
-    const groups={},quantityIssues=[];
+    const groups={},quantityIssues=[],excludedOverlays=[];
     for(const [i,item] of m.instruments.entries()){
       signal?.throwIfAborted();
       if(i%chunk===0){
@@ -79,10 +91,13 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
         progress({phase:'verify',next:i,total:m.instruments.length});
         await yieldTurn();
       }
-      const {rows,sources}=series(item),security=store.select.get(item.id);
+      const {rows,sources,placeholders=[]}=series(item),security=store.select.get(item.id);
+      excludedOverlays.push(...placeholders);
+      excluded+=item.barCount-rows.length;
       if(!security || security.bars!==rows.length || security.name!==item.name || security.asset!==item.assetType ||
-         security.digits!==(item.pricePrecision??2)||security.first_day*86400000!==item.firstTimestamp||
-         security.last_day*86400000!==item.lastTimestamp)throw Error(`Security mismatch: ${item.id}`);
+         security.digits!==(item.pricePrecision??2)||(rows.length && (security.first_day*86400000!==rows[0].timestamp||
+         security.last_day*86400000!==rows.at(-1).timestamp)))throw Error(`Security mismatch: ${item.id}`);
+      if(!rows.length)continue;
       const actual=store.history(item.id);
       checkRows(item.id,rows,actual);
       const recorded=origins.all(security.sid);
@@ -93,7 +108,7 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
       }
       const key=`${item.assetType}:${item.id.slice(-2)}`;
       const group=groups[key]??={day:0,expected:0,received:0};
-      const current=item.lastTimestamp===target;
+      const current=actual.at(-1).timestamp===target;
       const previous=(current?actual.at(-2):actual.at(-1))?.timestamp;
       if(previous){
         const d=previous/86400000;
@@ -106,7 +121,7 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
       }
       checked+=actual.length;overlays+=recorded.length;
     }
-    if(overlays!==db.prepare('SELECT COUNT(*) n FROM daily_overlay').get().n)throw Error('Orphan overlay rows');
+    if(overlays+excludedOverlays.length!==db.prepare('SELECT COUNT(*) n FROM daily_overlay').get().n)throw Error('Orphan overlay rows');
     db.exec('COMMIT');
     if(store.db.prepare('PRAGMA quick_check').get().quick_check!=='ok'||store.db.prepare('PRAGMA foreign_key_check').get())throw Error('Invalid staging database');
     signal?.throwIfAborted();
@@ -121,9 +136,10 @@ export async function stageTdxSnapshot(store,source,{chunk=50,signal,progress=()
         retry:!covered||!!quantityIssues.length,version:Number(store.getMeta.get('version')?.v??0)});
       store.setMeta.run('cursor',audit);
       store.setMeta.run(`dailyAudit:${target}`,audit);
-      store.setMeta.run('migrationAudit',JSON.stringify({through:target,quantityIssues}));
+      store.setMeta.run('migrationAudit',JSON.stringify({through:target,quantityIssues,excluded,excludedOverlays}));
+      if(tradeDaysOnly)store.setMeta.run('migrationScope',JSON.stringify({historyRange:m.historyRange,assets:m.assets}));
     },owner);
-    return {start,checked,overlays};
+    return {start,checked,overlays,...(tradeDaysOnly?{excluded,excludedOverlays:excludedOverlays.length}:{})};
   } finally {
     db.close();
     if(owner)store.releaseWriter(owner);
