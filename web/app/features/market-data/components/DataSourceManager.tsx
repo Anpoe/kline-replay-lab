@@ -862,7 +862,7 @@ export function DataSourceManager({
         error?: string;
       }>(action);
       if (!result.corporateActions) throw new Error(result.error ?? "权息维护操作失败");
-      setLocalDataset((current) => current ? { ...current, corporateActions: result.corporateActions } : current);
+      setLocalDataset((current) => current ? { ...current, includeCorporateActions: true, corporateActions: result.corporateActions } : current);
       setNotice(action === "start"
         ? "权息信息任务已开始，会在后台逐步完成。"
         : action === "pause" ? "权息信息任务已暂停。" : "权息信息任务已继续。"
@@ -1829,7 +1829,7 @@ export function DataSourceManager({
           )}
           <div className="local-task-actions">
             {!unifiedPreview && localDataset && localAdjustmentReady && !dailyPackage && <button disabled={catalogTask?.status === "running" || Boolean(localTask && ["queued", "running"].includes(localTask.status))} onClick={() => void refreshCnMarket()}><CloudDownload size={14} />{fullRefreshLabel}</button>}
-            {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && !corporateTaskBusy && corporateTaskStatus !== "paused" && corporateTaskStatus !== "failed" && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("start")}><Database size={14} />{corporateActions?.enabled ? "更新权息信息" : "建立权息信息"}</button>}
+            {localDataset && (unifiedPreview || localCorporateActionsEnabled) && !localUsesBaoStock && !corporateTaskBusy && corporateTaskStatus !== "paused" && corporateTaskStatus !== "failed" && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("start")}><Database size={14} />{corporateActions?.enabled ? "更新权息信息" : "建立权息信息"}</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && corporateTaskBusy && <button className="danger" disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("pause")}><Pause size={14} />暂停权息维护</button>}
             {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && ["paused", "failed"].includes(corporateTaskStatus ?? "") && <button disabled={corporateActionsBusy} onClick={() => void updateCorporateActions("resume")}><Play size={14} />继续权息维护</button>}
             {(!unifiedPreview || localIncrementalSource !== 'tushare') && localTask?.status === "completed" && catalogTask?.status !== "running" && <button disabled={maintenanceBusy || ['queued','running'].includes(cnMaintenanceTask?.status ?? '')} onClick={() => void refreshCatalog()}><RefreshCw size={14} />{unifiedPreview ? '更新名称与新上市品种' : '更新中文名称'}</button>}
@@ -1837,6 +1837,7 @@ export function DataSourceManager({
             {(localTask?.status === "paused" || localTask?.status === "failed") && <button onClick={() => void updateLocalTask("resume")}><Play size={14} />继续</button>}
             {!unifiedPreview && localTask && !["running", "queued"].includes(localTask.status) && <button className="danger" onClick={() => void removeLocalTaskRecord()}><Trash2 size={14} />移除任务记录</button>}
           </div>
+          {unifiedPreview && localDataset && <small>权息仅覆盖沪深股票，由通达信提供，不改变原始日线。手动建立后，日线更新成功时自动检查，距上次完成至少 24 小时。暂停后需手动继续。</small>}
           {localDataset && localCorporateActionsEnabled && !localUsesBaoStock && corporateActions && (
             <small className="corporate-actions-status">
               权息信息：{corporateTaskBusy

@@ -4,7 +4,8 @@ import {latestClosedCnDate} from './cn-maintenance.mjs';
 // The task outlives individual WAL read views. Pausing discards the connection's
 // temporary rows; resume rechecks the entire universe, never a partial suffix.
 export class UnifiedMaintenance {
-  constructor(releases,{now=()=>new Date(),factory}={}){
+  constructor(releases,{now=()=>new Date(),factory,afterPublish}={}){
+    this.afterPublish=afterPublish;
     this.releases=releases;this.now=now;this.factory=factory;this.task=null;
   }
   status(){return structuredClone(this.task);}
@@ -48,6 +49,9 @@ export class UnifiedMaintenance {
       task.message=tushare?(result.upToDate?'分类行情已是最新，未请求接口。':result.holiday?'交易日历确认休市。':`分类更新新增 ${result.added} 根日线。`)
         :`新增 ${result.added} 根，修订 ${result.changed} 根，零成交 ${result.noTrade.length} 个品种。`;
       task.publication=result.publication;
+      if(this.afterPublish && !signal.aborted){
+        try{await this.afterPublish();}catch{task.message+=' 权息任务未能启动，请单独重试。';}
+      }
       if(result.reconciliation?.deferred)task.message+=' 官方包复核未完成，争议记录仍保留。';
       if(result.reconciliation?.resolved)task.message+=` 官方包确认 ${result.reconciliation.resolved} 条数量记录。`;
       if(result.held){task.coverageWarning=`已发布可用行情，${result.held} 个品种仍有待核记录。`;task.message+=task.coverageWarning;}

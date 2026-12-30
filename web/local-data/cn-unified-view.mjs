@@ -78,7 +78,7 @@ export class UnifiedPreview extends TdxReadView {
     return {
       instrument:{id,symbol:id,name:row.name,market:'CN',timezone:'Asia/Shanghai',pricePrecision:row.digits,assetType:row.asset},
       timeframe, adjustmentType:'none', source, datasetVersion:this.manifest.datasetVersion,
-      corporateActions:[], candles:this.store.history(id,{timeframe,end:row.last_day*DAY}),
+      corporateActions:this.corporateActions?.state.enabled ? this.corporateActions.getEvents(id) : [], candles:this.store.history(id,{timeframe,end:row.last_day*DAY}),
       ...(this.holds.has(id)?{qualityHold:this.holds.get(id)}:{}),
     };
   }

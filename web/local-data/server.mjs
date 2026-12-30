@@ -230,7 +230,7 @@ const server = http.createServer(async (request, response) => {
       return send(response,202,{catalogTask:daily.refreshCatalog()});
     }
     if (initialization && !clearRequest && !maintenanceRoute && (request.method === 'DELETE' ||
-        (request.method === 'POST' && !['/prices/latest','/prices/exchange','/scan/latest'].includes(url.pathname)))) {
+        (request.method === 'POST' && !['/prices/latest','/prices/exchange','/scan/latest','/corporate-actions'].includes(url.pathname)))) {
       return send(response,409,{error:'当前日线库不支持此操作，不会覆盖已有数据。'});
     }
     if (initialization && !daily.reader && !clearRequest && !['/health','/tasks/current','/market/cn/status','/maintenance/cn/status','/catalog/status'].includes(url.pathname)) {
@@ -280,10 +280,10 @@ const server = http.createServer(async (request, response) => {
     if (url.pathname === "/corporate-actions" && request.method === "POST") {
       if (activeSource !== "tdx") return send(response, 409, { error: "当前数据源不需要建立权息信息" });
       const manifest = await stores.tdx.getManifest();
-      if (manifest?.includeCorporateActions !== true) return send(response, 409, { error: "当前初始化方案未开启权息信息同步" });
+      if (!daily.reader && manifest?.includeCorporateActions !== true) return send(response, 409, { error: "当前初始化方案未开启权息信息同步" });
       const { action = "start" } = await readJson(request);
       if (!["start", "pause", "resume"].includes(action)) return send(response, 400, { error: "不支持的权息操作" });
-      const corporateActions = action === "start" ? await store.startCorporateActions()
+      const corporateActions = action === "start" ? (daily.reader ? await daily.syncActions(true) : await store.startCorporateActions())
         : action === "pause" ? await store.corporateActions.pause() : await store.corporateActions.resume();
       return send(response, 202, { corporateActions });
     }

@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DailyReader,DailyReleases} from './cn-unified-release.mjs';
 import {UnifiedInitTask} from './cn-unified-init-task.mjs';
+import {CorporateActionsStore} from './corporate-actions-store.mjs';
 import {UnifiedMaintenance} from './cn-unified-maintenance.mjs';
 
 const conflict=message=>Object.assign(new Error(message),{status:409});
@@ -36,7 +37,9 @@ export class CnDailyService {
   }
   async open(){
     this.releases=new DailyReleases(this.path);
-    this.maintenance=new UnifiedMaintenance(this.releases);
+    // The sidecar belongs to the dataset, not to a replaceable WAL read view.
+    this.actions=await new CorporateActionsStore({root:this.path}).init();
+    this.maintenance=new UnifiedMaintenance(this.releases,{afterPublish:()=>this.syncActions()});
     this.initialization=await new UnifiedInitTask(this.releases).load();
   }
   async start(plan){
@@ -54,7 +57,19 @@ export class CnDailyService {
   refresh(){
     if(!this.releases?.current().active)return;
     this.reader??=new DailyReader(this.path);
-    this.stores.tdx=this.reader.refresh();
+    const view=this.stores.tdx=this.reader.refresh();
+    view.corporateActions=this.actions;
+    view.manifest.includeCorporateActions=this.actions.state.enabled;
+  }
+  async syncActions(manual=false){
+    const actions=this.actions;
+    if(!this.reader)throw conflict('请先完成日线初始化');
+    if(!manual){
+      const state=actions.state;
+      if(!state.enabled || state.task?.status!=='completed' ||
+        (state.lastCompletedAt && Date.now()-Date.parse(state.lastCompletedAt)<86400000))return;
+    }
+    return actions.start(this.reader.view.manifest.instruments);
   }
   async selectIncremental(provider,{automatic,token}={}){
     if(automatic || !this.reader || this.maintenance.running || this.catalogRunning || this.maintenance.task?.status==='paused')
@@ -80,7 +95,7 @@ export class CnDailyService {
     return task;
   }
   async clear(){
-    if(this.catalogRunning || this.initialization.running || this.maintenance.running)throw conflict('请先暂停行情任务');
+    if(this.actions.running || this.catalogRunning || this.initialization.running || this.maintenance.running)throw conflict('请先暂停行情任务');
     await this.checkEmpty();
     const dir=await lstat(this.path);
     if(dir.isSymbolicLink() || !dir.isDirectory())throw conflict('行情目录无效');
@@ -92,7 +107,7 @@ export class CnDailyService {
   }
   async close(){
     this.catalogController?.abort();await this.catalogRunning;this.catalogTask=null;
-    await this.initialization?.pause();await this.maintenance?.close();this.reader?.close();
+    await this.initialization?.pause();await this.maintenance?.close();this.reader?.close();this.actions?.close();this.actions=null;
     this.stores.tdx=this.legacy;this.initialization=this.reader=this.maintenance=this.releases=null;
   }
 }
