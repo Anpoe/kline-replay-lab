@@ -2479,8 +2479,14 @@ export class TdxLocalStore {
       } finally {
         await handle.close();
       }
-      const merged = new Map(parseTdxDayBuffer(buffer).map((bar) => [bar.timestamp, bar]));
       const afterTimestamp = Number(entryAfter?.[instrument.id]);
+      let archive = parseTdxDayBuffer(buffer, { instrumentId: instrument.id });
+      // A later tail bar is not proof that it is the FIRST session after entry.
+      if (info.size > byteLength && Number.isFinite(afterTimestamp) &&
+          (!archive.length || afterTimestamp < archive[0].timestamp)) {
+        archive = parseTdxDayBuffer(await readFile(target), { instrumentId: instrument.id });
+      }
+      const merged = new Map(archive.map((bar) => [bar.timestamp, bar]));
       if (overlayDbAvailable) {
         const overlays = Number.isFinite(afterTimestamp)
           ? this.ensureOverlayDb().prepare(`
@@ -2503,18 +2509,10 @@ export class TdxLocalStore {
           });
         }
       }
-      let sorted = [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
-      let entry = Number.isFinite(afterTimestamp)
+      const sorted = [...merged.values()].sort((left, right) => left.timestamp - right.timestamp);
+      const entry = Number.isFinite(afterTimestamp)
         ? sorted.find((bar) => bar.timestamp > afterTimestamp)
         : undefined;
-      if (Number.isFinite(afterTimestamp) && !entry) {
-        // The fast path reads recent records only.  Fall back to the complete
-        // file when a very old watch record needs its first later session.
-        const complete = new Map(parseTdxDayBuffer(await readFile(target)).map((bar) => [bar.timestamp, bar]));
-        for (const [timestamp, bar] of merged) complete.set(timestamp, bar);
-        sorted = [...complete.values()].sort((left, right) => left.timestamp - right.timestamp);
-        entry = sorted.find((bar) => bar.timestamp > afterTimestamp);
-      }
       const latest = sorted.at(-1);
       const previous = sorted.at(-2);
       if (latest) {

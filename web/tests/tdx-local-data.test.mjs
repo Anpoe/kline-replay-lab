@@ -63,6 +63,21 @@ test("stored watchlist change uses the preceding updated session, not the archiv
   assert.equal(withEntry.entryTimestamp, Date.UTC(2026, 6, 28));
 });
 
+test('entry evidence starts at the first later session even beyond the 340-row tail', async context => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'kline-old-entry-'));
+  const store = await new TdxLocalStore({root}).init();
+  context.after(async () => { store.close(); await rm(root, {recursive:true, force:true}); });
+  const id = '600519.SH';
+  const times = Array.from({length: 401}, (_, i) => Date.UTC(2024, 0, 1 + i));
+  const rows = times.map(t => ({...sampleRows[0], date:Number(new Date(t).toISOString().slice(0,10).replaceAll('-', ''))}));
+  await writeFile(path.join(root, 'long.day'), dayBuffer(rows));
+  store.getManifest = async () => ({incrementalSource:'tdx-realtime', instruments:[{id,relativePath:'long.day'}]});
+  const [result] = await store.getLatestCandles([id], {[id]:times[0]});
+  assert.equal(result.entryTimestamp, times[1]);
+  assert.deepEqual(result.entryBars.map(b => b.timestamp), times.slice(1,65));
+  assert.equal(result.hasMoreEntryBars, true);
+});
+
 test("TDX .day records decode and aggregate into calendar weeks", () => {
   const bars = parseTdxDayBuffer(dayBuffer(sampleRows));
   assert.equal(bars.length, 3);
@@ -254,9 +269,11 @@ async function packageFixture(context, initialSource = "tdx-package") {
     await rm(root, { recursive: true, force: true });
   });
   await store.createTask({ cnIncrementalSource: initialSource, assets: ["stock"], keepRawPackage: true });
-  for (let i = 0; i < 300 && store.task.status !== "completed" && store.task.status !== "failed"; i++) {
+  // Completion is published before final persistence releases the running guard.
+  for (let i = 0; i < 300 && (store.running || !['completed', 'failed'].includes(store.task.status)); i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
+  assert.equal(store.running, false);
   assert.equal(store.task.status, "completed", store.task.error);
   assert.equal((await store.getManifest()).incrementalSource, initialSource);
   fixture.store = store;
